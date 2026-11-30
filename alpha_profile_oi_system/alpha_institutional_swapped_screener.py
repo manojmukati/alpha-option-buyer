@@ -83,11 +83,11 @@ def get_symbol_lot_size(sym_clean: str) -> float:
 def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
     """
     Active position management & monitoring slab:
-    Morning Prime Slab: 09:38 AM to 10:50 AM IST (578 to 650 mins)
+    Morning Prime Slab: 09:30 AM to 10:50 AM IST (570 to 650 mins)
     Afternoon Prime Slab: 01:15 PM to 02:15 PM IST (795 to 855 mins)
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    is_morning = (578 <= tot_m <= 650)
+    is_morning = (570 <= tot_m <= 650)
     is_afternoon = (795 <= tot_m <= 855)
     return is_morning or is_afternoon
 
@@ -95,19 +95,19 @@ def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
 def is_in_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
     Fresh Signal Entry Window (Guarantees sufficient momentum runway before slab closure):
-    Morning: 09:38 AM to 10:45 AM IST (578 to 645 mins, captures 10:15-10:20 gap digestion breakouts!)
+    Morning: 09:30 AM to 10:45 AM IST (570 to 645 mins, captures 09:30-10:45 breakout expansions!)
     Afternoon: 01:15 PM to 02:08 PM IST (795 to 848 mins, leaving 7 mins final runway buffer)
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    is_m_fresh = (578 <= tot_m <= 645)
+    is_m_fresh = (570 <= tot_m <= 645)
     is_a_fresh = (795 <= tot_m <= 848)
     return is_m_fresh or is_a_fresh
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
-    """Returns 'morning' for 09:38-10:50 or 'afternoon' for 13:15-14:15."""
+    """Returns 'morning' for 09:30-10:50 or 'afternoon' for 13:15-14:15."""
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    if 578 <= tot_m <= 650:
+    if 570 <= tot_m <= 650:
         return 'morning'
     elif 795 <= tot_m <= 855:
         return 'afternoon'
@@ -2032,6 +2032,39 @@ class AlphaInstitutionalSwappedScreener:
                 quote = self.data_feed.get_option_quote(sym, contract_identifier=contract)
                 cur_bid = float(quote.get('bid', buy_p)) if quote else buy_p
 
+                # Fetch live spot price for spot-based milestone trailing
+                asset_q = self.data_feed.get_live_asset_quote(sym)
+                cur_spot = float(asset_q.get('live_spot', 0.0)) if asset_q else 0.0
+                spot_entry = float(row.get('Spot_Entry', 0.0))
+                opt_action = str(row.get('Option_Action', 'CALL')).upper()
+                is_call = ('CALL' in opt_action) or ('CE' in opt_action)
+
+                spot_pts_gain = 0.0
+                if spot_entry > 0 and cur_spot > 0:
+                    spot_pts_gain = (cur_spot - spot_entry) if is_call else (spot_entry - cur_spot)
+                opt_pts_gain = cur_bid - buy_p
+
+                is_index_trade = sym in INDEX_NAMES
+                # Institutional 30-Point Milestone Trailing Guard:
+                # Milestone 1: +30 spot pts (Stock) / +75 pts (BankNifty) / +35 pts (Nifty) OR +15 opt pts:
+                # Move Trailing SL to Breakeven (buying_price) -> Zero Loss Guard!
+                m1_spot_req = 75.0 if sym == 'BANKNIFTY' else (35.0 if is_index_trade else 30.0)
+                if spot_pts_gain >= m1_spot_req or opt_pts_gain >= 15.0:
+                    if sl_p < buy_p:
+                        df.at[idx, 'Trailing_SL_INR'] = buy_p
+                        sl_p = buy_p
+                        print(f"[MILESTONE 1 - BREAKEVEN]: {contract} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL moved to Breakeven Rs {buy_p:.2f} (Zero Risk)!")
+
+                # Milestone 2: +45 spot pts (Stock) / +110 pts (BankNifty) / +55 pts (Nifty) OR +22 opt pts:
+                # Trail SL to lock in +10 Option Points Profit (buying_price + 10.0)!
+                m2_spot_req = 110.0 if sym == 'BANKNIFTY' else (55.0 if is_index_trade else 45.0)
+                if spot_pts_gain >= m2_spot_req or opt_pts_gain >= 22.0:
+                    profit_sl = round(buy_p + 10.0, 2)
+                    if sl_p < profit_sl:
+                        df.at[idx, 'Trailing_SL_INR'] = profit_sl
+                        sl_p = profit_sl
+                        print(f"[MILESTONE 2 - PROFIT LOCK]: {contract} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL trailed to +10 pts profit Rs {profit_sl:.2f}!")
+
                 exit_reason = None
                 exit_price = cur_bid
 
@@ -2041,10 +2074,11 @@ class AlphaInstitutionalSwappedScreener:
                     exit_price = t2_p
                 # 2. Target 1 Hit (Profit Lock)
                 elif cur_bid >= t1_p:
-                    # Trail SL to lock in 40% of T1 gain
-                    new_sl = round(buy_p + 0.40 * (t1_p - buy_p), 2)
+                    # Trail SL to lock in 50% of T1 gain
+                    new_sl = round(buy_p + 0.50 * (t1_p - buy_p), 2)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
+                        sl_p = new_sl
                         print(f"[TRAILING SL]: {contract} T1 reached. SL trailed to Rs {new_sl:.2f}")
                 # 3. Stop Loss Hit
                 elif cur_bid <= sl_p:
@@ -2106,9 +2140,9 @@ class AlphaInstitutionalSwappedScreener:
         print(f"=======================================================")
 
         tot_m = ist_start.hour * 60 + ist_start.minute
-        if 565 <= tot_m < 578:
-            wait_s = (578 - tot_m) * 60
-            print(f"[PRE-SLAB WARMUP]: Waiting {wait_s}s until 09:38 AM IST...")
+        if 565 <= tot_m < 570:
+            wait_s = (570 - tot_m) * 60
+            print(f"[PRE-SLAB WARMUP]: Waiting {wait_s}s until 09:30 AM IST...")
             time.sleep(wait_s)
         elif 790 <= tot_m < 795:
             wait_s = (795 - tot_m) * 60
@@ -2122,7 +2156,7 @@ class AlphaInstitutionalSwappedScreener:
         while True:
             ist_now = get_ist_time()
             now_m = ist_now.hour * 60 + ist_now.minute
-            is_m_slab = (578 <= now_m <= 650)
+            is_m_slab = (570 <= now_m <= 650)
             is_a_slab = (795 <= now_m <= 855)
 
             if not (is_m_slab or is_a_slab):
@@ -2143,12 +2177,16 @@ class AlphaInstitutionalSwappedScreener:
             cycle += 1
             ist_next = get_ist_time()
             next_m = (ist_next.hour * 60 + ist_next.minute) + (interval_seconds // 60)
-            if not ((578 <= next_m <= 650) or (795 <= next_m <= 856)):
+            if not ((570 <= next_m <= 650) or (795 <= next_m <= 856)):
                 print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles.")
                 break
 
-            print(f">>> Sleeping {interval_seconds}s (3 mins) until next scan...")
-            time.sleep(interval_seconds)
+            # 3-Minute Candle-Clock Sync Sleep (Aligns precisely with 3m candle close marks)
+            cur_ts = int(time.time())
+            rem_s = 180 - (cur_ts % 180)
+            sleep_s = (rem_s + 180) if rem_s < 15 else (rem_s + 5)
+            print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
+            time.sleep(sleep_s)
 
         try:
             self.update_open_paper_trades(force_slab_close=True)

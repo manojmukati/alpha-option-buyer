@@ -625,6 +625,21 @@ class LiveMarketDataFeed:
             prior_close = float(prior_days_df['close'].iloc[-1]) if not prior_days_df.empty else float(df_today['open'].iloc[0])
             df_today.attrs['prior_close'] = prior_close
 
+            # Multi-Session Cash Chart Key Levels (PDH, PDL, 3-Day Swing High/Low)
+            if not prior_days_df.empty:
+                prior_dates = sorted(list(set(prior_days_df.index.date)))
+                prev_day_date = prior_dates[-1]
+                prev_day_bars = prior_days_df[prior_days_df.index.date == prev_day_date]
+                df_today.attrs['pdh'] = float(prev_day_bars['high'].max())
+                df_today.attrs['pdl'] = float(prev_day_bars['low'].min())
+                df_today.attrs['prior_3d_high'] = float(prior_days_df['high'].max())
+                df_today.attrs['prior_3d_low'] = float(prior_days_df['low'].min())
+            else:
+                df_today.attrs['pdh'] = None
+                df_today.attrs['pdl'] = None
+                df_today.attrs['prior_3d_high'] = None
+                df_today.attrs['prior_3d_low'] = None
+
             self._intraday_cache[sym_clean] = df_today
             self._intraday_ts[sym_clean] = now
             return df_today

@@ -277,6 +277,23 @@ def evaluate_5pillar_stock_engine(
 
     pct_change = float(pct_change_override) if pct_change_override is not None else round(((live_spot - day_open) / max(1.0, day_open)) * 100.0, 2)
 
+    # Multi-Session Cash Chart Key Levels (PDH, PDL, 3-Day Swing High/Low)
+    pdh = df_slice.attrs.get('pdh', None) if hasattr(df_slice, 'attrs') else None
+    pdl = df_slice.attrs.get('pdl', None) if hasattr(df_slice, 'attrs') else None
+    prior_3d_high = df_slice.attrs.get('prior_3d_high', None) if hasattr(df_slice, 'attrs') else None
+    prior_3d_low = df_slice.attrs.get('prior_3d_low', None) if hasattr(df_slice, 'attrs') else None
+
+    if (pdh is None or pdl is None) and hasattr(df_slice.index, 'date'):
+        today_date = df_slice.index[-1].date()
+        prior_slice = df_slice[df_slice.index.date < today_date]
+        if not prior_slice.empty:
+            p_dates = sorted(list(set(prior_slice.index.date)))
+            prev_d = prior_slice[prior_slice.index.date == p_dates[-1]]
+            pdh = float(prev_d['high'].max())
+            pdl = float(prev_d['low'].min())
+            prior_3d_high = float(prior_slice['high'].max())
+            prior_3d_low = float(prior_slice['low'].min())
+
     # =========================================================================
     # PILLAR 1: VOLUME & DYNAMIC 3-TIER CASH TURNOVER GATE
     # =========================================================================
@@ -397,21 +414,43 @@ def evaluate_5pillar_stock_engine(
         is_reversal = False
 
         if direction == 'CALL':
-            # 1. Minimum Runway Gate to Day High Resistance (Breakout Mode)
-            # If price is below established Day High, it must have >= 0.60% clearance,
-            # OR it must have broken Day High into new territory!
-            runway_to_day_high = ((day_high_prior - eval_close) / eval_close) if day_high_prior > eval_close else 0.0
-            has_call_runway = (eval_close >= day_high_prior) or (runway_to_day_high >= 0.0060)
+            # 1. Multi-Level Cash Chart Resistance Clearance Gate (Day High, PDH, 3-Day High)
+            res_walls = [day_high_prior]
+            if pdh is not None and pdh > 0:
+                res_walls.append(pdh)
+            if prior_3d_high is not None and prior_3d_high > 0:
+                res_walls.append(prior_3d_high)
+
+            # If any overhead resistance sits within < 0.60% above eval_close, VETO (Trapped Supply Wall)
+            # If price has already broken above the wall (eval_close >= wall), path is clear!
+            wall_blocked = False
+            for w in res_walls:
+                if w > eval_close:
+                    dist_to_w = (w - eval_close) / eval_close
+                    if dist_to_w < 0.0060:
+                        wall_blocked = True
+                        break
+
+            if wall_blocked:
+                continue  # CASH_WALL_CLEARANCE_VETO
 
             # Dalton Acceptance: 2 consecutive closes >= VAH or Retest Bounce off VAH
             two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
             retest_bounce = (prev_low <= (vah * 1.001)) and (eval_close > prev_high) and (eval_close > eval_open)
 
+            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
+            consecutive_expansion_bars = 0
+            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
+                if float(df_slice.iloc[idx_c]['close']) >= (vah * 0.999):
+                    consecutive_expansion_bars += 1
+                else:
+                    break
+
             # Setup 1: Fresh Base Breakout / Value Expansion
             if eval_close > vwap and (two_bar_accepted or retest_bounce) and eval_close >= (poc * 0.998):
                 if eval_close <= (vwap * 1.020):  # Anti-top chasing guard
-                    # Runway Check: If below Day High, must have >= 0.60% room, or already cleared Day High
-                    if has_call_runway:
+                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of expansion, or fresh retest bounce
+                    if consecutive_expansion_bars <= 2 or retest_bounce:
                         is_breakout = True
 
             # Setup 2: Institutional Support Sweep Reversal (Wyckoff Spring)
@@ -443,21 +482,43 @@ def evaluate_5pillar_stock_engine(
             p3_score = 25.0 if is_breakout else 22.0
 
         else:  # PUT
-            # 1. Minimum Runway Gate to Day Low Support (Breakdown Mode)
-            # If price is above established Day Low, it must have >= 0.60% clearance,
-            # OR it must have broken Day Low into new territory!
-            runway_to_day_low = ((eval_close - day_low_prior) / eval_close) if eval_close > day_low_prior else 0.0
-            has_put_runway = (eval_close <= day_low_prior) or (runway_to_day_low >= 0.0060)
+            # 1. Multi-Level Cash Chart Support Clearance Gate (Day Low, PDL, 3-Day Low)
+            sup_walls = [day_low_prior]
+            if pdl is not None and pdl > 0:
+                sup_walls.append(pdl)
+            if prior_3d_low is not None and prior_3d_low > 0:
+                sup_walls.append(prior_3d_low)
+
+            # If any underlying support sits within < 0.60% below eval_close, VETO (Trapped Demand Wall)
+            # If price has already broken below the wall (eval_close <= wall), path is clear!
+            wall_blocked = False
+            for w in sup_walls:
+                if w < eval_close:
+                    dist_to_w = (eval_close - w) / eval_close
+                    if dist_to_w < 0.0060:
+                        wall_blocked = True
+                        break
+
+            if wall_blocked:
+                continue  # CASH_WALL_CLEARANCE_VETO
 
             # Dalton Acceptance: 2 consecutive closes <= VAL or Retest Rejection off VAL
             two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
             retest_rejected = (prev_high >= (val * 0.999)) and (eval_close < prev_low) and (eval_close < eval_open)
 
+            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
+            consecutive_expansion_bars = 0
+            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
+                if float(df_slice.iloc[idx_c]['close']) <= (val * 1.001):
+                    consecutive_expansion_bars += 1
+                else:
+                    break
+
             # Setup 1: Fresh Base Breakdown / Value Expansion
             if eval_close < vwap and (two_bar_accepted or retest_rejected) and eval_close <= (poc * 1.002):
                 if eval_close >= (vwap * 0.980):  # Anti-bottom chasing guard
-                    # Runway Check: If above Day Low, must have >= 0.60% room, or already cleared Day Low
-                    if has_put_runway:
+                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of breakdown, or fresh retest rejection
+                    if consecutive_expansion_bars <= 2 or retest_rejected:
                         is_breakout = True
 
             # Setup 2: Institutional Resistance Sweep Reversal (Wyckoff Upthrust)
@@ -694,6 +755,23 @@ def evaluate_5pillar_index_engine(
 
     pct_change = round(((live_spot - day_open) / max(1.0, day_open)) * 100.0, 2)
 
+    # Multi-Session Cash Chart Key Levels (PDH, PDL, 3-Day Swing High/Low)
+    pdh = df_slice.attrs.get('pdh', None) if hasattr(df_slice, 'attrs') else None
+    pdl = df_slice.attrs.get('pdl', None) if hasattr(df_slice, 'attrs') else None
+    prior_3d_high = df_slice.attrs.get('prior_3d_high', None) if hasattr(df_slice, 'attrs') else None
+    prior_3d_low = df_slice.attrs.get('prior_3d_low', None) if hasattr(df_slice, 'attrs') else None
+
+    if (pdh is None or pdl is None) and hasattr(df_slice.index, 'date'):
+        today_date = df_slice.index[-1].date()
+        prior_slice = df_slice[df_slice.index.date < today_date]
+        if not prior_slice.empty:
+            p_dates = sorted(list(set(prior_slice.index.date)))
+            prev_d = prior_slice[prior_slice.index.date == p_dates[-1]]
+            pdh = float(prev_d['high'].max())
+            pdl = float(prev_d['low'].min())
+            prior_3d_high = float(prior_slice['high'].max())
+            prior_3d_low = float(prior_slice['low'].min())
+
     # =========================================================================
     # PILLAR 1: RANGE RVOL & POINT RANGE FLOOR GATE
     # =========================================================================
@@ -793,19 +871,43 @@ def evaluate_5pillar_index_engine(
         is_reversal = False
 
         if direction == 'CALL':
-            # Index Runway Gate to Day High
-            pts_to_day_high = (day_high_prior - eval_close) if day_high_prior > eval_close else 0.0
-            has_idx_call_runway = (eval_close >= day_high_prior) or (pts_to_day_high >= min_idx_runway)
+            # Index Resistance Clearance Gate (Day High, PDH, 3-Day High)
+            res_walls = [day_high_prior]
+            if pdh is not None and pdh > 0:
+                res_walls.append(pdh)
+            if prior_3d_high is not None and prior_3d_high > 0:
+                res_walls.append(prior_3d_high)
+
+            # If any overhead resistance sits within < min_idx_runway pts above eval_close, VETO
+            # If price has already broken above the wall (eval_close >= wall), path is clear!
+            wall_blocked = False
+            for w in res_walls:
+                if w > eval_close:
+                    pts_to_w = w - eval_close
+                    if pts_to_w < min_idx_runway:
+                        wall_blocked = True
+                        break
+
+            if wall_blocked:
+                continue  # INDEX_CASH_WALL_CLEARANCE_VETO
 
             # Dalton Acceptance: 2 consecutive closes >= VAH or Retest Bounce off VAH
             two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
             retest_bounce = (prev_low <= (vah * 1.001)) and (eval_close > prev_high) and (eval_close > eval_open)
 
+            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
+            consecutive_expansion_bars = 0
+            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
+                if float(df_slice.iloc[idx_c]['close']) >= (vah * 0.999):
+                    consecutive_expansion_bars += 1
+                else:
+                    break
+
             # Setup 1: Index Base Breakout / Value Expansion
             if eval_close > vwap and (two_bar_accepted or retest_bounce):
                 if eval_close <= (vwap * 1.018):  # Anti-top chasing guard
-                    # Runway Check: If below Day High, must have >= min_idx_runway room, or cleared Day High
-                    if has_idx_call_runway:
+                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of expansion, or fresh retest bounce
+                    if consecutive_expansion_bars <= 2 or retest_bounce:
                         is_breakout = True
 
             # Setup 2: Institutional Index Support Reversal (Spring / Bottom Reclaim)
@@ -831,19 +933,43 @@ def evaluate_5pillar_index_engine(
                 continue
             p3_score = 25.0 if is_breakout else 22.0
         else:  # PUT
-            # Index Runway Gate to Day Low
-            pts_to_day_low = (eval_close - day_low_prior) if eval_close > day_low_prior else 0.0
-            has_idx_put_runway = (eval_close <= day_low_prior) or (pts_to_day_low >= min_idx_runway)
+            # Index Support Clearance Gate (Day Low, PDL, 3-Day Low)
+            sup_walls = [day_low_prior]
+            if pdl is not None and pdl > 0:
+                sup_walls.append(pdl)
+            if prior_3d_low is not None and prior_3d_low > 0:
+                sup_walls.append(prior_3d_low)
+
+            # If any underlying support sits within < min_idx_runway pts below eval_close, VETO
+            # If price has already broken below the wall (eval_close <= wall), path is clear!
+            wall_blocked = False
+            for w in sup_walls:
+                if w < eval_close:
+                    pts_to_w = eval_close - w
+                    if pts_to_w < min_idx_runway:
+                        wall_blocked = True
+                        break
+
+            if wall_blocked:
+                continue  # INDEX_CASH_WALL_CLEARANCE_VETO
 
             # Dalton Acceptance: 2 consecutive closes <= VAL or Retest Rejection off VAL
             two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
             retest_rejected = (prev_high >= (val * 0.999)) and (eval_close < prev_low) and (eval_close < eval_open)
 
+            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
+            consecutive_expansion_bars = 0
+            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
+                if float(df_slice.iloc[idx_c]['close']) <= (val * 1.001):
+                    consecutive_expansion_bars += 1
+                else:
+                    break
+
             # Setup 1: Index Base Breakdown / Value Expansion
             if eval_close < vwap and (two_bar_accepted or retest_rejected):
                 if eval_close >= (vwap * 0.982):  # Anti-bottom chasing guard
-                    # Runway Check: If above Day Low, must have >= min_idx_runway room, or cleared Day Low
-                    if has_idx_put_runway:
+                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of breakdown, or fresh retest rejection
+                    if consecutive_expansion_bars <= 2 or retest_rejected:
                         is_breakout = True
 
             # Setup 2: Institutional Index Top Resistance Reversal (Upthrust / Failed High)

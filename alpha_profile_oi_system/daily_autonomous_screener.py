@@ -1739,6 +1739,29 @@ class DailyAutonomousScreener:
                 est_opt_price = opt_quote['ltp']
                 current_bid = opt_quote['bid']
 
+                is_call = ('CALL' in opt_action.upper()) or ('CE' in opt_action.upper())
+                spot_pts_gain = (cur_spot - spot_entry) if is_call else (spot_entry - cur_spot) if (spot_entry > 0 and cur_spot > 0) else 0.0
+                opt_pts_gain = est_opt_price - opt_entry
+                is_index_trade = sym in INDEX_NAMES
+
+                # 30-Point Milestone Trailing Guard:
+                m1_spot_req = 75.0 if sym == 'BANKNIFTY' else (35.0 if is_index_trade else 30.0)
+                if spot_pts_gain >= m1_spot_req or opt_pts_gain >= 15.0:
+                    if trail_sl < opt_entry:
+                        df.at[idx, 'Trailing_SL_INR'] = opt_entry
+                        trail_sl = opt_entry
+                        updated_any = True
+                        print(f"[MILESTONE 1 - BREAKEVEN]: {sym} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL moved to Breakeven Rs {opt_entry:.2f} (Zero Risk)!")
+
+                m2_spot_req = 110.0 if sym == 'BANKNIFTY' else (55.0 if is_index_trade else 45.0)
+                if spot_pts_gain >= m2_spot_req or opt_pts_gain >= 22.0:
+                    profit_sl = round(opt_entry + 10.0, 2)
+                    if trail_sl < profit_sl:
+                        df.at[idx, 'Trailing_SL_INR'] = profit_sl
+                        trail_sl = profit_sl
+                        updated_any = True
+                        print(f"[MILESTONE 2 - PROFIT LOCK]: {sym} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL trailed to +10 pts profit Rs {profit_sl:.2f}!")
+
                 t1_locked_floor = round(opt_entry + max((opt_t1 - opt_entry) * 0.68, (est_opt_price - opt_entry) * 0.70), 2)
                 be_shield_floor = round(opt_entry + (opt_entry - opt_sl) * 0.35, 2)
                 opt_arm_trigger = opt_entry + (opt_entry - opt_sl) * 1.0
@@ -1884,7 +1907,7 @@ class DailyAutonomousScreener:
             time.sleep(wait_s)
 
         cycle = 1
-        max_duration_seconds = 70 * 60  # safety timeout 70 mins (slab 1 is 45m, slab 2 is 60m)
+        max_duration_seconds = 85 * 60  # safety timeout 85 mins
         start_ts = time.time()
 
         while True:
@@ -1892,18 +1915,18 @@ class DailyAutonomousScreener:
             now_m = ist_now.hour * 60 + ist_now.minute
 
             # Check if within designated slabs:
-            # Morning Slab: 09:30 AM to 10:15 AM IST (570 to 615 mins)
+            # Morning Slab: 09:30 AM to 10:50 AM IST (570 to 650 mins)
             # Afternoon Slab: 01:15 PM to 02:15 PM IST (795 to 855 mins)
-            is_m_slab = (570 <= now_m <= 615)
+            is_m_slab = (570 <= now_m <= 650)
             is_a_slab = (795 <= now_m <= 855)
 
             if not (is_m_slab or is_a_slab):
-                print(f"\n[SLAB CONCLUDED]: Current time {ist_now.strftime('%I:%M:%S %p IST')} is outside active slabs (09:30-10:15 & 13:15-14:15).")
+                print(f"\n[SLAB CONCLUDED]: Current time {ist_now.strftime('%I:%M:%S %p IST')} is outside active slabs (09:30-10:50 & 13:15-14:15).")
                 print(f"[SLAB RUNNER]: Session complete after {cycle - 1} cycles. Exiting cleanly.")
                 break
 
             if (time.time() - start_ts) > max_duration_seconds:
-                print(f"\n[SESSION TIMEOUT]: Max duration of 70m reached. Exiting cleanly.")
+                print(f"\n[SESSION TIMEOUT]: Max duration of 85m reached. Exiting cleanly.")
                 break
 
             print(f"\n>>> [SLAB CYCLE #{cycle}] Active Scan & Position Management at {ist_now.strftime('%I:%M:%S %p IST')}...")
@@ -1919,12 +1942,16 @@ class DailyAutonomousScreener:
             # Check if next scan would still be within the slab
             ist_next = get_ist_time()
             next_m = (ist_next.hour * 60 + ist_next.minute) + (interval_seconds // 60)
-            if not ((570 <= next_m <= 616) or (795 <= next_m <= 856)):
+            if not ((570 <= next_m <= 650) or (795 <= next_m <= 856)):
                 print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles at {ist_next.strftime('%I:%M:%S %p IST')}. Exiting.")
                 break
 
-            print(f">>> Sleeping {interval_seconds}s (3 mins) until next 5-pillar scan...")
-            time.sleep(interval_seconds)
+            # 3-Minute Candle-Clock Sync Sleep (Aligns precisely with 3m candle close marks)
+            cur_ts = int(time.time())
+            rem_s = 180 - (cur_ts % 180)
+            sleep_s = (rem_s + 180) if rem_s < 15 else (rem_s + 5)
+            print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
+            time.sleep(sleep_s)
 
         # Force square-off of any remaining open intraday positions on same day at slab conclusion
         try:
