@@ -1,18 +1,16 @@
 {
-  "date": "2026-11-27",
+  "date": "2026-11-30",
   "dispatched": {
-    "dispatched_2026-11-27_morning_APLAPOLLO": 1795752767.0894818,
-    "APLAPOLLO": 1795752767.0894825,
-    "slab_stocks_2026-11-27_morning": [
+    "dispatched_2026-11-30_morning_APLAPOLLO": 1796012088.6161468,
+    "APLAPOLLO": 1796012088.6161475,
+    "slab_stocks_2026-11-30_morning": [
       "APLAPOLLO",
-      "POLYCAB",
-      "COFORGE"
+      "ENRIN",
+      "SYRMA"
     ],
-    "dispatched_2026-11-27_morning_POLYCAB": 1795753090.6496432,
-    "POLYCAB": 1795753090.6496444,
-    "dispatched_2026-11-27_morning_COFORGE": 1795755453.8979115,
-    "COFORGE": 1795755453.8979137
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:34 PM IST"
+    "dispatched_2026-11-30_morning_ENRIN": 1796013328.209849,
+    "ENRIN": 1796013328.2098498,
+    "dispatched_2026-11-30_morning_SYRMA": 1796013650.9651427,
+    "SYRMA": 1796013650.9651442
+  }
 }
