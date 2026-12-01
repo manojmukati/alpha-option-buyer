@@ -107,51 +107,112 @@ INSTITUTIONAL_INDEX_THRESHOLD = 70.0
 
 
 # =========================================================================
-# PILLAR 2: DIRECTIONAL BAR & CUMULATIVE DELTA ENGINE (ZERO abs())
+# PILLAR 2: REAL VOLUME/RANGE-WEIGHTED SESSION CVD ENGINE (ZERO close-open, ZERO abs())
 # =========================================================================
-def compute_bar_delta_proxy(df_slice: pd.DataFrame, is_index: bool = False) -> Tuple[float, float, float, float, float]:
+def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> Dict[str, Any]:
     """
-    Computes instant bar delta, previous bar delta, delta inflection, cumulative delta ratio, and 3-bar sum.
-    Returns: (eval_bvc, prev_bvc, delta_inflection, bvc_cum_ratio, bvc_3bar_sum)
-    - eval_bvc: current bar order flow delta [-1.0, +1.0]
-    - prev_bvc: previous bar order flow delta [-1.0, +1.0]
-    - delta_inflection: eval_bvc - prev_bvc (positive = selling drying up / buying expanding)
-    - bvc_cum_ratio: volume-weighted cumulative delta of recent 5 bars [-1.0, +1.0]
-    - bvc_3bar_sum: sum of order flow delta of recent 3 bars [-3.0, +3.0] (sustained directional slope)
+    Computes 100% Data-First Session Cumulative Volume Delta (CVD) & Inflection using
+    Close Location Value (CLV = (2*Close - High - Low)/(High - Low)) weighted by Volume
+    (Stocks) or Range (Indices), or precomputed bvc_est_delta / cvd columns.
+    ZERO candle open-vs-close (close - open) formulas are ever used here.
     """
+    empty_res = {
+        'eval_bvc': 0.0, 'prev_bvc': 0.0, 'delta_inflection': 0.0,
+        'bvc_cum_ratio': 0.0, 'bvc_3bar_sum': 0.0,
+        'session_cvd': 0.0, 'cvd_slope3': 0.0,
+        'cvd_day_max': 0.0, 'cvd_day_min': 0.0,
+        'near_cvd_high': False, 'near_cvd_low': False,
+    }
     if df_slice is None or len(df_slice) < 3:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
+        return empty_res
 
-    bars_slice = df_slice.iloc[-6:-1] if len(df_slice) >= 6 else df_slice.iloc[:-1]
-    if len(bars_slice) < 2:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
+    closed_df = df_slice.iloc[:-1]
+    if hasattr(closed_df.index, 'date'):
+        today_date = df_slice.index[-1].date()
+        sess_df = closed_df[closed_df.index.date == today_date]
+        if sess_df.empty:
+            sess_df = closed_df
+    else:
+        sess_df = closed_df
 
-    price_chg = bars_slice['close'] - bars_slice['open']
-    std_val = float(price_chg.std()) if len(bars_slice) > 1 else 0.0
-    sigma = std_val if std_val > 0.01 else float((bars_slice['high'] - bars_slice['low']).mean() * 0.5)
-    sigma = max(0.01, sigma)
+    if len(sess_df) < 2:
+        return empty_res
 
-    bvc_z = np.clip(price_chg / sigma, -3.0, 3.0)
-    bvc_fraction = np.tanh(bvc_z)
+    # Pure Data Close Location Value (CLV in [-1, +1]) -> measures buying/selling pressure within bar range
+    hi = sess_df['high'].astype(float).values
+    lo = sess_df['low'].astype(float).values
+    cl = sess_df['close'].astype(float).values
+    rng = np.maximum(1e-6, hi - lo)
+    clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
 
-    eval_bvc = float(bvc_fraction.iloc[-1])
-    prev_bvc = float(bvc_fraction.iloc[-2]) if len(bvc_fraction) >= 2 else 0.0
+    if not is_index and 'volume' in sess_df.columns:
+        weights = np.maximum(0.0, sess_df['volume'].astype(float).values)
+    else:
+        weights = rng
+
+    # Use precomputed volume-weighted bvc_est_delta if available and valid
+    if 'bvc_est_delta' in sess_df.columns and sess_df['bvc_est_delta'].notna().all():
+        bar_deltas = sess_df['bvc_est_delta'].astype(float).values
+        # Normalized flow in [-1, +1] for threshold uniformity
+        norm_flow = np.where(weights > 0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), clv)
+    else:
+        bar_deltas = clv * weights
+        norm_flow = clv
+
+    if 'cvd' in sess_df.columns and sess_df['cvd'].notna().all() and not is_index:
+        # Anchor session CVD to start of today's session so prior-day cumulative offset doesn't bias sign
+        cvd_raw = sess_df['cvd'].astype(float).values
+        cvd_series = cvd_raw - cvd_raw[0] + bar_deltas[0]
+    else:
+        cvd_series = np.cumsum(bar_deltas)
+
+    eval_bvc = float(norm_flow[-1])
+    prev_bvc = float(norm_flow[-2]) if len(norm_flow) >= 2 else 0.0
     delta_inflection = round(eval_bvc - prev_bvc, 4)
 
-    # 3-bar cumulative directional delta sum
-    bvc_3bar_sum = round(float(bvc_fraction.iloc[-3:].sum()), 4) if len(bvc_fraction) >= 3 else eval_bvc
+    n_recent = min(5, len(norm_flow))
+    recent_w = weights[-n_recent:]
+    recent_f = norm_flow[-n_recent:]
+    tot_w = float(np.sum(recent_w))
+    bvc_cum_ratio = float(np.sum(recent_w * recent_f) / tot_w) if tot_w > 0 else float(np.mean(recent_f))
+    bvc_3bar_sum = round(float(np.sum(norm_flow[-3:])), 4) if len(norm_flow) >= 3 else eval_bvc
 
-    # Volume-weighted cumulative delta
-    if 'volume' in bars_slice.columns and not is_index:
-        weights = bars_slice['volume'].values.astype(float)
-        tot_w = float(np.sum(weights))
-        bvc_cum_ratio = float(np.sum(weights * bvc_fraction.values) / max(1.0, tot_w)) if tot_w > 0 else float(bvc_fraction.mean())
-    else:
-        rng_weights = (bars_slice['high'] - bars_slice['low']).values.astype(float)
-        tot_w = float(np.sum(rng_weights))
-        bvc_cum_ratio = float(np.sum(rng_weights * bvc_fraction.values) / max(0.1, tot_w)) if tot_w > 0 else float(bvc_fraction.mean())
+    session_cvd = float(cvd_series[-1])
+    cvd_3_ago = float(cvd_series[-4]) if len(cvd_series) >= 4 else 0.0
+    cvd_slope3 = float(session_cvd - cvd_3_ago)
+    cvd_day_max = float(np.max(cvd_series))
+    cvd_day_min = float(np.min(cvd_series))
 
-    return eval_bvc, prev_bvc, delta_inflection, round(bvc_cum_ratio, 4), bvc_3bar_sum
+    near_cvd_high = bool(session_cvd > 0.0 and cvd_day_max > 0.0 and session_cvd >= (0.90 * cvd_day_max))
+    near_cvd_low = bool(session_cvd < 0.0 and cvd_day_min < 0.0 and session_cvd <= (0.90 * cvd_day_min))
+
+    return {
+        'eval_bvc': round(eval_bvc, 4),
+        'prev_bvc': round(prev_bvc, 4),
+        'delta_inflection': delta_inflection,
+        'bvc_cum_ratio': round(bvc_cum_ratio, 4),
+        'bvc_3bar_sum': bvc_3bar_sum,
+        'session_cvd': round(session_cvd, 2),
+        'cvd_slope3': round(cvd_slope3, 2),
+        'cvd_day_max': round(cvd_day_max, 2),
+        'cvd_day_min': round(cvd_day_min, 2),
+        'near_cvd_high': near_cvd_high,
+        'near_cvd_low': near_cvd_low,
+    }
+
+
+def compute_bar_delta_proxy(df_slice: pd.DataFrame, is_index: bool = False) -> Tuple[float, float, float, float, float]:
+    """
+    Backward-compatible 5-tuple wrapper delegating strictly to compute_real_session_cvd (ZERO close-open).
+    """
+    res = compute_real_session_cvd(df_slice, is_index=is_index)
+    return (
+        res['eval_bvc'],
+        res['prev_bvc'],
+        res['delta_inflection'],
+        res['bvc_cum_ratio'],
+        res['bvc_3bar_sum'],
+    )
 
 
 # =========================================================================
@@ -295,7 +356,7 @@ def evaluate_5pillar_stock_engine(
             prior_3d_low = float(prior_slice['low'].min())
 
     # =========================================================================
-    # PILLAR 1: VOLUME & DYNAMIC 3-TIER CASH TURNOVER GATE
+    # GATE 1 (100% DATA): CASH TURNOVER, ZERO-BYPASS RVOL, 3-BAR RVOL & ATR FLOOR
     # =========================================================================
     turnover_cr = (eval_close * eval_vol) / 1e7
     bars_5_turnover = []
@@ -304,56 +365,56 @@ def evaluate_5pillar_stock_engine(
         bars_5_turnover.append((float(b_item.get('close', 0.0)) * float(b_item.get('volume', 0.0))) / 1e7)
     turnover_15m = float(sum(bars_5_turnover)) if bars_5_turnover else turnover_cr
 
-    # 3-Tier Dynamic Cash Turnover Thresholds based on Spot Price:
-    # Tier 1 (Ultra High-Priced >= Rs 10,000, e.g. MRF, BOSCHLTD, PAGEIND, SHREECEM):
-    #   15m Turnover >= Rs 2.5 Cr (or 1-bar >= Rs 0.80 Cr)
-    # Tier 2 (High-Priced Rs 2,000 to Rs 10,000, e.g. TCS, INFY, BHARTIARTL, BAJFINANCE):
-    #   15m Turnover >= Rs 6.0 Cr (or 1-bar >= Rs 2.0 Cr)
-    # Tier 3 (Standard / Mid / Low Priced < Rs 2,000, e.g. TATASTEEL, SBIN, RELIANCE):
-    #   15m Turnover >= Rs 12.0 Cr (or 1-bar >= Rs 3.5 Cr)
     if eval_close >= 10000.0:
-        min_turnover_15m = 2.5
-        min_turnover_bar = 0.80
-        tier_p1_base = 2.5
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 2.5, 0.80, 2.5
     elif eval_close >= 2000.0:
-        min_turnover_15m = 6.0
-        min_turnover_bar = 2.0
-        tier_p1_base = 6.0
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 6.0, 2.0, 6.0
     else:
-        min_turnover_15m = 12.0
-        min_turnover_bar = 3.5
-        tier_p1_base = 12.0
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 12.0, 3.5, 12.0
 
-    # Hard Gate 1: Strict Tiered Cash Turnover Floor (Filters illiquid / dead stocks)
+    # Hard Gate 1A: Strict Tiered Cash Turnover Floor
     if turnover_15m < min_turnover_15m and turnover_cr < min_turnover_bar:
         return None
 
-    # RVOL Calculation
+    # RVOL Calculation (ZERO bypass!)
     hist_slot_vol = float(eval_bar.get('hist_slot_vol', 0.0))
     comp_vol_med = float(comp_bars['volume'].median()) if 'volume' in comp_bars else 1000.0
     base_vol = max(100.0, hist_slot_vol if hist_slot_vol > 0 else comp_vol_med)
     real_rvol = round(eval_vol / max(1.0, base_vol), 2)
 
-    # Hard Gate 1: Minimum RVOL Floor or Institutional Cash Turnover Surge
-    # Ensures high-turnover institutional stocks (>= 1.5x Tier Base) are not blocked by mid-day volume taper
-    if real_rvol < 1.15 and turnover_15m < (tier_p1_base * 1.5):
+    # Sustained 3-bar volume RVOL
+    vol_3bar = float(df_slice.iloc[-4:-1]['volume'].mean()) if len(df_slice) >= 4 else eval_vol
+    rvol_3bar = round(vol_3bar / max(1.0, base_vol), 2)
+
+    # Time-aware RVOL Gate: Pre-09:42 requires >= 3.0x; thereafter >= 2.0x (ZERO turnover bypass)
+    eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
+    eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
+    min_rvol_req = 3.0 if eval_mins < 582 else 2.0
+    if real_rvol < min_rvol_req or rvol_3bar < 1.50:
+        return None
+
+    # ATR Volatility Floor (>= 1.80% daily ATR so Balanced % Target/BE is mathematically achievable)
+    atr_pct = (atr / max(1.0, eval_close)) * 100.0
+    if atr_pct < 1.80:
         return None
 
     # Pillar 1 Score (0 - 25 pts)
-    rvol_component = min(15.0, max(8.0, real_rvol * 8.0))
+    rvol_component = min(15.0, max(8.0, real_rvol * 5.0))
     turnover_component = min(10.0, max(4.0, (turnover_15m / tier_p1_base) * 5.0))
     p1_score = round(min(25.0, rvol_component + turnover_component), 2)
 
     # =========================================================================
-    # PILLAR 2: CVD / BVC DIRECTIONAL DELTA GATE (ZERO abs())
+    # GATE 2 (100% DATA): SESSION CVD & ORDER FLOW DELTA (ZERO CANDLE CHECKS)
     # =========================================================================
-    eval_bvc, prev_bvc, delta_inflection, bvc_cum_ratio, bvc_3bar_sum = compute_bar_delta_proxy(df_slice, is_index=False)
-
-    # Quantitative Volume Absorption Check (High Volume + Compressed Candle Body = Absorption Veto)
-    # If volume is >= 1.50x normal but candle body is < 25% of bar range, smart money is absorbing at the level!
-    comp_rng_med = float((comp_bars['high'] - comp_bars['low']).median()) if len(comp_bars) > 0 else bar_rng
-    body_rng = abs(eval_close - eval_open)
-    is_absorption_bar = (real_rvol >= 1.50 and body_rng < (0.25 * bar_rng) and bar_rng <= comp_rng_med)
+    cvd_data = compute_real_session_cvd(df_slice, is_index=False)
+    eval_bvc = cvd_data['eval_bvc']
+    delta_inflection = cvd_data['delta_inflection']
+    bvc_cum_ratio = cvd_data['bvc_cum_ratio']
+    bvc_3bar_sum = cvd_data['bvc_3bar_sum']
+    session_cvd = cvd_data['session_cvd']
+    cvd_slope3 = cvd_data['cvd_slope3']
+    near_cvd_high = cvd_data['near_cvd_high']
+    near_cvd_low = cvd_data['near_cvd_low']
 
     # Direction Selection based on Macro Regime (Data determines trade direction)
     if target_direction:
@@ -368,93 +429,75 @@ def evaluate_5pillar_stock_engine(
     if not directions_to_test:
         return None
 
-    # Profile & Value Area parameters
+    # Profile & Value Area parameters (Pure Volume-Price Math)
     prof = compute_volume_profile(df_slice, daily_atr=atr, is_index=False)
     vwap = prof['vwap']
     vah = prof['vah']
     val = prof['val']
     poc = prof['poc']
 
+    nifty_pct = float(nifty_regime.get('nifty_pct', 0.0) or 0.0)
+    vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
+    rel_alpha_pct = pct_change - nifty_pct
+
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
-        # PILLAR 2 HARD GATE: STRICT DIRECTIONAL DELTA (ZERO abs()!)
+        # GATE 2 DIRECTIONAL FLOW VALIDATION (ZERO abs(), ZERO candle shapes)
         # ---------------------------------------------------------------------
         if direction == 'CALL':
-            # Hard Gate: BVC delta MUST be strictly positive, and 3-bar sum strictly positive
-            if eval_bvc < 0.15:
+            if eval_bvc < 0.15 or eval_bvc <= 0.0 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum <= 0.0:
                 continue
             if delta_inflection < 0.05 and bvc_cum_ratio < 0.05 and eval_bvc < 0.35:
                 continue
-            if eval_bvc <= 0.0 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum <= 0.0:
+            if session_cvd <= 0.0 or cvd_slope3 <= 0.0 or not near_cvd_high:
                 continue
-            if is_absorption_bar and eval_close >= (day_high * 0.995):
-                # Buying absorption at resistance (operators unloading into retail bids)
-                continue
-            p2_score = round(min(25.0, (eval_bvc * 12.0) + (max(0.0, delta_inflection) * 8.0) + (max(0.0, bvc_cum_ratio) * 5.0)), 2)
+            p2_score = round(min(25.0, 6.0 + (eval_bvc * 14.0) + (max(0.0, delta_inflection) * 6.0) + (max(0.0, bvc_cum_ratio) * 10.0)), 2)
         else:  # PUT
-            # Hard Gate: BVC delta MUST be strictly negative, and 3-bar sum strictly negative
-            if eval_bvc > -0.15:
+            if eval_bvc > -0.15 or eval_bvc >= 0.0 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum >= 0.0:
                 continue
             if delta_inflection > -0.05 and bvc_cum_ratio > -0.05 and eval_bvc > -0.35:
                 continue
-            if eval_bvc >= 0.0 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum >= 0.0:
+            if session_cvd >= 0.0 or cvd_slope3 >= 0.0 or not near_cvd_low:
                 continue
-            if is_absorption_bar and eval_close <= (day_low * 1.005):
-                # Selling absorption at support (operators buying into retail panic)
-                continue
-            p2_score = round(min(25.0, (abs(eval_bvc) * 12.0) + (max(0.0, -delta_inflection) * 8.0) + (max(0.0, -bvc_cum_ratio) * 5.0)), 2)
+            p2_score = round(min(25.0, 6.0 + (abs(eval_bvc) * 14.0) + (max(0.0, -delta_inflection) * 6.0) + (max(0.0, -bvc_cum_ratio) * 10.0)), 2)
 
         # ---------------------------------------------------------------------
-        # PILLAR 3 HARD GATE: WYCKOFF VOLUME PROFILE ACCEPTANCE & REVERSAL SETUP
-        # Dual-Setup Architecture:
-        # 1. Breakout / Expansion: Price accepted outside Value Area (CALL > VAH, PUT < VAL)
-        # 2. Institutional Reversal / Absorption: Price sweeps extreme and reverses with strong delta
+        # GATE 3 (100% DATA): PURE NUMERICAL LEVELS, NIFTY SYNC, REL-ALPHA & WALL CLEARANCE
+        # ZERO candle checks (no eval_open, no retest_bounce, no candle streak)
         # ---------------------------------------------------------------------
         is_breakout = False
         is_reversal = False
 
         if direction == 'CALL':
-            # 1. Multi-Level Cash Chart Resistance Clearance Gate (Day High, PDH, 3-Day High)
-            res_walls = [day_high_prior]
+            # Nifty Macro VWAP + CVD Alignment
+            if not (nifty_regime.get('nifty_above_vwap', True) and nifty_regime.get('nifty_cvd_pos', True)):
+                continue
+            # Relative Alpha Gate: Stock must outperform Nifty by >= +1.00%
+            if rel_alpha_pct < 1.00:
+                continue
+
+            # Multi-Level Structural Cash Resistance Clearance Gate (PDH, 3-Day High)
+            res_walls = []
             if pdh is not None and pdh > 0:
                 res_walls.append(pdh)
             if prior_3d_high is not None and prior_3d_high > 0:
                 res_walls.append(prior_3d_high)
 
-            # If any overhead resistance sits within < 0.60% above eval_close, VETO (Trapped Supply Wall)
-            # If price has already broken above the wall (eval_close >= wall), path is clear!
             wall_blocked = False
             for w in res_walls:
-                if w > eval_close:
-                    dist_to_w = (w - eval_close) / eval_close
-                    if dist_to_w < 0.0060:
-                        wall_blocked = True
-                        break
-
-            if wall_blocked:
-                continue  # CASH_WALL_CLEARANCE_VETO
-
-            # Dalton Acceptance: 2 consecutive closes >= VAH or Retest Bounce off VAH
-            two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
-            retest_bounce = (prev_low <= (vah * 1.001)) and (eval_close > prev_high) and (eval_close > eval_open)
-
-            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
-            consecutive_expansion_bars = 0
-            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
-                if float(df_slice.iloc[idx_c]['close']) >= (vah * 0.999):
-                    consecutive_expansion_bars += 1
-                else:
+                if w > eval_close and ((w - eval_close) / eval_close) < 0.0050:
+                    wall_blocked = True
                     break
+            if wall_blocked:
+                continue
 
-            # Setup 1: Fresh Base Breakout / Value Expansion
-            if eval_close > vwap and (two_bar_accepted or retest_bounce) and eval_close >= (poc * 0.998):
-                if eval_close <= (vwap * 1.020):  # Anti-top chasing guard
-                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of expansion, or fresh retest bounce
-                    if consecutive_expansion_bars <= 2 or retest_bounce:
-                        is_breakout = True
+            # Pure Numerical Breakout Acceptance: strictly above PDH (broken resistance!) & VWAP band 0.25%..1.50%
+            pdh_clear = (pdh is None or pdh <= 0 or eval_close >= (pdh * 0.9995))
+            two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
+            if (0.25 <= vwap_dist_pct <= 1.50) and two_bar_accepted and eval_close >= (poc * 0.998) and pdh_clear:
+                is_breakout = True
 
-            # Setup 2: Institutional Support Sweep Reversal (Wyckoff Spring)
-            # Swept day low, recent 15-bar swing low, or tested VAL support with buying absorption
+            # Pure Numerical Support Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
             recent_15_low = float(comp_bars['low'].tail(15).min()) if len(comp_bars) >= 15 else day_low
             low_swept = (
                 (comp_bars['low'].tail(3).min() <= (day_low * 1.003)) or
@@ -462,67 +505,51 @@ def evaluate_5pillar_stock_engine(
                 (eval_low <= (val * 1.003)) or
                 (comp_bars['low'].tail(3).min() <= (recent_15_low + (atr * 0.05)))
             )
-            support_reclaimed = (eval_close >= (val * 0.998)) and (eval_close > eval_open)
+            support_reclaimed_level = (eval_close >= (val * 0.998))
             buying_absorption = (eval_bvc >= 0.20) and (delta_inflection >= 0.10 or bvc_cum_ratio >= 0.10)
             runway_to_vwap = ((vwap - eval_close) / eval_close) if vwap > eval_close else 0.0
-            if low_swept and support_reclaimed and buying_absorption and eval_close <= (vwap * 1.010):
-                # Reversal requires at least 0.50% upside room to VWAP/POC target
+            if low_swept and support_reclaimed_level and buying_absorption and eval_close <= (vwap * 1.010):
                 if runway_to_vwap >= 0.0050 or eval_close < (vwap * 0.995):
                     is_reversal = True
 
             if not (is_breakout or is_reversal):
                 continue
 
-            # Macro Beta / Nifty Freeze Veto:
-            # If Nifty is locked in a tight dead chop box (< 15 pts range) and stock is in breakout mode,
-            # require exceptional relative strength (RVOL >= 1.75x)
-            if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 1.75:
+            if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
             p3_score = 25.0 if is_breakout else 22.0
 
         else:  # PUT
-            # 1. Multi-Level Cash Chart Support Clearance Gate (Day Low, PDL, 3-Day Low)
-            sup_walls = [day_low_prior]
+            # Nifty Macro VWAP + CVD Alignment
+            if not (nifty_regime.get('nifty_below_vwap', True) and nifty_regime.get('nifty_cvd_neg', True)):
+                continue
+            # Relative Alpha Gate: Stock must underperform Nifty by <= -1.00%
+            if rel_alpha_pct > -1.00:
+                continue
+
+            # Multi-Level Structural Cash Support Clearance Gate (PDL, 3-Day Low)
+            sup_walls = []
             if pdl is not None and pdl > 0:
                 sup_walls.append(pdl)
             if prior_3d_low is not None and prior_3d_low > 0:
                 sup_walls.append(prior_3d_low)
 
-            # If any underlying support sits within < 0.60% below eval_close, VETO (Trapped Demand Wall)
-            # If price has already broken below the wall (eval_close <= wall), path is clear!
             wall_blocked = False
             for w in sup_walls:
-                if w < eval_close:
-                    dist_to_w = (eval_close - w) / eval_close
-                    if dist_to_w < 0.0060:
-                        wall_blocked = True
-                        break
-
-            if wall_blocked:
-                continue  # CASH_WALL_CLEARANCE_VETO
-
-            # Dalton Acceptance: 2 consecutive closes <= VAL or Retest Rejection off VAL
-            two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
-            retest_rejected = (prev_high >= (val * 0.999)) and (eval_close < prev_low) and (eval_close < eval_open)
-
-            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
-            consecutive_expansion_bars = 0
-            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
-                if float(df_slice.iloc[idx_c]['close']) <= (val * 1.001):
-                    consecutive_expansion_bars += 1
-                else:
+                if w < eval_close and ((eval_close - w) / eval_close) < 0.0050:
+                    wall_blocked = True
                     break
+            if wall_blocked:
+                continue
 
-            # Setup 1: Fresh Base Breakdown / Value Expansion
-            if eval_close < vwap and (two_bar_accepted or retest_rejected) and eval_close <= (poc * 1.002):
-                if eval_close >= (vwap * 0.980):  # Anti-bottom chasing guard
-                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of breakdown, or fresh retest rejection
-                    if consecutive_expansion_bars <= 2 or retest_rejected:
-                        is_breakout = True
+            # Pure Numerical Breakdown Acceptance: strictly below PDL (broken support!) & VWAP band -1.50%..-0.25%
+            pdl_clear = (pdl is None or pdl <= 0 or eval_close <= (pdl * 1.0005))
+            two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
+            if (-1.50 <= vwap_dist_pct <= -0.25) and two_bar_accepted and eval_close <= (poc * 1.002) and pdl_clear:
+                is_breakout = True
 
-            # Setup 2: Institutional Resistance Sweep Reversal (Wyckoff Upthrust)
-            # Swept day high, recent 15-bar swing high, or tested VAH resistance with selling absorption
+            # Pure Numerical Resistance Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
             recent_15_high = float(comp_bars['high'].tail(15).max()) if len(comp_bars) >= 15 else day_high
             high_swept = (
                 (comp_bars['high'].tail(3).max() >= (day_high * 0.997)) or
@@ -530,35 +557,32 @@ def evaluate_5pillar_stock_engine(
                 (eval_high >= (vah * 0.997)) or
                 (comp_bars['high'].tail(3).max() >= (recent_15_high - (atr * 0.05)))
             )
-            resistance_rejected = (eval_close <= (vah * 1.002)) and (eval_close < eval_open)
+            resistance_rejected_level = (eval_close <= (vah * 1.002))
             selling_absorption = (eval_bvc <= -0.20) and (delta_inflection <= -0.10 or bvc_cum_ratio <= -0.10)
             runway_to_vwap = ((eval_close - vwap) / eval_close) if eval_close > vwap else 0.0
-            if high_swept and resistance_rejected and selling_absorption and eval_close >= (vwap * 0.990):
-                # Reversal requires at least 0.50% downside room to VWAP/POC target
+            if high_swept and resistance_rejected_level and selling_absorption and eval_close >= (vwap * 0.990):
                 if runway_to_vwap >= 0.0050 or eval_close > (vwap * 1.005):
                     is_reversal = True
 
             if not (is_breakout or is_reversal):
                 continue
 
-            # Macro Beta / Nifty Freeze Veto:
-            # If Nifty is locked in a tight dead chop box (< 15 pts range) and stock is in breakout mode,
-            # require exceptional relative strength (RVOL >= 1.75x)
-            if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 1.75:
+            if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
             p3_score = 25.0 if is_breakout else 22.0
 
         # ---------------------------------------------------------------------
-        # PILLAR 4 HARD GATE: LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
+        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
         # ---------------------------------------------------------------------
-        target_dist = 60.0 if eval_close >= 1500.0 else max(20.0, eval_close * 0.020)
+        target_dist = round(eval_close * 0.0100, 2)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
 
         if opt_override is not None:
             opt = opt_override
         else:
-            time.sleep(1.0)
+            if not getattr(data_feed, 'is_backtest', False):
+                time.sleep(1.0)
             opt = data_feed.compute_option_pricing(
                 spot_price=eval_close,
                 direction=direction,
@@ -582,59 +606,59 @@ def evaluate_5pillar_stock_engine(
         p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
 
         # ---------------------------------------------------------------------
-        # PILLAR 5: EXECUTION MOMENTUM IMPULSE & TIMING GUARD
-        # Evaluated strictly AFTER Pillars 1-4 Data have all fully passed!
-        # Prevents entries on lazy, compressed doji drift that suffers theta decay.
-        # Requires an active institutional volatility impulse (>= 1.30x median range & >= 60% solid body).
+        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION, ABSORPTION, STREAK & CLIMAX
+        # Executed ONLY AFTER Data Gates 1-4 have ALL fully passed!
         # ---------------------------------------------------------------------
         comp_ranges = comp_bars['high'] - comp_bars['low']
         median_bar_rng = float(comp_ranges.median()) if len(comp_ranges) > 0 else bar_rng
         median_bar_rng = max(0.05, median_bar_rng)
         range_expansion = round(bar_rng / median_bar_rng, 2)
+        comp_rng_med = median_bar_rng
 
         body_rng = abs(eval_close - eval_open)
         body_ratio = round(body_rng / max(0.01, bar_rng), 2)
 
-        # Adverse collapse check (never buy a freefall dump or sell a vertical squeeze)
+        # 1. Single-Bar Exhaustion Spike Guard (Never chase > 2.2% single-bar vertical climax)
+        if (bar_rng / max(1.0, eval_close)) > 0.022:
+            continue
+
+        # 2. High-Volume Compressed-Body Absorption Veto at Day Extremes
+        is_absorption_bar = (real_rvol >= 1.50 and body_rng < (0.25 * bar_rng) and bar_rng <= comp_rng_med)
+        if direction == 'CALL' and is_absorption_bar and eval_close >= (day_high * 0.995):
+            continue
+        if direction == 'PUT' and is_absorption_bar and eval_close <= (day_low * 1.005):
+            continue
+
+        # 3. Adverse Collapse Check (never buy a freefall dump or sell a vertical squeeze)
         if direction == 'CALL':
             is_dead_low_dump = (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * 0.995)
             if is_dead_low_dump:
                 continue
-        else:  # PUT
+        else:
             is_dead_high_spike = (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * 1.005)
             if is_dead_high_spike:
                 continue
 
-        # Institutional Momentum Impulse Verification:
+        # 4. Institutional Momentum Impulse & Solid Candle Verification (Gate 3 VWAP <= 1.50% guards overextension)
         if is_breakout:
-            # 1. Range Expansion: Candle must show institutional volatility expansion (>= 1.30x median range OR >= 0.35% bar range)
-            if range_expansion < 1.30 and bar_rng < (eval_close * 0.0035):
-                continue  # Sluggish / compressed drift -> VETO to eliminate theta decay!
-
-            # 2. Solid Directional Body: Minimum 60% solid body (no indecisive dojis / long-wick chop)
-            if body_ratio < 0.60:
-                continue  # Indecisive candle / spinning top -> VETO!
-
-            # 3. Strict Directional Candle Close
+            if range_expansion < 1.25 and bar_rng < (eval_close * 0.0035):
+                continue
+            if body_ratio < 0.55:
+                continue
             if direction == 'CALL' and eval_close <= eval_open:
-                continue  # Breakout CALL must be a solid green expansion bar!
+                continue
             if direction == 'PUT' and eval_close >= eval_open:
-                continue  # Breakdown PUT must be a solid red expansion bar!
-
+                continue
         elif is_reversal:
-            # Wyckoff Spring / Upthrust Reversal Body & Wick Verification:
             if direction == 'CALL':
-                # Spring: Price swept lows and closed strong green in the upper 40% of the bar
                 closed_in_upper = (eval_close >= (eval_high - 0.40 * bar_rng)) and (eval_close > eval_open)
                 if not closed_in_upper:
                     continue
-            else:  # PUT
-                # Upthrust: Price swept highs and closed strong red in the lower 40% of the bar
+            else:
                 closed_in_lower = (eval_close <= (eval_low + 0.40 * bar_rng)) and (eval_close < eval_open)
                 if not closed_in_lower:
                     continue
 
-        # Pillar 5 Score: 0 to 5 pts (High-conviction impulse gets full 5.0 pts)
         is_clean_impulse = (range_expansion >= 1.40 and body_ratio >= 0.65)
         p5_score = 5.0 if is_clean_impulse else (4.0 if body_ratio >= 0.60 else 3.0)
 
@@ -773,9 +797,9 @@ def evaluate_5pillar_index_engine(
             prior_3d_low = float(prior_slice['low'].min())
 
     # =========================================================================
-    # PILLAR 1: RANGE RVOL & POINT RANGE FLOOR GATE
+    # GATE 1 (100% DATA): INDEX RANGE RVOL (TIME-AWARE) & POINT RANGE FLOOR
     # =========================================================================
-    min_idx_rng = 25.0 if sym_clean == 'BANKNIFTY' else 10.0
+    min_idx_rng = 35.0 if sym_clean == 'BANKNIFTY' else 15.0
     if bar_rng < min_idx_rng:
         return None
 
@@ -785,15 +809,26 @@ def evaluate_5pillar_index_engine(
     median_rng = float(comp_rngs.median()) if len(comp_rngs) > 0 else (45.0 if sym_clean == 'BANKNIFTY' else 15.0)
     idx_rvol = round(bar_rng / max(15.0 if sym_clean == 'BANKNIFTY' else 8.0, median_rng), 2)
 
-    if idx_rvol < 1.05 and bar_rng < (1.35 * min_idx_rng):
+    eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
+    eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
+    min_idx_rvol = 2.25 if eval_mins < 582 else 1.15
+    if idx_rvol < min_idx_rvol:
         return None
 
     p1_score = round(min(25.0, 12.0 + min(13.0, max(0.0, (bar_rng - min_idx_rng) / min_idx_rng * 12.0))), 2)
 
     # =========================================================================
-    # PILLAR 2: TRUE RANGE CVD DELTA GATE (ZERO abs())
+    # GATE 2 (100% DATA): TRUE RANGE SESSION CVD & BANKING HEAVYWEIGHT CONFLUENCE
     # =========================================================================
-    eval_bvc, prev_bvc, delta_inflection, bvc_cum_ratio, bvc_3bar_sum = compute_bar_delta_proxy(df_slice, is_index=True)
+    cvd_data = compute_real_session_cvd(df_slice, is_index=True)
+    eval_bvc = cvd_data['eval_bvc']
+    delta_inflection = cvd_data['delta_inflection']
+    bvc_cum_ratio = cvd_data['bvc_cum_ratio']
+    bvc_3bar_sum = cvd_data['bvc_3bar_sum']
+    session_cvd = cvd_data['session_cvd']
+    cvd_slope3 = cvd_data['cvd_slope3']
+    near_cvd_high = cvd_data['near_cvd_high']
+    near_cvd_low = cvd_data['near_cvd_low']
 
     # Banking / Heavyweight Confluence Check (Evaluates Intraday Trend, NOT Day-to-Day Gap!)
     heavy_call_allow = True
@@ -810,7 +845,6 @@ def evaluate_5pillar_index_engine(
                     pass
         if heavy_pcts:
             avg_heavy = float(np.mean(heavy_pcts))
-            # Intraday momentum filter
             if avg_heavy < -0.30:
                 heavy_call_allow = False
             if avg_heavy > 0.30:
@@ -839,79 +873,57 @@ def evaluate_5pillar_index_engine(
     val = prof['val']
     poc = prof['poc']
 
-    # Index Runway Thresholds
-    min_idx_runway = 100.0 if sym_clean == 'BANKNIFTY' else (25.0 if sym_clean == 'MIDCPNIFTY' else 35.0)
+    vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
+    # Index Runway Thresholds matched to Balanced T1 (BN 110, FN 50, NIFTY 45, MIDCP 30)
+    min_idx_runway = 110.0 if sym_clean == 'BANKNIFTY' else (50.0 if sym_clean == 'FINNIFTY' else (30.0 if sym_clean == 'MIDCPNIFTY' else 45.0))
 
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
-        # PILLAR 2 HARD GATE: STRICT DIRECTIONAL DELTA (ZERO abs())
+        # GATE 2 DIRECTIONAL FLOW VALIDATION (ZERO abs(), ZERO candle checks)
         # ---------------------------------------------------------------------
         if direction == 'CALL':
-            if eval_bvc < 0.15:
+            if eval_bvc < 0.15 or eval_bvc <= 0.0 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum <= 0.0:
                 continue
             if delta_inflection < 0.05 and bvc_cum_ratio < 0.05 and eval_bvc < 0.35:
                 continue
-            if eval_bvc <= 0.0 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum <= 0.0:
+            if session_cvd <= 0.0 or cvd_slope3 <= 0.0 or not near_cvd_high:
                 continue
-            p2_score = round(min(25.0, (eval_bvc * 12.0) + (max(0.0, delta_inflection) * 8.0) + (max(0.0, bvc_cum_ratio) * 5.0)), 2)
+            p2_score = round(min(25.0, 6.0 + (eval_bvc * 14.0) + (max(0.0, delta_inflection) * 6.0) + (max(0.0, bvc_cum_ratio) * 10.0)), 2)
         else:  # PUT
-            if eval_bvc > -0.15:
+            if eval_bvc > -0.15 or eval_bvc >= 0.0 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum >= 0.0:
                 continue
             if delta_inflection > -0.05 and bvc_cum_ratio > -0.05 and eval_bvc > -0.35:
                 continue
-            if eval_bvc >= 0.0 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum >= 0.0:
+            if session_cvd >= 0.0 or cvd_slope3 >= 0.0 or not near_cvd_low:
                 continue
-            p2_score = round(min(25.0, (abs(eval_bvc) * 12.0) + (max(0.0, -delta_inflection) * 8.0) + (max(0.0, -bvc_cum_ratio) * 5.0)), 2)
+            p2_score = round(min(25.0, 6.0 + (abs(eval_bvc) * 14.0) + (max(0.0, -delta_inflection) * 6.0) + (max(0.0, -bvc_cum_ratio) * 10.0)), 2)
 
         # ---------------------------------------------------------------------
-        # PILLAR 3 HARD GATE: WYCKOFF VOLUME PROFILE ACCEPTANCE & REVERSAL SETUP
-        # Dual-Setup Architecture: Breakout vs Institutional Reversal Absorption
+        # GATE 3 (100% DATA): PURE NUMERICAL LEVELS, VWAP BAND & WALL CLEARANCE
+        # ZERO candle checks (no eval_open, no retest_bounce, no candle streak)
         # ---------------------------------------------------------------------
         is_breakout = False
         is_reversal = False
 
         if direction == 'CALL':
-            # Index Resistance Clearance Gate (Day High, PDH, 3-Day High)
-            res_walls = [day_high_prior]
+            res_walls = []
             if pdh is not None and pdh > 0:
                 res_walls.append(pdh)
             if prior_3d_high is not None and prior_3d_high > 0:
                 res_walls.append(prior_3d_high)
 
-            # If any overhead resistance sits within < min_idx_runway pts above eval_close, VETO
-            # If price has already broken above the wall (eval_close >= wall), path is clear!
             wall_blocked = False
             for w in res_walls:
-                if w > eval_close:
-                    pts_to_w = w - eval_close
-                    if pts_to_w < min_idx_runway:
-                        wall_blocked = True
-                        break
-
-            if wall_blocked:
-                continue  # INDEX_CASH_WALL_CLEARANCE_VETO
-
-            # Dalton Acceptance: 2 consecutive closes >= VAH or Retest Bounce off VAH
-            two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
-            retest_bounce = (prev_low <= (vah * 1.001)) and (eval_close > prev_high) and (eval_close > eval_open)
-
-            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
-            consecutive_expansion_bars = 0
-            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
-                if float(df_slice.iloc[idx_c]['close']) >= (vah * 0.999):
-                    consecutive_expansion_bars += 1
-                else:
+                if w > eval_close and (w - eval_close) < (min_idx_runway * 0.65):
+                    wall_blocked = True
                     break
+            if wall_blocked:
+                continue
 
-            # Setup 1: Index Base Breakout / Value Expansion
-            if eval_close > vwap and (two_bar_accepted or retest_bounce):
-                if eval_close <= (vwap * 1.018):  # Anti-top chasing guard
-                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of expansion, or fresh retest bounce
-                    if consecutive_expansion_bars <= 2 or retest_bounce:
-                        is_breakout = True
+            two_bar_accepted = (eval_close >= vah) and (prev_close >= (vah * 0.999))
+            if (0.20 <= vwap_dist_pct <= 1.50) and two_bar_accepted:
+                is_breakout = True
 
-            # Setup 2: Institutional Index Support Reversal (Spring / Bottom Reclaim)
-            # Swept swing low, day low, or tested VAL support with buying absorption
             idx_buffer = 30.0 if sym_clean == 'BANKNIFTY' else 12.0
             recent_15_low = float(comp_bars['low'].tail(15).min()) if len(comp_bars) >= 15 else day_low
             low_swept = (
@@ -921,11 +933,10 @@ def evaluate_5pillar_index_engine(
                 (eval_low <= val + idx_buffer) or
                 (comp_bars['low'].tail(3).min() <= recent_15_low + idx_buffer)
             )
-            support_reclaimed = (eval_close >= (val * 0.998)) and (eval_close > eval_open)
+            support_reclaimed_level = (eval_close >= (val * 0.998))
             buying_absorption = (eval_bvc >= 0.20) and (delta_inflection >= 0.10 or bvc_cum_ratio >= 0.10)
             pts_to_vwap = (vwap - eval_close) if vwap > eval_close else 0.0
-            if low_swept and support_reclaimed and buying_absorption and eval_close <= (vwap * 1.010):
-                # Reversal requires point room to VWAP
+            if low_swept and support_reclaimed_level and buying_absorption and eval_close <= (vwap * 1.010):
                 if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close < (vwap - 5.0):
                     is_reversal = True
 
@@ -933,47 +944,24 @@ def evaluate_5pillar_index_engine(
                 continue
             p3_score = 25.0 if is_breakout else 22.0
         else:  # PUT
-            # Index Support Clearance Gate (Day Low, PDL, 3-Day Low)
-            sup_walls = [day_low_prior]
+            sup_walls = []
             if pdl is not None and pdl > 0:
                 sup_walls.append(pdl)
             if prior_3d_low is not None and prior_3d_low > 0:
                 sup_walls.append(prior_3d_low)
 
-            # If any underlying support sits within < min_idx_runway pts below eval_close, VETO
-            # If price has already broken below the wall (eval_close <= wall), path is clear!
             wall_blocked = False
             for w in sup_walls:
-                if w < eval_close:
-                    pts_to_w = eval_close - w
-                    if pts_to_w < min_idx_runway:
-                        wall_blocked = True
-                        break
-
-            if wall_blocked:
-                continue  # INDEX_CASH_WALL_CLEARANCE_VETO
-
-            # Dalton Acceptance: 2 consecutive closes <= VAL or Retest Rejection off VAL
-            two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
-            retest_rejected = (prev_high >= (val * 0.999)) and (eval_close < prev_low) and (eval_close < eval_open)
-
-            # Expansion Bar Counter (Strict 1st or 2nd Candle Only, Anti-Climax Veto)
-            consecutive_expansion_bars = 0
-            for idx_c in range(len(df_slice) - 2, max(-1, len(df_slice) - 8), -1):
-                if float(df_slice.iloc[idx_c]['close']) <= (val * 1.001):
-                    consecutive_expansion_bars += 1
-                else:
+                if w < eval_close and (eval_close - w) < (min_idx_runway * 0.65):
+                    wall_blocked = True
                     break
+            if wall_blocked:
+                continue
 
-            # Setup 1: Index Base Breakdown / Value Expansion
-            if eval_close < vwap and (two_bar_accepted or retest_rejected):
-                if eval_close >= (vwap * 0.982):  # Anti-bottom chasing guard
-                    # Anti-Climax VETO: Only enter on Bar #1 or #2 of breakdown, or fresh retest rejection
-                    if consecutive_expansion_bars <= 2 or retest_rejected:
-                        is_breakout = True
+            two_bar_accepted = (eval_close <= val) and (prev_close <= (val * 1.001))
+            if (-1.50 <= vwap_dist_pct <= -0.20) and two_bar_accepted:
+                is_breakout = True
 
-            # Setup 2: Institutional Index Top Resistance Reversal (Upthrust / Failed High)
-            # Swept swing high, day high, or tested VAH resistance with selling absorption
             idx_buffer = 30.0 if sym_clean == 'BANKNIFTY' else 12.0
             recent_15_high = float(comp_bars['high'].tail(15).max()) if len(comp_bars) >= 15 else day_high
             high_swept = (
@@ -983,11 +971,10 @@ def evaluate_5pillar_index_engine(
                 (eval_high >= vah - idx_buffer) or
                 (comp_bars['high'].tail(3).max() >= recent_15_high - idx_buffer)
             )
-            resistance_rejected = (eval_close <= (vah * 1.002)) and (eval_close < eval_open)
+            resistance_rejected_level = (eval_close <= (vah * 1.002))
             selling_absorption = (eval_bvc <= -0.20) and (delta_inflection <= -0.10 or bvc_cum_ratio <= -0.10)
             pts_to_vwap = (eval_close - vwap) if eval_close > vwap else 0.0
-            if high_swept and resistance_rejected and selling_absorption and eval_close >= (vwap * 0.990):
-                # Reversal requires point room to VWAP
+            if high_swept and resistance_rejected_level and selling_absorption and eval_close >= (vwap * 0.990):
                 if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close > (vwap + 5.0):
                     is_reversal = True
 
@@ -996,15 +983,16 @@ def evaluate_5pillar_index_engine(
             p3_score = 25.0 if is_breakout else 22.0
 
         # ---------------------------------------------------------------------
-        # PILLAR 4 HARD GATE: LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
+        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
         # ---------------------------------------------------------------------
-        target_dist = 150.0 if sym_clean == 'BANKNIFTY' else 60.0
+        target_dist = 110.0 if sym_clean == 'BANKNIFTY' else (50.0 if sym_clean == 'FINNIFTY' else 45.0)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
 
         if opt_override is not None:
             opt = opt_override
         else:
-            time.sleep(1.0)
+            if not getattr(data_feed, 'is_backtest', False):
+                time.sleep(1.0)
             opt = data_feed.compute_option_pricing(
                 spot_price=eval_close,
                 direction=direction,
@@ -1028,13 +1016,11 @@ def evaluate_5pillar_index_engine(
         p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
 
         # ---------------------------------------------------------------------
-        # PILLAR 5: INDEX EXECUTION MOMENTUM IMPULSE & TIMING GUARD
-        # Evaluated strictly AFTER Pillars 1-4 Data have all fully passed!
-        # Prevents index entries on tight dead chop that decays premium.
-        # Requires an active index volatility impulse (>= 1.25x median range & >= 60% solid body).
+        # GATE 5 (CANDLE STRICTLY LAST!): INDEX MOMENTUM IMPULSE, STREAK & SHAPE
+        # Evaluated strictly AFTER Data Gates 1-4 have ALL fully passed!
         # ---------------------------------------------------------------------
-        comp_clean = df_slice.iloc[1:-2].tail(8) if len(df_slice) > 3 else df_slice.iloc[:-2]
-        comp_ranges = comp_clean['high'] - comp_clean['low']
+        comp_clean_5 = df_slice.iloc[1:-2].tail(8) if len(df_slice) > 3 else df_slice.iloc[:-2]
+        comp_ranges = comp_clean_5['high'] - comp_clean_5['low']
         median_idx_rng = float(comp_ranges.median()) if len(comp_ranges) > 0 else (45.0 if sym_clean == 'BANKNIFTY' else 15.0)
         median_idx_rng = max(5.0, median_idx_rng)
         idx_range_expansion = round(bar_rng / median_idx_rng, 2)
@@ -1042,40 +1028,33 @@ def evaluate_5pillar_index_engine(
         idx_body_rng = abs(eval_close - eval_open)
         idx_body_ratio = round(idx_body_rng / max(0.5, bar_rng), 2)
 
-        # Adverse collapse check (never buy a freefall dump or sell a vertical squeeze)
+        # 1. Adverse collapse check
         if direction == 'CALL':
             is_dead_low_dump = (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * 0.997)
             if is_dead_low_dump:
                 continue
-        else:  # PUT
+        else:
             is_dead_high_spike = (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * 1.003)
             if is_dead_high_spike:
                 continue
 
-        # Index Momentum Impulse Verification:
+        # 2. Index Momentum Impulse & Solid Candle Body Verification (Gate 3 VWAP <= 1.50% guards overextension)
         min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else 15.0
         if is_breakout:
-            # 1. Range Expansion: Index candle must show momentum expansion (>= 1.25x median range OR >= min_impulse_pts)
             if idx_range_expansion < 1.25 and bar_rng < min_impulse_pts:
-                continue  # Sluggish index drift -> VETO to eliminate theta decay!
-
-            # 2. Solid Directional Body: Minimum 60% solid body
-            if idx_body_ratio < 0.60:
-                continue  # Indecisive index doji -> VETO!
-
-            # 3. Strict Directional Close
+                continue
+            if idx_body_ratio < 0.55:
+                continue
             if direction == 'CALL' and eval_close <= eval_open:
                 continue
             if direction == 'PUT' and eval_close >= eval_open:
                 continue
-
         elif is_reversal:
-            # Wyckoff Index Reversal Verification:
             if direction == 'CALL':
                 closed_in_upper = (eval_close >= (eval_high - 0.40 * bar_rng)) and (eval_close > eval_open)
                 if not closed_in_upper:
                     continue
-            else:  # PUT
+            else:
                 closed_in_lower = (eval_close <= (eval_low + 0.40 * bar_rng)) and (eval_close < eval_open)
                 if not closed_in_lower:
                     continue
@@ -1139,8 +1118,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
     def get_nifty_market_regime(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        Computes Nifty macro regime and 15-minute micro-volatility box.
-        Detects dead consolidation zones (15m range < 15 pts) to protect stocks from sideways chop.
+        Computes Nifty macro regime, 15-minute micro-volatility box, VWAP & Session CVD alignment.
         """
         base_regime = super().get_nifty_market_regime(force_refresh=force_refresh)
         try:
@@ -1150,12 +1128,30 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 rng_15m = float(recent_5['high'].max() - recent_5['low'].min())
                 base_regime['nifty_15m_range'] = round(rng_15m, 1)
                 base_regime['is_nifty_frozen'] = (rng_15m < 15.0)
+
+                n_prof = compute_volume_profile(df_nifty, daily_atr=150.0, is_index=True)
+                n_cvd = compute_real_session_cvd(df_nifty, is_index=True)
+                n_close = float(df_nifty.iloc[-2]['close'])
+                n_vwap = float(n_prof.get('vwap', n_close))
+                base_regime['nifty_vwap'] = round(n_vwap, 2)
+                base_regime['nifty_above_vwap'] = bool(n_close > n_vwap)
+                base_regime['nifty_below_vwap'] = bool(n_close < n_vwap)
+                base_regime['nifty_cvd_pos'] = bool(n_cvd['session_cvd'] > 0.0 and n_cvd['cvd_slope3'] > 0.0)
+                base_regime['nifty_cvd_neg'] = bool(n_cvd['session_cvd'] < 0.0 and n_cvd['cvd_slope3'] < 0.0)
             else:
                 base_regime['nifty_15m_range'] = 20.0
                 base_regime['is_nifty_frozen'] = False
-        except Exception as e:
+                base_regime['nifty_above_vwap'] = True
+                base_regime['nifty_below_vwap'] = True
+                base_regime['nifty_cvd_pos'] = True
+                base_regime['nifty_cvd_neg'] = True
+        except Exception:
             base_regime['nifty_15m_range'] = 20.0
             base_regime['is_nifty_frozen'] = False
+            base_regime['nifty_above_vwap'] = True
+            base_regime['nifty_below_vwap'] = True
+            base_regime['nifty_cvd_pos'] = True
+            base_regime['nifty_cvd_neg'] = True
 
         return base_regime
 
@@ -1313,29 +1309,143 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
     def run_authoritative_5day_backtest(self):
         """
         Executes the authoritative 5-day backtest across historical 3-minute bars
-        using the strict 5-Pillar Institutional Engine.
+        using the strict Data-First, Candle Strictly Last (Gate 5) 5-Pillar Engine.
         """
         print("==========================================================================")
         print("   ALPHA 5-PILLAR INSTITUTIONAL ENGINE: 5-DAY AUTHORITATIVE BACKTEST")
-        print("   Fail-Closed, Zero Synthetic, Data-First (Candle Last, Zero abs())")
+        print("   Strict Data-First (Gates 1-4 Pure Data -> Gate 5 Candle Strictly Last)")
         print("==========================================================================")
 
         asset_data, stock_syms = load_resampled_3m_data_native()
         if 'NIFTY' not in asset_data:
             print("ERROR: NIFTY 3-minute data missing. Aborting backtest.")
-            return
+            return pd.DataFrame()
 
+        # Enrich cached 3-min bars with multi-day context (PDH/PDL, hist_slot_vol, CLV delta & intraday CVD)
+        sym_day_levels: Dict[str, Dict[Any, Dict[str, float]]] = {}
+        enriched_data: Dict[str, pd.DataFrame] = {}
+        for sym, raw_df in asset_data.items():
+            df_e = raw_df.copy().sort_index()
+            is_idx = sym in INDEX_NAMES
+            dates_list = sorted(list(set(df_e.index.date)))
+
+            # Prior day & 3-day high/low per trading date
+            lvl_map = {}
+            daily_atr_est = 0.0
+            for idx_d, dt_d in enumerate(dates_list):
+                prior_dates = dates_list[max(0, idx_d - 3):idx_d]
+                if prior_dates:
+                    prev_bars = df_e[df_e.index.date == prior_dates[-1]]
+                    p3_bars = df_e[np.isin(df_e.index.date, prior_dates)]
+                    lvl_map[dt_d] = {
+                        'pdh': float(prev_bars['high'].max()),
+                        'pdl': float(prev_bars['low'].min()),
+                        'prior_3d_high': float(p3_bars['high'].max()),
+                        'prior_3d_low': float(p3_bars['low'].min()),
+                    }
+                else:
+                    lvl_map[dt_d] = {'pdh': None, 'pdl': None, 'prior_3d_high': None, 'prior_3d_low': None}
+            sym_day_levels[sym] = lvl_map
+
+            # Historical slot average volume (prior 5 sessions matching HH:MM)
+            if not is_idx and 'volume' in df_e.columns:
+                slot_keys = df_e.index.strftime('%H:%M')
+                df_e['_slot'] = slot_keys
+                df_e['_date'] = df_e.index.date
+                daily_slot_vol = df_e.groupby(['_date', '_slot'])['volume'].sum() if False else df_e.groupby(['_date', '_slot'])['volume'].mean()
+                hist_map = {}
+                for idx_d, dt_d in enumerate(dates_list):
+                    prev_ds = dates_list[max(0, idx_d - 5):idx_d]
+                    if prev_ds:
+                        sub_s = df_e[np.isin(df_e['_date'], prev_ds)]
+                        hist_map[dt_d] = sub_s.groupby('_slot')['volume'].median().to_dict()
+                    else:
+                        hist_map[dt_d] = {}
+                df_e['hist_slot_vol'] = [hist_map.get(dt_d, {}).get(sl, 0.0) for dt_d, sl in zip(df_e['_date'], df_e['_slot'])]
+                df_e.drop(columns=['_slot', '_date'], inplace=True)
+            else:
+                df_e['hist_slot_vol'] = 0.0
+
+            # Pure Data CLV-based BVC delta & per-day intraday CVD / rolling VAH / VAL
+            hi = df_e['high'].astype(float).values
+            lo = df_e['low'].astype(float).values
+            cl = df_e['close'].astype(float).values
+            rng = np.maximum(1e-6, hi - lo)
+            clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
+            wts = np.maximum(0.0, df_e['volume'].astype(float).values) if (not is_idx and 'volume' in df_e.columns) else rng
+            df_e['bvc_est_delta'] = clv * wts
+            df_e['cvd'] = df_e.groupby(df_e.index.date)['bvc_est_delta'].cumsum()
+
+            # Per-bar running VWAP, VAH, VAL (no lookahead!)
+            tp = (hi + lo + cl) / 3.0
+            df_e['_tp_w'] = tp * wts
+            df_e['_w'] = wts
+            cum_tp_w = df_e.groupby(df_e.index.date)['_tp_w'].cumsum()
+            cum_w = np.maximum(1e-6, df_e.groupby(df_e.index.date)['_w'].cumsum())
+            df_e['vwap'] = cum_tp_w / cum_w
+            rolling_std = df_e.groupby(df_e.index.date)['close'].expanding().std().reset_index(level=0, drop=True).fillna(0.0)
+            df_e['vah'] = df_e['vwap'] + 0.68 * rolling_std
+            df_e['val'] = df_e['vwap'] - 0.68 * rolling_std
+            df_e.drop(columns=['_tp_w', '_w'], inplace=True)
+            enriched_data[sym] = df_e
+
+        asset_data = enriched_data
         nifty_df = asset_data['NIFTY']
         trading_days = sorted(list(set(nifty_df.index.date)))[-5:]
         print(f"5-Day Window: {trading_days[0]} to {trading_days[-1]} ({len(trading_days)} Trading Days)")
 
+        # Daily ATR from prior 14 sessions per symbol
         atrs = {}
         for sym, df_item in asset_data.items():
-            atrs[sym] = round(float(df_item['close'].iloc[-1] * (0.015 if sym in INDEX_NAMES else 0.022)), 2)
+            daily_ohlc = df_item.groupby(df_item.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
+            if len(daily_ohlc) >= 3:
+                tr = np.maximum(
+                    daily_ohlc['high'] - daily_ohlc['low'],
+                    np.maximum(
+                        (daily_ohlc['high'] - daily_ohlc['close'].shift(1)).abs(),
+                        (daily_ohlc['low'] - daily_ohlc['close'].shift(1)).abs()
+                    )
+                )
+                atrs[sym] = round(float(tr.iloc[:-1].tail(14).mean()), 2)
+            else:
+                atrs[sym] = round(float(df_item['close'].iloc[-1] * (0.015 if sym in INDEX_NAMES else 0.022)), 2)
 
-        lot_map = {}
-        for sym in asset_data.keys():
-            lot_map[sym] = int(get_symbol_lot_size(sym))
+        lot_map = {sym: int(get_symbol_lot_size(sym)) for sym in asset_data.keys()}
+
+        class _BacktestDataFeedProxy:
+            is_backtest = True
+
+            def __init__(self, trade_date):
+                self.trade_date = trade_date
+
+            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False) -> Dict[str, Any]:
+                oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index)
+                if not oi_res.get('confluent', False):
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
+                sym_c = symbol.upper().strip()
+                entry_p = max(12.0, round(spot_price * 0.018, 2))
+                if is_index:
+                    sl_pts = round(max(22.0, 0.14 * entry_p), 2)
+                    t1_pts = 55.0 if 'BANK' in sym_c else (25.0 if 'FIN' in sym_c else 22.5)
+                    t2_pts = 100.0 if 'BANK' in sym_c else (45.0 if 'FIN' in sym_c else 40.0)
+                else:
+                    sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.22 * entry_p), 0.50 * 0.0085 * spot_price)), 2)
+                    t1_pts = round(max(0.18 * entry_p, 0.50 * 0.0100 * spot_price), 2)
+                    t2_pts = round(max(0.38 * entry_p, 0.50 * 0.0200 * spot_price), 2)
+                return {
+                    'is_live_chain_verified': True,
+                    'is_liquid': True,
+                    'oi_score': float(oi_res.get('score', 12.0)),
+                    'entry_price': entry_p,
+                    'entry_premium': entry_p,
+                    'stop_loss': round(max(0.5, entry_p - sl_pts), 2),
+                    'target_1': round(entry_p + t1_pts, 2),
+                    'target_2': round(entry_p + t2_pts, 2),
+                    'contract': f"{sym_c} {int(oi_res.get('atm_strike', spot_price))} {'CE' if direction == 'CALL' else 'PE'}",
+                    'contract_name': f"{sym_c} {int(oi_res.get('atm_strike', spot_price))} {'CE' if direction == 'CALL' else 'PE'}",
+                    'atm_strike': oi_res.get('atm_strike', spot_price),
+                    'atm_info': oi_res.get('atm_info', {})
+                }
 
         all_closed_trades: List[ActiveOptionTrade] = []
 
@@ -1344,6 +1454,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             if len(nifty_day) < 10:
                 continue
 
+            bt_feed = _BacktestDataFeedProxy(d)
             day_timestamps = sorted(list(nifty_day.index))
             m_slab_traded = set()
             a_slab_traded = set()
@@ -1356,9 +1467,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
             for curr_t in day_timestamps:
                 m_mins = curr_t.hour * 60 + curr_t.minute
-                is_m_active = (578 <= m_mins <= 650)
-                is_a_active = (795 <= m_mins <= 855)
-                is_m_fresh = (578 <= m_mins <= 645)
+                is_m_fresh = (570 <= m_mins <= 645)
                 is_a_fresh = (795 <= m_mins <= 848)
 
                 # Update active positions
@@ -1394,21 +1503,32 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if (cur_idx_count + cur_stk_count) >= MAX_SLAB_TRADES or (cur_idx_count >= MAX_INDEX_PER_SLAB and cur_stk_count >= MAX_STOCKS_PER_SLAB):
                     continue
 
-                # Regime calculation
+                # Nifty Macro Regime + VWAP + CVD sync
                 n_slice = nifty_day.loc[:curr_t]
+                if len(n_slice) < 3:
+                    continue
                 n_open = float(nifty_day['open'].iloc[0])
-                n_close = float(n_slice['close'].iloc[-1])
+                n_eval_bar = n_slice.iloc[-2]
+                n_close = float(n_eval_bar['close'])
+                n_vwap = float(n_eval_bar['vwap'])
                 n_pct = round(((n_close - n_open) / max(1.0, n_open)) * 100.0, 2)
+                n_cvd = compute_real_session_cvd(n_slice, is_index=True)
+                n_rng_15m = float(n_slice.iloc[-5:]['high'].max() - n_slice.iloc[-5:]['low'].min()) if len(n_slice) >= 5 else 25.0
                 regime = {
                     'allow_stock_call': n_pct >= -0.25,
                     'allow_stock_put': n_pct <= 0.25,
                     'allow_call': n_pct >= 0.10,
                     'allow_put': n_pct <= -0.10,
                     'nifty_pct': n_pct,
-                    'nifty_spot': n_close
+                    'nifty_spot': n_close,
+                    'nifty_above_vwap': bool(n_close > n_vwap),
+                    'nifty_below_vwap': bool(n_close < n_vwap),
+                    'nifty_cvd_pos': bool(n_cvd['session_cvd'] > 0.0 and n_cvd['cvd_slope3'] > 0.0),
+                    'nifty_cvd_neg': bool(n_cvd['session_cvd'] < 0.0 and n_cvd['cvd_slope3'] < 0.0),
+                    'is_nifty_frozen': (n_rng_15m < 15.0)
                 }
 
-                # Evaluate Indices
+                # Evaluate Indices strictly Data-First (Gate 4 calls bt_feed only if Gates 1-3 pass)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded
                 if cur_idx_count < MAX_INDEX_PER_SLAB:
                     for isym in ['NIFTY', 'BANKNIFTY']:
@@ -1418,107 +1538,67 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = idf[(idf.index.date == d) & (idf.index <= curr_t)]
                         if len(today_bars) < 5:
                             continue
+                        today_bars = today_bars.copy()
+                        today_bars.attrs.update(sym_day_levels[isym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        idx_atr = atrs.get(isym, round(spot_eval * 0.012, 2))
-                        pct_idx = ((spot_eval - float(today_bars['open'].iloc[0])) / max(1.0, float(today_bars['open'].iloc[0]))) * 100.0
-                        test_dirs = []
-                        if regime['allow_call'] and pct_idx >= -0.60:
-                            test_dirs.append('CALL')
-                        if regime['allow_put'] and pct_idx <= 0.60:
-                            test_dirs.append('PUT')
+                        idx_atr = atrs.get(isym, round(spot_eval * 0.015, 2))
+                        sig = evaluate_5pillar_index_engine(
+                            isym, today_bars, live_q=None, nifty_regime=regime,
+                            data_feed=bt_feed, daily_atr=idx_atr,
+                            live_spot_override=float(today_bars['close'].iloc[-1])
+                        )
+                        if sig and sig.get('passed', False):
+                            tr = ActiveOptionTrade(sig, curr_t, lot_map)
+                            active_positions.append(tr)
+                            cur_slab_traded.add(isym)
+                            if is_m_fresh:
+                                m_idx_count += 1
+                            else:
+                                a_idx_count += 1
 
-                        for dir_test in test_dirs:
-                            t_dist = 50.0 if isym == 'BANKNIFTY' else 45.0
-                            t_price = (spot_eval + t_dist) if dir_test == 'CALL' else (spot_eval - t_dist)
-                            oi_res = verify_authoritative_bhavcopy_oi(isym, d, spot_eval, dir_test, target_price=t_price, is_index=True)
-                            if not oi_res.get('confluent', False):
-                                continue
-
-                            opt_override = {
-                                'is_live_chain_verified': True,
-                                'is_liquid': True,
-                                'oi_score': float(oi_res.get('score', 12.0)),
-                                'entry_premium': max(6.0, round(25.0 * 2.0, 2)),
-                                'contract_name': f"{isym} {int(oi_res.get('atm_strike', spot_eval))} {'CE' if dir_test == 'CALL' else 'PE'}",
-                                'atm_strike': oi_res.get('atm_strike', spot_eval)
-                            }
-                            sig = evaluate_5pillar_index_engine(
-                                isym, today_bars, live_q=None, nifty_regime=regime,
-                                data_feed=self.data_feed, daily_atr=idx_atr,
-                                live_spot_override=spot_eval,
-                                opt_override=opt_override,
-                                target_direction=dir_test
-                            )
-                            if sig and sig.get('passed', False):
-                                tr = ActiveOptionTrade(sig, curr_t, lot_map)
-                                active_positions.append(tr)
-                                cur_slab_traded.add(isym)
-                                if is_m_fresh:
-                                    m_idx_count += 1
-                                else:
-                                    a_idx_count += 1
-                                break
-
-                # Evaluate Stocks
+                # Evaluate Stocks strictly Data-First (Gate 4 calls bt_feed only if Gates 1-3 pass)
                 if cur_stk_count < MAX_STOCKS_PER_SLAB:
                     for ssym in stock_syms:
+                        if cur_stk_count >= MAX_STOCKS_PER_SLAB:
+                            break
                         if ssym in cur_slab_traded or ssym not in asset_data:
                             continue
                         sdf = asset_data[ssym]
                         today_bars = sdf[(sdf.index.date == d) & (sdf.index <= curr_t)]
                         if len(today_bars) < 5:
                             continue
+                        today_bars = today_bars.copy()
+                        today_bars.attrs.update(sym_day_levels[ssym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
                         stock_atr = atrs.get(ssym, round(spot_eval * 0.022, 2))
-                        pct_stock = ((spot_eval - float(today_bars['open'].iloc[0])) / max(1.0, float(today_bars['open'].iloc[0]))) * 100.0
-                        test_dirs = []
-                        if regime['allow_stock_call'] and pct_stock >= -0.75:
-                            test_dirs.append('CALL')
-                        if regime['allow_stock_put'] and pct_stock <= 0.75:
-                            test_dirs.append('PUT')
-
-                        for dir_test in test_dirs:
-                            t_dist = 15.0
-                            t_price = (spot_eval + t_dist) if dir_test == 'CALL' else (spot_eval - t_dist)
-                            oi_res = verify_authoritative_bhavcopy_oi(ssym, d, spot_eval, dir_test, target_price=t_price, is_index=False)
-                            if not oi_res.get('confluent', False):
-                                continue
-
-                            opt_override = {
-                                'is_live_chain_verified': True,
-                                'is_liquid': True,
-                                'oi_score': float(oi_res.get('score', 12.0)),
-                                'entry_premium': max(6.0, round(5.0 * 2.0, 2)),
-                                'contract_name': f"{ssym} {int(oi_res.get('atm_strike', spot_eval))} {'CE' if dir_test == 'CALL' else 'PE'}",
-                                'atm_strike': oi_res.get('atm_strike', spot_eval)
-                            }
-                            sig = evaluate_5pillar_stock_engine(
-                                ssym, today_bars, live_q=None, nifty_regime=regime,
-                                data_feed=self.data_feed, daily_atr=stock_atr,
-                                live_spot_override=spot_eval,
-                                opt_override=opt_override,
-                                target_direction=dir_test
-                            )
-                            if sig and sig.get('passed', False):
-                                tr = ActiveOptionTrade(sig, curr_t, lot_map)
-                                active_positions.append(tr)
-                                cur_slab_traded.add(ssym)
-                                if is_m_fresh:
-                                    m_stk_count += 1
-                                else:
-                                    a_stk_count += 1
-                                break
+                        sig = evaluate_5pillar_stock_engine(
+                            ssym, today_bars, live_q=None, nifty_regime=regime,
+                            data_feed=bt_feed, daily_atr=stock_atr,
+                            live_spot_override=float(today_bars['close'].iloc[-1])
+                        )
+                        if sig and sig.get('passed', False):
+                            tr = ActiveOptionTrade(sig, curr_t, lot_map)
+                            active_positions.append(tr)
+                            cur_slab_traded.add(ssym)
+                            if is_m_fresh:
+                                m_stk_count += 1
+                            else:
+                                a_stk_count += 1
+                            cur_stk_count += 1
 
         # Compile summaries
-        summaries = [tr.get_summary(str(tr.cand['entry_price'])) for tr in all_closed_trades]
+        summaries = [tr.get_summary(tr.signal_time.strftime('%Y-%m-%d')) for tr in all_closed_trades]
         df_res = pd.DataFrame(summaries) if summaries else pd.DataFrame()
         print(f"\n=======================================================")
         print(f"5-DAY AUTHORITATIVE BACKTEST COMPLETED: {len(all_closed_trades)} Trades")
         print(f"=======================================================")
         if not df_res.empty:
-            win_rate = (len(df_res[df_res['net_pnl'] > 0]) / len(df_res)) * 100.0
-            tot_pnl = df_res['net_pnl'].sum()
-            print(f"Win Rate: {win_rate:.1f}% | Net PnL: Rs {tot_pnl:+,.2f}")
+            win_cnt = int((df_res['Net_PnL'] > 0).sum())
+            be_cnt = int(df_res['Exit_Reason'].str.contains('BREAKEVEN|SHIELD', na=False).sum())
+            tot_pnl = float(df_res['Net_PnL'].sum())
+            win_rate = (win_cnt / len(df_res)) * 100.0
+            print(f"Win Rate: {win_rate:.1f}% ({win_cnt}/{len(df_res)}) | BE Protected: {be_cnt} | Net PnL: Rs {tot_pnl:+,.2f}")
+            print(df_res[['Date', 'Symbol', 'Type', 'Direction', 'Signal_Time', 'Spot_Entry', 'Spot_Exit', 'Net_PnL', 'Exit_Reason']].to_string(index=False))
         return df_res
 
 

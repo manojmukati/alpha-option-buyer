@@ -1358,6 +1358,17 @@ class DailyAutonomousScreener:
         is_nifty_bullish = (cur_close >= tp_vwap and move_pts >= 10.0)
         is_nifty_bearish = (cur_close < tp_vwap and move_pts <= -35.0)
 
+        # Pure Data CLV Session CVD on NIFTY (ZERO close-open formula)
+        n_closed = df_nifty.iloc[:-1] if len(df_nifty) > 2 else df_nifty
+        nh = n_closed['high'].astype(float).values
+        nl = n_closed['low'].astype(float).values
+        nc = n_closed['close'].astype(float).values
+        nr = np.maximum(1e-6, nh - nl)
+        n_clv = np.clip((2.0 * nc - nh - nl) / nr, -1.0, 1.0)
+        n_cvd_series = np.cumsum(n_clv * nr)
+        n_cvd_val = float(n_cvd_series[-1]) if len(n_cvd_series) > 0 else 0.0
+        n_cvd_slope3 = float(n_cvd_val - n_cvd_series[-4]) if len(n_cvd_series) >= 4 else n_cvd_val
+
         is_runaway_bull = (move_pts >= 40.0)
 
         # Live Micro-Swing Counter-Trend Filter (Last 4 bars / 12 mins)
@@ -1386,6 +1397,10 @@ class DailyAutonomousScreener:
             'allow_stock_put': allow_stock_put,
             'allow_call': allow_index_call,
             'allow_put': allow_index_put,
+            'nifty_above_vwap': bool(cur_close > tp_vwap),
+            'nifty_below_vwap': bool(cur_close < tp_vwap),
+            'nifty_cvd_pos': bool(n_cvd_val > 0.0 and n_cvd_slope3 > 0.0),
+            'nifty_cvd_neg': bool(n_cvd_val < 0.0 and n_cvd_slope3 < 0.0),
             'move': move_pts,
             'move_pts': move_pts,
             'nifty_pct': n_pct,
@@ -1740,27 +1755,35 @@ class DailyAutonomousScreener:
                 current_bid = opt_quote['bid']
 
                 is_call = ('CALL' in opt_action.upper()) or ('CE' in opt_action.upper())
-                spot_pts_gain = (cur_spot - spot_entry) if is_call else (spot_entry - cur_spot) if (spot_entry > 0 and cur_spot > 0) else 0.0
+                spot_pts_gain = (cur_spot - spot_entry) if (is_call and spot_entry > 0 and cur_spot > 0) else ((spot_entry - cur_spot) if (spot_entry > 0 and cur_spot > 0) else 0.0)
+                spot_pct_gain = (spot_pts_gain / spot_entry) if spot_entry > 0 else 0.0
                 opt_pts_gain = est_opt_price - opt_entry
+                opt_pct_gain = opt_pts_gain / max(1.0, opt_entry)
                 is_index_trade = sym in INDEX_NAMES
 
-                # 30-Point Milestone Trailing Guard:
-                m1_spot_req = 75.0 if sym == 'BANKNIFTY' else (35.0 if is_index_trade else 30.0)
-                if spot_pts_gain >= m1_spot_req or opt_pts_gain >= 15.0:
-                    if trail_sl < opt_entry:
-                        df.at[idx, 'Trailing_SL_INR'] = opt_entry
-                        trail_sl = opt_entry
-                        updated_any = True
-                        print(f"[MILESTONE 1 - BREAKEVEN]: {sym} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL moved to Breakeven Rs {opt_entry:.2f} (Zero Risk)!")
+                # Balanced % Milestone Trailing (Stocks) & 191-Day Index BE Shield:
+                if is_index_trade:
+                    m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else 25.0)) or (opt_pts_gain >= 12.0)
+                    m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else 35.0))) or (opt_pts_gain >= 18.0)
+                else:
+                    m1_hit = (spot_pct_gain >= 0.0055) or (opt_pct_gain >= 0.14)
+                    m2_hit = (spot_pct_gain >= 0.0085) or (opt_pct_gain >= 0.22)
 
-                m2_spot_req = 110.0 if sym == 'BANKNIFTY' else (55.0 if is_index_trade else 45.0)
-                if spot_pts_gain >= m2_spot_req or opt_pts_gain >= 22.0:
-                    profit_sl = round(opt_entry + 10.0, 2)
+                if m1_hit:
+                    be_guard = round(opt_entry * 1.03, 2)
+                    if trail_sl < be_guard:
+                        df.at[idx, 'Trailing_SL_INR'] = be_guard
+                        trail_sl = be_guard
+                        updated_any = True
+                        print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {sym} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Breakeven+Buffer Rs {be_guard:.2f}!")
+
+                if m2_hit:
+                    profit_sl = round(opt_entry * 1.12, 2)
                     if trail_sl < profit_sl:
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         trail_sl = profit_sl
                         updated_any = True
-                        print(f"[MILESTONE 2 - PROFIT LOCK]: {sym} +{spot_pts_gain:.1f} spot pts / +{opt_pts_gain:.1f} opt pts. SL trailed to +10 pts profit Rs {profit_sl:.2f}!")
+                        print(f"[MILESTONE 2 - PROFIT LOCK +12%]: {sym} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
 
                 t1_locked_floor = round(opt_entry + max((opt_t1 - opt_entry) * 0.68, (est_opt_price - opt_entry) * 0.70), 2)
                 be_shield_floor = round(opt_entry + (opt_entry - opt_sl) * 0.35, 2)
@@ -1783,13 +1806,12 @@ class DailyAutonomousScreener:
                 is_old_day_trade = (str(row.get('Date', '')).strip() != ist_now.strftime('%d-%b-%Y'))
 
                 if is_old_day_trade:
-                    # Old day trade: Silently archive in ledger without Telegram spam!
                     exit_price = current_bid if current_bid > 0 else est_opt_price
                     outcome = "EOD_SQUARE_OFF"
                 elif est_opt_price >= opt_t2:
                     exit_price = opt_t2
                     outcome = "TARGET_2_HIT (JACKPOT)"
-                elif trail_sl > opt_entry and est_opt_price <= trail_sl:
+                elif trail_sl >= opt_entry and est_opt_price <= trail_sl:
                     exit_price = trail_sl
                     outcome = "T1_PROFIT_LOCKED" if trail_sl >= t1_locked_floor else "BREAKEVEN_SHIELD_EXIT"
                 elif est_opt_price <= opt_sl:
@@ -1799,10 +1821,10 @@ class DailyAutonomousScreener:
                     entry_ts = pd.to_numeric(row.get('Signal_Timestamp_Epoch'), errors='coerce')
                     elapsed_mins = ((now_ts - float(entry_ts)) / 60.0) if (pd.notna(entry_ts) and entry_ts > 0) else 0.0
 
-                    # 1. Strict 15-Minute Time SL for Option Buyer (Prevent Theta Decay)
-                    if elapsed_mins >= 15.0 and est_opt_price < opt_t1:
+                    # 1. Smart 18-Minute Timeout SL (only cuts flat/underwater stalls, protects green momentum)
+                    if elapsed_mins >= 18.0 and est_opt_price <= opt_entry and spot_pct_gain <= 0.0:
                         exit_price = current_bid if current_bid > 0 else est_opt_price
-                        outcome = "15M_TIMEOUT_SL"
+                        outcome = "18M_SMART_TIMEOUT"
                     # 2. End of slab or EOD intraday square-off on the same day
                     elif force_slab_close or tot_mins_now >= 920:
                         exit_price = current_bid if current_bid > 0 else est_opt_price

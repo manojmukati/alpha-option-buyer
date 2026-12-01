@@ -794,14 +794,17 @@ class LiveMarketDataFeed:
             meta_lot = float(_BULK_CACHE[sym_clean].get('lot_size', meta_lot))
 
         # True Institutional Dual-Scale Thresholds (Contracts & Shares)
-        min_unwind = 4000.0 if is_index else 50.0
-        min_unwind_shares = 100000.0 if is_index else (50.0 * meta_lot)
-        min_write = 8000.0 if is_index else 80.0
-        min_write_shares = 200000.0 if is_index else (80.0 * meta_lot)
-        min_wall_oi = 30000.0 if is_index else 300.0
-        min_wall_oi_shares = 750000.0 if is_index else (300.0 * meta_lot)
-        ambush_min_chg = 10000.0 if is_index else 120.0
-        ambush_min_chg_shares = 250000.0 if is_index else (120.0 * meta_lot)
+        # Tightened strictly to reject retail noise & require true institutional OI footprints
+        min_unwind = 5000.0 if is_index else 250.0
+        min_unwind_shares = 125000.0 if is_index else (250.0 * meta_lot)
+        min_write = 10000.0 if is_index else 350.0
+        min_write_shares = 250000.0 if is_index else (350.0 * meta_lot)
+        min_wall_oi = 40000.0 if is_index else 1000.0
+        min_wall_oi_shares = 1000000.0 if is_index else (1000.0 * meta_lot)
+        static_wall_oi = 50000.0 if is_index else 2000.0
+        static_wall_oi_shares = 1250000.0 if is_index else (2000.0 * meta_lot)
+        ambush_min_chg = 10000.0 if is_index else 250.0
+        ambush_min_chg_shares = 250000.0 if is_index else (250.0 * meta_lot)
         strike_step = sorted_strikes[1] - sorted_strikes[0] if len(sorted_strikes) > 1 else 50.0
 
         if direction.upper() == 'CALL':
@@ -828,14 +831,25 @@ class LiveMarketDataFeed:
                 s_pe_chg = strike_data[s]['pe_chg_oi']
                 s_ce_vol = strike_data[s].get('ce_vol', 0)
                 
-                # Active Resistance Wall: Call Writing is adding resistance in the +1 to +4 runway
-                if s_ce_chg > 0 and (s_ce >= min_wall_oi or s_ce >= min_wall_oi_shares):
-                    if (s_ce > 1.35 * max(50.0, s_pe)) and (s_ce_chg > 1.2 * max(10.0, s_pe_chg)):
-                        if s_ce_vol >= 2.5 * s_ce:
-                            continue  # Squeeze volume exception (forced short covering)
-                        call_wall_detected = True
-                        wall_strike_hit = s
-                        break
+                # Active OR Static Resistance Wall in the +1 to +4 runway:
+                # Blocks both fresh call writing walls AND massive pre-existing static walls even when chg_oi <= 0
+                is_massive_static_wall = (
+                    (s_ce >= static_wall_oi or s_ce >= static_wall_oi_shares)
+                    and (s_ce > 1.50 * max(50.0, s_pe))
+                    and (s_ce_chg > -0.05 * s_ce)
+                    and (s_ce_vol < 2.0 * s_ce)
+                )
+                is_active_building_wall = (
+                    s_ce_chg > 0
+                    and (s_ce >= min_wall_oi or s_ce >= min_wall_oi_shares)
+                    and (s_ce > 1.35 * max(50.0, s_pe))
+                    and (s_ce_chg > 1.2 * max(10.0, s_pe_chg))
+                    and (s_ce_vol < 2.5 * s_ce)
+                )
+                if is_active_building_wall or is_massive_static_wall:
+                    call_wall_detected = True
+                    wall_strike_hit = s
+                    break
             if call_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'CALL_RESISTANCE_WALL_AT_{int(wall_strike_hit)}'}
 
@@ -852,7 +866,7 @@ class LiveMarketDataFeed:
                 if s_ce > 0:
                     unwind_pct = (abs(s_ce_chg) / s_ce) if s_ce_chg < 0 else 0.0
                     vol_oi_ratio = s_ce_vol / s_ce
-                    if vol_oi_ratio >= 2.0 and s_ce_chg < 0 and (unwind_pct >= 0.08 or abs(s_ce_chg) >= (1000.0 if is_index else 25.0)):
+                    if vol_oi_ratio >= 2.0 and s_ce_chg < 0 and (unwind_pct >= 0.08 or abs(s_ce_chg) >= (1500.0 if is_index else 100.0)):
                         is_gamma_squeeze = True
                         break
 
@@ -861,7 +875,7 @@ class LiveMarketDataFeed:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
 
             has_unwind = (tot_upper_ce_chg <= -min_unwind) or (tot_upper_ce_chg <= -min_unwind_shares) or (atm_info.get('ce_chg_oi', 0.0) <= -min_unwind) or (atm_info.get('ce_chg_oi', 0.0) <= -min_unwind_shares) or is_gamma_squeeze or (atm_info['ce_oi'] > 0 and abs(atm_info['ce_chg_oi']) / atm_info['ce_oi'] >= 0.08 and atm_info['ce_chg_oi'] < 0)
-            has_support = ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.4 * min_write)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.4 * min_write_shares))
+            has_support = ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.45 * min_write)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.45 * min_write_shares))
 
             # Must have either explicit Call Unwinding OR a dominant Put Support Floor with ZERO Call building
             if not has_unwind and not (has_support and tot_upper_ce_chg <= 0):
@@ -869,7 +883,7 @@ class LiveMarketDataFeed:
 
             # 7. Call Buyer Volume Presence
             atm_ce_vol = atm_info.get('ce_vol', 0.0)
-            min_vol_floor = 500.0 if is_index else 20.0
+            min_vol_floor = 1000.0 if is_index else 50.0
             if atm_ce_vol < min_vol_floor and not is_gamma_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
 
@@ -921,14 +935,25 @@ class LiveMarketDataFeed:
                 s_ce_chg = strike_data[s]['ce_chg_oi']
                 s_pe_vol = strike_data[s].get('pe_vol', 0)
                 
-                # Active Support Wall: Put Writing is actively adding support in the -1 to -4 runway
-                if s_pe_chg > 0 and (s_pe >= min_wall_oi or s_pe >= min_wall_oi_shares):
-                    if (s_pe > 1.35 * max(50.0, s_ce)) and (s_pe_chg > 1.2 * max(10.0, s_ce_chg)):
-                        if s_pe_vol >= 2.5 * s_pe:
-                            continue  # Squeeze volume exception (panic breakdown liquidation)
-                        put_wall_detected = True
-                        wall_strike_hit = s
-                        break
+                # Active OR Static Support Wall in the -1 to -4 runway:
+                # Blocks both fresh put writing floors AND massive pre-existing static put walls even when chg_oi <= 0
+                is_massive_static_wall = (
+                    (s_pe >= static_wall_oi or s_pe >= static_wall_oi_shares)
+                    and (s_pe > 1.50 * max(50.0, s_ce))
+                    and (s_pe_chg > -0.05 * s_pe)
+                    and (s_pe_vol < 2.0 * s_pe)
+                )
+                is_active_building_wall = (
+                    s_pe_chg > 0
+                    and (s_pe >= min_wall_oi or s_pe >= min_wall_oi_shares)
+                    and (s_pe > 1.35 * max(50.0, s_ce))
+                    and (s_pe_chg > 1.2 * max(10.0, s_ce_chg))
+                    and (s_pe_vol < 2.5 * s_pe)
+                )
+                if is_active_building_wall or is_massive_static_wall:
+                    put_wall_detected = True
+                    wall_strike_hit = s
+                    break
             if put_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'PUT_SUPPORT_WALL_AT_{int(wall_strike_hit)}'}
 
@@ -945,7 +970,7 @@ class LiveMarketDataFeed:
                 if s_pe > 0:
                     unwind_pct = (abs(s_pe_chg) / s_pe) if s_pe_chg < 0 else 0.0
                     vol_oi_ratio = s_pe_vol / s_pe
-                    if vol_oi_ratio >= 2.0 and s_pe_chg < 0 and (unwind_pct >= 0.08 or abs(s_pe_chg) >= (1000.0 if is_index else 25.0)):
+                    if vol_oi_ratio >= 2.0 and s_pe_chg < 0 and (unwind_pct >= 0.08 or abs(s_pe_chg) >= (1500.0 if is_index else 100.0)):
                         is_panic_squeeze = True
                         break
 
@@ -954,7 +979,7 @@ class LiveMarketDataFeed:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
 
             has_unwind = (tot_lower_pe_chg <= -min_unwind) or (tot_lower_pe_chg <= -min_unwind_shares) or (atm_info.get('pe_chg_oi', 0.0) <= -min_unwind) or (atm_info.get('pe_chg_oi', 0.0) <= -min_unwind_shares) or is_panic_squeeze or (atm_info['pe_oi'] > 0 and abs(atm_info['pe_chg_oi']) / atm_info['pe_oi'] >= 0.08 and atm_info['pe_chg_oi'] < 0)
-            has_resistance = ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.4 * min_write)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.4 * min_write_shares))
+            has_resistance = ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.45 * min_write)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.45 * min_write_shares))
 
             # Must have either explicit Put Unwinding OR a dominant Call Ceiling with ZERO Put building
             if not has_unwind and not (has_resistance and tot_lower_pe_chg <= 0):
@@ -962,7 +987,7 @@ class LiveMarketDataFeed:
 
             # 7. Put Buyer Volume Presence
             atm_pe_vol = atm_info.get('pe_vol', 0.0)
-            min_vol_floor = 500.0 if is_index else 20.0
+            min_vol_floor = 1000.0 if is_index else 50.0
             if atm_pe_vol < min_vol_floor and not is_panic_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
 
@@ -1050,22 +1075,27 @@ class LiveMarketDataFeed:
 
         # Executable pricing: Entry at ask, monitoring at bid
         entry_p = ask
+        ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Strictly Institutional Index Option Rules (150+ Spot Pt Runway):
-            # 18.0 pt SL / 75.0 pt T1 (+150 spot pts) / 150.0 pt T2 (+300 spot pts)
-            sl_pts = 18.0
-            t1_pts = 75.0
-            t2_pts = 150.0
-        else:
-            # Institutional Stock Option Rules (Spot +-60 pts T1 / +-120 pts T2 Jackpot):
-            # 60 spot pts move * 0.50 ATM delta = 30.0 option pts.
-            sl_pts = round(max(3.0, min(15.0, 0.18 * entry_p)), 2)
-            if entry_p >= 25.0:
-                t1_pts = 30.0
-                t2_pts = 60.0
+            # Proven 191-Day Institutional Index Option Rules (NIFTY BE=25/T1=45/SL=45, BANKNIFTY BE=60/T1=110/SL=110):
+            # SL widened from 18 -> max(22, 14% opt) so normal chop does not wick out healthy winners
+            sl_pts = round(max(22.0, 0.14 * entry_p), 2)
+            if 'BANK' in sym_clean:
+                t1_pts = 55.0
+                t2_pts = 100.0
+            elif 'FIN' in sym_clean:
+                t1_pts = 25.0
+                t2_pts = 45.0
             else:
-                t1_pts = round(max(4.0, 0.60 * entry_p), 2)
-                t2_pts = round(max(8.0, 1.20 * entry_p), 2)
+                t1_pts = 22.5
+                t2_pts = 40.0
+        else:
+            # Balanced % Institutional Stock Option Rules across all liquid stocks:
+            # Spot SL -0.90% (~12%-22% option bounds) / T1 +1.00% spot / T2 +2.00% spot
+            raw_opt_sl = 0.50 * (0.0090 * ref_spot)
+            sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.22 * entry_p), raw_opt_sl)), 2)
+            t1_pts = round(max(0.18 * entry_p, 0.50 * (0.0100 * ref_spot)), 2)
+            t2_pts = round(max(0.38 * entry_p, 0.50 * (0.0200 * ref_spot)), 2)
 
         opt_sl = round(max(0.5, entry_p - sl_pts), 2)
         opt_t1 = round(entry_p + t1_pts, 2)
