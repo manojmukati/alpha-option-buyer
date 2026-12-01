@@ -225,20 +225,18 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float, is_index: b
     """
     tp_all = (df_slice['high'] + df_slice['low'] + df_slice['close']) / 3.0
     if 'volume' in df_slice.columns and not is_index:
-        vol_weights = df_slice['volume'].astype(float)
-        tot_vol = float(vol_weights.sum())
-        vwap = float((tp_all * vol_weights).sum() / max(1.0, tot_vol)) if tot_vol > 0 else float(tp_all.mean())
+        weights = df_slice['volume'].astype(float)
     else:
-        rng_weights = (df_slice['high'] - df_slice['low']).astype(float)
-        tot_rng = float(rng_weights.sum())
-        vwap = float((tp_all * rng_weights).sum() / max(0.1, tot_rng)) if tot_rng > 0 else float(tp_all.mean())
-
-    std_dev = float(df_slice['close'].std()) if len(df_slice) > 1 else (0.35 * daily_atr)
+        weights = np.maximum(0.5, (df_slice['high'] - df_slice['low']).astype(float))
+    tot_w = float(weights.sum())
+    vwap = float((tp_all * weights).sum() / max(1.0, tot_w)) if tot_w > 0 else float(tp_all.mean())
+    variance = max(0.0, float(((tp_all ** 2) * weights).sum() / max(1.0, tot_w)) - (vwap ** 2)) if tot_w > 0 else float(df_slice['close'].var() or 0.0)
+    std_dev = math.sqrt(variance) if variance > 0 else (0.35 * daily_atr)
     eval_bar = df_slice.iloc[-2] if len(df_slice) >= 2 else df_slice.iloc[-1]
 
     poc = float(eval_bar['poc']) if ('poc' in eval_bar and pd.notna(eval_bar['poc']) and float(eval_bar['poc']) > 0) else float(tp_all.median())
-    vah = float(eval_bar['vah']) if ('vah' in eval_bar and pd.notna(eval_bar['vah']) and float(eval_bar['vah']) > 0) else round(vwap + 0.68 * std_dev, 2)
-    val = float(eval_bar['val']) if ('val' in eval_bar and pd.notna(eval_bar['val']) and float(eval_bar['val']) > 0) else round(vwap - 0.68 * std_dev, 2)
+    vah = float(eval_bar['vah']) if ('vah' in eval_bar and pd.notna(eval_bar['vah']) and float(eval_bar['vah']) > 0) else round(vwap + 1.28 * std_dev, 2)
+    val = float(eval_bar['val']) if ('val' in eval_bar and pd.notna(eval_bar['val']) and float(eval_bar['val']) > 0) else round(vwap - 1.28 * std_dev, 2)
 
     return {
         'vwap': round(vwap, 2),
@@ -247,6 +245,54 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float, is_index: b
         'poc': round(poc, 2),
         'std_dev': round(std_dev, 2)
     }
+
+
+def is_straddle_pinning_chop(atm_info: Dict[str, Any], min_tot_chg: float) -> bool:
+    """
+    True ONLY when BOTH CE and PE writers are actively building ATM open interest simultaneously.
+    Never triggers when one side is unwinding (negative chg_oi) while the other builds.
+    """
+    if not atm_info:
+        return False
+    ce_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+    pe_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+    if ce_chg <= 0.0 or pe_chg <= 0.0:
+        return False
+    tot_chg = ce_chg + pe_chg
+    return bool(tot_chg > min_tot_chg and (abs(ce_chg - pe_chg) / tot_chg) < 0.15)
+
+
+def build_nifty_macro_regime(
+    n_open: float,
+    n_eval_close: float,
+    n_vwap: float,
+    n_cvd: Dict[str, Any],
+    n_rng_15m: float,
+    base_regime: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Single source of truth for Nifty regime & sync flags across both Live and Backtest."""
+    move_pts = n_eval_close - n_open
+    n_pct = round((move_pts / max(1.0, n_open)) * 100.0, 2)
+    reason = 'NIFTY_UPTREND' if n_pct >= 0.30 else ('NIFTY_DOWNTREND' if n_pct <= -0.30 else 'NIFTY_NEUTRAL_CHOP')
+    reg = dict(base_regime) if base_regime else {}
+    reg.update({
+        'allow_stock_call': bool(n_pct >= -0.30),
+        'allow_stock_put': bool(n_pct <= 0.30),
+        'allow_call': bool(n_pct >= -0.25),
+        'allow_put': bool(n_pct <= 0.25),
+        'reason': reason,
+        'move_pts': round(move_pts, 1),
+        'nifty_pct': n_pct,
+        'nifty_spot': round(n_eval_close, 2),
+        'nifty_15m_range': round(n_rng_15m, 1),
+        'is_nifty_frozen': bool(n_rng_15m < 15.0),
+        'nifty_vwap': round(n_vwap, 2),
+        'nifty_above_vwap': bool(n_eval_close > n_vwap),
+        'nifty_below_vwap': bool(n_eval_close < n_vwap),
+        'nifty_cvd_pos': bool(n_cvd.get('session_cvd', 0.0) > 0.0 and n_cvd.get('cvd_slope3', 0.0) > 0.0),
+        'nifty_cvd_neg': bool(n_cvd.get('session_cvd', 0.0) < 0.0 and n_cvd.get('cvd_slope3', 0.0) < 0.0),
+    })
+    return reg
 
 
 # =========================================================================
@@ -390,11 +436,12 @@ def evaluate_5pillar_stock_engine(
     vol_3bar = float(df_slice.iloc[-4:-1]['volume'].mean()) if len(df_slice) >= 4 else eval_vol
     rvol_3bar = round(vol_3bar / base_vol, 2)
 
-    # Time-aware RVOL Gate: Pre-09:42 requires >= 3.0x; thereafter >= 2.0x (ZERO turnover bypass)
+    # Time-aware RVOL Gate: Pre-09:42 requires >= 3.0x; Midday >= 2.0x; Afternoon steady expansion >= 1.75x (ZERO synthetic bypass)
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_rvol_req = 3.0 if eval_mins < 582 else 2.0
-    if real_rvol < min_rvol_req or rvol_3bar < 1.50:
+    min_rvol_req = 3.0 if eval_mins < 582 else (1.75 if eval_mins >= 795 else 2.0)
+    min_rvol_3bar = 1.35 if eval_mins >= 795 else 1.50
+    if real_rvol < min_rvol_req or rvol_3bar < min_rvol_3bar:
         return None
 
     # ATR Volatility Floor (>= 1.80% daily ATR so Balanced % Target/BE is mathematically achievable)
@@ -402,19 +449,21 @@ def evaluate_5pillar_stock_engine(
     if atr_pct < 1.80:
         return None
 
-    # Fail-Closed Direction Selection & Relative Alpha >= 1.0% Data Check in Gate 1
+    # Fail-Closed Direction Selection & Relative Alpha + RS Institutional Decoupling in Gate 1
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
+    is_rs_leader_call = (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75)
+    is_rs_leader_put = (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75)
 
     if target_direction:
         directions_to_test = [target_direction]
     else:
         directions_to_test = []
-        if nifty_regime.get('allow_stock_call', False) and rel_alpha_pct >= 1.00:
+        if (nifty_regime.get('allow_stock_call', False) and rel_alpha_pct >= 1.00) or is_rs_leader_call:
             directions_to_test.append('CALL')
-        if nifty_regime.get('allow_stock_put', False) and rel_alpha_pct <= -1.00:
+        if (nifty_regime.get('allow_stock_put', False) and rel_alpha_pct <= -1.00) or is_rs_leader_put:
             directions_to_test.append('PUT')
 
     if target_direction == 'CALL' and rel_alpha_pct < 1.00:
@@ -480,8 +529,9 @@ def evaluate_5pillar_stock_engine(
         is_reversal = False
 
         if direction == 'CALL':
-            # Fail-Closed Nifty Macro VWAP + CVD Alignment (ZERO True bypass!)
-            if not (nifty_regime.get('nifty_above_vwap', False) and nifty_regime.get('nifty_cvd_pos', False)):
+            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Decoupled RS Leaders with RVOL >= 2.5 & Alpha >= +2% bypass mild Nifty dips)
+            nifty_call_sync = (nifty_regime.get('nifty_above_vwap', False) and nifty_regime.get('nifty_cvd_pos', False))
+            if not (nifty_call_sync or is_rs_leader_call):
                 continue
             if rel_alpha_pct < 1.00:
                 continue
@@ -501,10 +551,11 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Pure Numerical Breakout Acceptance: strictly above PDH, VWAP band 0.25%..1.50%, VAH after 09:42
+            # Pure Numerical Breakout Acceptance: strictly above PDH, VWAP band (up to 2.0% for RS Leaders), VAH after 09:42
+            max_vwap_ext = 2.00 if is_rs_leader_call else 1.50
             pdh_clear = (eval_close >= (float(pdh) * 0.9995))
             vah_accepted = (eval_close > vwap) if eval_mins < 582 else ((eval_close >= vah) and (prev_close >= (vah * 0.999)))
-            if (0.25 <= vwap_dist_pct <= 1.50) and vah_accepted and eval_close >= (poc * 0.998) and pdh_clear:
+            if (0.25 <= vwap_dist_pct <= max_vwap_ext) and vah_accepted and eval_close >= (poc * 0.998) and pdh_clear:
                 is_breakout = True
 
             # Pure Numerical Support Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
@@ -531,8 +582,9 @@ def evaluate_5pillar_stock_engine(
             p3_score = 25.0 if is_breakout else 22.0
 
         else:  # PUT
-            # Fail-Closed Nifty Macro VWAP + CVD Alignment (ZERO True bypass!)
-            if not (nifty_regime.get('nifty_below_vwap', False) and nifty_regime.get('nifty_cvd_neg', False)):
+            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Decoupled RS Leaders with RVOL >= 2.5 & Alpha <= -2% bypass mild Nifty bounces)
+            nifty_put_sync = (nifty_regime.get('nifty_below_vwap', False) and nifty_regime.get('nifty_cvd_neg', False))
+            if not (nifty_put_sync or is_rs_leader_put):
                 continue
             if rel_alpha_pct > -1.00:
                 continue
@@ -552,10 +604,11 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Pure Numerical Breakdown Acceptance: strictly below PDL, VWAP band -1.50%..-0.25%, VAL after 09:42
+            # Pure Numerical Breakdown Acceptance: strictly below PDL, VWAP band (up to -2.0% for RS Leaders), VAL after 09:42
+            min_vwap_ext = -2.00 if is_rs_leader_put else -1.50
             pdl_clear = (eval_close <= (float(pdl) * 1.0005))
             val_accepted = (eval_close < vwap) if eval_mins < 582 else ((eval_close <= val) and (prev_close <= (val * 1.001)))
-            if (-1.50 <= vwap_dist_pct <= -0.25) and val_accepted and eval_close <= (poc * 1.002) and pdl_clear:
+            if (min_vwap_ext <= vwap_dist_pct <= -0.25) and val_accepted and eval_close <= (poc * 1.002) and pdl_clear:
                 is_breakout = True
 
             # Pure Numerical Resistance Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
@@ -603,19 +656,14 @@ def evaluate_5pillar_stock_engine(
         if not opt or not opt.get('is_liquid', False):
             continue
 
-        # Market Maker Straddle Pinning Check (Chop Trap Blocker)
-        atm_info = opt.get('atm_info', {})
-        if atm_info:
-            ce_chg = abs(float(atm_info.get('ce_chg_oi', 0.0)))
-            pe_chg = abs(float(atm_info.get('pe_chg_oi', 0.0)))
-            tot_chg = ce_chg + pe_chg
-            if tot_chg > 500.0 and (abs(ce_chg - pe_chg) / tot_chg) < 0.15:
-                continue  # Market maker equilibrium chop trap veto
+        # Market Maker Straddle Pinning Check (only when BOTH CE & PE writers build equilibrium OI)
+        if is_straddle_pinning_chop(opt.get('atm_info', {}), 500.0):
+            continue  # Market maker equilibrium chop trap veto
 
         p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
 
         # ---------------------------------------------------------------------
-        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION, ABSORPTION, STREAK & CLIMAX
+        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION & ADVERSE-CRASH GUARD
         # Executed ONLY AFTER Data Gates 1-4 have ALL fully passed!
         # ---------------------------------------------------------------------
         comp_ranges = comp_bars['high'] - comp_bars['low']
@@ -648,39 +696,11 @@ def evaluate_5pillar_stock_engine(
             if is_dead_high_spike:
                 continue
 
-        # 4. True Bar-by-Bar TrueConsec <= 2 Anti-Climax Streak Check (1.28*std Value Area per bar, strictly in Gate 5)
-        if is_breakout and eval_mins >= 582:
-            true_consec = 0
-            sess_hist = df_slice.iloc[:-1]
-            if hasattr(sess_hist.index, 'date'):
-                sess_hist = sess_hist[sess_hist.index.date == df_slice.index[-1].date()]
-            for idx_c in range(len(sess_hist) - 1, max(-1, len(sess_hist) - 8), -1):
-                sub_c = sess_hist.iloc[:idx_c + 1]
-                if len(sub_c) < 3:
-                    break
-                c_tp = (sub_c['high'] + sub_c['low'] + sub_c['close']) / 3.0
-                c_w = sub_c['volume'].astype(float)
-                c_vw = float((c_tp * c_w).sum() / max(1.0, float(c_w.sum())))
-                c_std = float(sub_c['close'].std()) if len(sub_c) > 1 else 0.0
-                c_cl = float(sub_c['close'].iloc[-1])
-                if direction == 'CALL':
-                    if c_cl >= (c_vw + 1.28 * c_std):
-                        true_consec += 1
-                    else:
-                        break
-                else:
-                    if c_cl <= (c_vw - 1.28 * c_std):
-                        true_consec += 1
-                    else:
-                        break
-            if true_consec > 2:
-                continue
-
-        # 5. Institutional Momentum Impulse, CLV & Solid Candle Verification
+        # 4. Candle-Last Momentum Impulse & Solid Direction Confirmation (NO TrueConsec trend blocker)
         if is_breakout:
             if range_expansion < 1.25 and bar_rng < (eval_close * 0.0035):
                 continue
-            if body_ratio < 0.55:
+            if body_ratio < 0.50:
                 continue
             if direction == 'CALL' and eval_close <= eval_open:
                 continue
@@ -1051,19 +1071,14 @@ def evaluate_5pillar_index_engine(
         if not opt or not opt.get('is_liquid', False):
             continue
 
-        # Market Maker Straddle Pinning Check (Chop Trap Blocker)
-        atm_info = opt.get('atm_info', {})
-        if atm_info:
-            ce_chg = abs(float(atm_info.get('ce_chg_oi', 0.0)))
-            pe_chg = abs(float(atm_info.get('pe_chg_oi', 0.0)))
-            tot_chg = ce_chg + pe_chg
-            if tot_chg > 2000.0 and (abs(ce_chg - pe_chg) / tot_chg) < 0.15:
-                continue
+        # Market Maker Straddle Pinning Check (only when BOTH CE & PE writers build equilibrium OI)
+        if is_straddle_pinning_chop(opt.get('atm_info', {}), 2000.0):
+            continue
 
         p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
 
         # ---------------------------------------------------------------------
-        # GATE 5 (CANDLE STRICTLY LAST!): INDEX MOMENTUM IMPULSE, STREAK & SHAPE
+        # GATE 5 (CANDLE STRICTLY LAST!): INDEX MOMENTUM IMPULSE & ADVERSE GUARD
         # Evaluated strictly AFTER Data Gates 1-4 have ALL fully passed!
         # ---------------------------------------------------------------------
         comp_clean_5 = df_slice.iloc[1:-2].tail(8) if len(df_slice) > 3 else df_slice.iloc[:-2]
@@ -1085,40 +1100,12 @@ def evaluate_5pillar_index_engine(
             if is_dead_high_spike:
                 continue
 
-        # 2. True Bar-by-Bar TrueConsec <= 2 Anti-Climax Streak Check (1.28*std Value Area per bar, strictly Gate 5)
-        if is_breakout and eval_mins >= 582:
-            true_consec = 0
-            sess_hist = df_slice.iloc[:-1]
-            if hasattr(sess_hist.index, 'date'):
-                sess_hist = sess_hist[sess_hist.index.date == df_slice.index[-1].date()]
-            for idx_c in range(len(sess_hist) - 1, max(-1, len(sess_hist) - 8), -1):
-                sub_c = sess_hist.iloc[:idx_c + 1]
-                if len(sub_c) < 3:
-                    break
-                c_tp = (sub_c['high'] + sub_c['low'] + sub_c['close']) / 3.0
-                c_w = np.maximum(0.5, (sub_c['high'] - sub_c['low']).astype(float))
-                c_vw = float((c_tp * c_w).sum() / float(c_w.sum()))
-                c_std = float(sub_c['close'].std()) if len(sub_c) > 1 else 0.0
-                c_cl = float(sub_c['close'].iloc[-1])
-                if direction == 'CALL':
-                    if c_cl >= (c_vw + 1.28 * c_std):
-                        true_consec += 1
-                    else:
-                        break
-                else:
-                    if c_cl <= (c_vw - 1.28 * c_std):
-                        true_consec += 1
-                    else:
-                        break
-            if true_consec > 2:
-                continue
-
-        # 3. Index Momentum Impulse & Solid Candle Body Verification (Gate 3 VWAP <= 1.50% guards overextension)
+        # 2. Index Momentum Impulse & Solid Candle Body Verification (NO TrueConsec trend blocker)
         min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else 15.0
         if is_breakout:
             if idx_range_expansion < 1.25 and bar_rng < min_impulse_pts:
                 continue
-            if idx_body_ratio < 0.55:
+            if idx_body_ratio < 0.50:
                 continue
             if direction == 'CALL' and eval_close <= eval_open:
                 continue
@@ -1193,48 +1180,39 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
     def get_nifty_market_regime(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        Computes Nifty macro regime, 15-minute micro-volatility box, VWAP & Session CVD alignment.
+        Computes Nifty macro regime, 15-minute micro-volatility box, VWAP, nifty_pct & Session CVD alignment.
+        Uses shared build_nifty_macro_regime() so Live and Backtest stay 100% identical.
         """
         base_regime = super().get_nifty_market_regime(force_refresh=force_refresh)
         try:
             df_nifty = self.data_feed.get_live_intraday_bars('NIFTY')
             if df_nifty is not None and len(df_nifty) >= 5:
+                today_date = df_nifty.index[-1].date()
+                today_n = df_nifty[df_nifty.index.date == today_date]
+                n_open = float(today_n['open'].iloc[0]) if not today_n.empty else float(df_nifty['open'].iloc[0])
                 recent_5 = df_nifty.iloc[-5:]
                 rng_15m = float(recent_5['high'].max() - recent_5['low'].min())
-                base_regime['nifty_15m_range'] = round(rng_15m, 1)
-                base_regime['is_nifty_frozen'] = (rng_15m < 15.0)
-
                 n_prof = compute_volume_profile(df_nifty, daily_atr=150.0, is_index=True)
                 n_cvd = compute_real_session_cvd(df_nifty, is_index=True)
                 n_close = float(df_nifty.iloc[-2]['close'])
                 n_vwap = float(n_prof.get('vwap', n_close))
-                base_regime['nifty_vwap'] = round(n_vwap, 2)
-                base_regime['nifty_above_vwap'] = bool(n_close > n_vwap)
-                base_regime['nifty_below_vwap'] = bool(n_close < n_vwap)
-                base_regime['nifty_cvd_pos'] = bool(n_cvd['session_cvd'] > 0.0 and n_cvd['cvd_slope3'] > 0.0)
-                base_regime['nifty_cvd_neg'] = bool(n_cvd['session_cvd'] < 0.0 and n_cvd['cvd_slope3'] < 0.0)
+                return build_nifty_macro_regime(n_open, n_close, n_vwap, n_cvd, rng_15m, base_regime=base_regime)
             else:
-                base_regime['allow_call'] = False
-                base_regime['allow_put'] = False
-                base_regime['allow_stock_call'] = False
-                base_regime['allow_stock_put'] = False
-                base_regime['nifty_15m_range'] = 0.0
-                base_regime['is_nifty_frozen'] = True
-                base_regime['nifty_above_vwap'] = False
-                base_regime['nifty_below_vwap'] = False
-                base_regime['nifty_cvd_pos'] = False
-                base_regime['nifty_cvd_neg'] = False
+                base_regime.update({
+                    'allow_call': False, 'allow_put': False,
+                    'allow_stock_call': False, 'allow_stock_put': False,
+                    'nifty_pct': None, 'nifty_15m_range': 0.0, 'is_nifty_frozen': True,
+                    'nifty_above_vwap': False, 'nifty_below_vwap': False,
+                    'nifty_cvd_pos': False, 'nifty_cvd_neg': False
+                })
         except Exception:
-            base_regime['allow_call'] = False
-            base_regime['allow_put'] = False
-            base_regime['allow_stock_call'] = False
-            base_regime['allow_stock_put'] = False
-            base_regime['nifty_15m_range'] = 0.0
-            base_regime['is_nifty_frozen'] = True
-            base_regime['nifty_above_vwap'] = False
-            base_regime['nifty_below_vwap'] = False
-            base_regime['nifty_cvd_pos'] = False
-            base_regime['nifty_cvd_neg'] = False
+            base_regime.update({
+                'allow_call': False, 'allow_put': False,
+                'allow_stock_call': False, 'allow_stock_put': False,
+                'nifty_pct': None, 'nifty_15m_range': 0.0, 'is_nifty_frozen': True,
+                'nifty_above_vwap': False, 'nifty_below_vwap': False,
+                'nifty_cvd_pos': False, 'nifty_cvd_neg': False
+            })
 
         return base_regime
 
@@ -1246,7 +1224,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         ist_time_str = ist_now.strftime('%I:%M:%S %p IST')
 
         if not ignore_window and not is_in_active_trading_slab(ist_now):
-            print(f"[SLAB CHECK]: {ist_time_str} is outside active slabs (09:30-10:15 & 13:15-14:15). Running status heartbeat.")
+            print(f"[SLAB CHECK]: {ist_time_str} is outside active slabs (09:30-10:50 & 13:15-14:15). Running status heartbeat.")
             return
 
         print(f"\n=======================================================")
@@ -1256,9 +1234,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
         self.update_open_paper_trades()
 
-        # Enforce 15-Minute Slab Runway Buffer
+        # Enforce Slab Runway Buffer (Morning: 10:45-10:50 / Afternoon: 14:08-14:15)
         if not ignore_window and not is_in_fresh_signal_window(ist_now):
-            print(f"[SLAB RUNWAY BUFFER]: {ist_time_str} is in the 15m slab runway buffer.")
+            print(f"[SLAB RUNWAY BUFFER]: {ist_time_str} is in the slab runway buffer.")
             print(f"[SLAB RUNWAY BUFFER]: Fresh entries LOCKED to protect capital. Existing positions actively managed.")
             if send_heartbeat:
                 cycle_str = f" (Cycle #{cycle_num})" if cycle_num else ""
@@ -1266,7 +1244,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     f"🛡️ <b>ALPHA 5-PILLAR INSTITUTIONAL ENGINE{cycle_str}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"⏰ <b>Execution Time:</b> {ist_time_str}\n"
-                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:00-10:15 / 14:00-14:15)\n"
+                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:45-10:50 / 14:08-14:15)\n"
                     f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum 15m runway required)\n"
                     f"🎯 <b>Position Management:</b> Active (Trailing SL & Targets Monitored)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1459,17 +1437,21 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             df_e['bvc_est_delta'] = clv * wts
             df_e['cvd'] = df_e.groupby(df_e.index.date)['bvc_est_delta'].cumsum()
 
-            # Per-bar running VWAP, VAH, VAL (no lookahead!)
+            # Per-bar running VWAP, VAH, VAL (no lookahead, 100% matched with live_data_feed 1.28 * vw_std)
             tp = (hi + lo + cl) / 3.0
-            df_e['_tp_w'] = tp * wts
-            df_e['_w'] = wts
+            prof_w = wts if not is_idx else np.maximum(0.5, rng)
+            df_e['_tp_w'] = tp * prof_w
+            df_e['_tp2_w'] = (tp ** 2) * prof_w
+            df_e['_w'] = prof_w
             cum_tp_w = df_e.groupby(df_e.index.date)['_tp_w'].cumsum()
-            cum_w = np.maximum(1e-6, df_e.groupby(df_e.index.date)['_w'].cumsum())
+            cum_tp2_w = df_e.groupby(df_e.index.date)['_tp2_w'].cumsum()
+            cum_w = np.maximum(1.0, df_e.groupby(df_e.index.date)['_w'].cumsum())
             df_e['vwap'] = cum_tp_w / cum_w
-            rolling_std = df_e.groupby(df_e.index.date)['close'].expanding().std().reset_index(level=0, drop=True).fillna(0.0)
-            df_e['vah'] = df_e['vwap'] + 0.68 * rolling_std
-            df_e['val'] = df_e['vwap'] - 0.68 * rolling_std
-            df_e.drop(columns=['_tp_w', '_w'], inplace=True)
+            vw_var = np.maximum(0.0, (cum_tp2_w / cum_w) - (df_e['vwap'] ** 2))
+            vw_std = np.sqrt(vw_var)
+            df_e['vah'] = df_e['vwap'] + 1.28 * vw_std
+            df_e['val'] = df_e['vwap'] - 1.28 * vw_std
+            df_e.drop(columns=['_tp_w', '_tp2_w', '_w'], inplace=True)
             enriched_data[sym] = df_e
 
         asset_data = enriched_data
@@ -1565,12 +1547,17 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         hist_tr = df_asset[(df_asset.index.date == d) & (df_asset.index <= curr_t)]
                         cvd_now = compute_real_session_cvd(hist_tr, is_index=(tr.sym in INDEX_NAMES)) if len(hist_tr) >= 4 else None
                         cvd_flipped = False
+                        holding_vwap = True
                         if cvd_now is not None:
                             if tr.direction == 'CALL':
                                 cvd_flipped = (cvd_now['cvd_slope3'] < 0.0 and cvd_now['eval_bvc'] < 0.0)
                             else:
                                 cvd_flipped = (cvd_now['cvd_slope3'] > 0.0 and cvd_now['eval_bvc'] > 0.0)
-                        tr.update(float(b_row['high']), float(b_row['low']), float(b_row['close']), curr_t, cur_cvd_flipped=cvd_flipped)
+                        if 'vwap' in b_row and float(b_row['vwap']) > 0:
+                            b_vwap = float(b_row['vwap'])
+                            b_cl = float(b_row['close'])
+                            holding_vwap = (b_cl >= b_vwap * 0.999) if tr.direction == 'CALL' else (b_cl <= b_vwap * 1.001)
+                        tr.update(float(b_row['high']), float(b_row['low']), float(b_row['close']), curr_t, cur_cvd_flipped=cvd_flipped, holding_vwap=holding_vwap)
                     if tr.is_closed:
                         all_closed_trades.append(tr)
                     else:
@@ -1594,7 +1581,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if (cur_idx_count + cur_stk_count) >= MAX_SLAB_TRADES or (cur_idx_count >= MAX_INDEX_PER_SLAB and cur_stk_count >= MAX_STOCKS_PER_SLAB):
                     continue
 
-                # Nifty Macro Regime + VWAP + CVD sync
+                # Nifty Macro Regime + VWAP + CVD sync (shared helper with Live Engine)
                 n_slice = nifty_day.loc[:curr_t]
                 if len(n_slice) < 3:
                     continue
@@ -1602,22 +1589,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_eval_bar = n_slice.iloc[-2]
                 n_close = float(n_eval_bar['close'])
                 n_vwap = float(n_eval_bar['vwap'])
-                n_pct = round(((n_close - n_open) / max(1.0, n_open)) * 100.0, 2)
                 n_cvd = compute_real_session_cvd(n_slice, is_index=True)
                 n_rng_15m = float(n_slice.iloc[-5:]['high'].max() - n_slice.iloc[-5:]['low'].min()) if len(n_slice) >= 5 else 25.0
-                regime = {
-                    'allow_stock_call': n_pct >= -0.25,
-                    'allow_stock_put': n_pct <= 0.25,
-                    'allow_call': n_pct >= 0.10,
-                    'allow_put': n_pct <= -0.10,
-                    'nifty_pct': n_pct,
-                    'nifty_spot': n_close,
-                    'nifty_above_vwap': bool(n_close > n_vwap),
-                    'nifty_below_vwap': bool(n_close < n_vwap),
-                    'nifty_cvd_pos': bool(n_cvd['session_cvd'] > 0.0 and n_cvd['cvd_slope3'] > 0.0),
-                    'nifty_cvd_neg': bool(n_cvd['session_cvd'] < 0.0 and n_cvd['cvd_slope3'] < 0.0),
-                    'is_nifty_frozen': (n_rng_15m < 15.0)
-                }
+                regime = build_nifty_macro_regime(n_open, n_close, n_vwap, n_cvd, n_rng_15m)
 
                 # Evaluate Indices strictly Data-First (Gate 4 calls bt_feed only if Gates 1-3 pass)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded

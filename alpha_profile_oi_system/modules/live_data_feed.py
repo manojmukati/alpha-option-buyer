@@ -286,108 +286,171 @@ def calculate_wilder_atr(df: pd.DataFrame, period: int = 14) -> float:
 
 _BULK_CACHE = None
 _BULK_CACHE_TIME = 0.0
-_BULK_CACHE_TTL = 300.0
+_BULK_CACHE_TTL = 180.0
+_LAST_IDX_NSE_TIME = 0.0
+_BULK_LOCK = threading.Lock()
+
+
+def _resolve_yf_ticker_static(sym_clean: str) -> str:
+    """Resolves yfinance ticker string for equities and indices."""
+    yf_map = {
+        'NIFTY': '^NSEI',
+        'NSEI': '^NSEI',
+        'NIFTY 50': '^NSEI',
+        'BANKNIFTY': '^NSEBANK',
+        'NSEBANK': '^NSEBANK',
+        'NIFTY BANK': '^NSEBANK',
+        'FINNIFTY': 'NIFTY_FIN_SERVICE.NS',
+        'NIFTY_FIN_SERVICE': 'NIFTY_FIN_SERVICE.NS',
+        'MIDCPNIFTY': '^NSEMDCP50',
+        'NIFTY_MID_SELECT': '^NSEMDCP50',
+        'NIFTYNXT50': '^NSMIDCP'
+    }
+    return yf_map.get(sym_clean, f"{sym_clean}.NS")
+
+
+def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None:
+    """Populates live_spot, previous_close, pct_change, and turnover cleanly via batch yf.download (Zero Akamai risk)."""
+    missing_syms = [
+        s for s, v in result_map.items()
+        if not v.get('live_spot') or v.get('pct_change') is None
+    ]
+    if not missing_syms:
+        return
+    yf_to_sym = {}
+    for s in missing_syms:
+        if s == 'NIFTYNXT50' or s.endswith('FPI') or (s.startswith('NIFTY') and s not in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']):
+            continue
+        yf_to_sym[_resolve_yf_ticker_static(s)] = s
+    if not yf_to_sym:
+        return
+    try:
+        df_b = yf.download(list(yf_to_sym.keys()), period='5d', interval='1d', progress=False, threads=True)
+        if df_b is None or df_b.empty:
+            return
+        closes = df_b['Close'] if 'Close' in df_b.columns else None
+        opens = df_b['Open'] if 'Open' in df_b.columns else None
+        highs = df_b['High'] if 'High' in df_b.columns else None
+        lows = df_b['Low'] if 'Low' in df_b.columns else None
+        vols = df_b['Volume'] if 'Volume' in df_b.columns else None
+        if closes is None:
+            return
+        if isinstance(closes, pd.Series):
+            closes = closes.to_frame(name=list(yf_to_sym.keys())[0])
+        for yf_t, s in yf_to_sym.items():
+            if yf_t not in closes.columns:
+                continue
+            s_cl = closes[yf_t].dropna()
+            if s_cl.empty:
+                continue
+            last_p = float(s_cl.iloc[-1])
+            prev_c = float(s_cl.iloc[-2]) if len(s_cl) >= 2 else last_p
+            if last_p <= 0.0:
+                continue
+            op_p = float(opens[yf_t].dropna().iloc[-1]) if (opens is not None and yf_t in opens.columns and not opens[yf_t].dropna().empty) else last_p
+            hi_p = float(highs[yf_t].dropna().iloc[-1]) if (highs is not None and yf_t in highs.columns and not highs[yf_t].dropna().empty) else last_p
+            lo_p = float(lows[yf_t].dropna().iloc[-1]) if (lows is not None and yf_t in lows.columns and not lows[yf_t].dropna().empty) else last_p
+            vol_v = float(vols[yf_t].dropna().iloc[-1]) if (vols is not None and yf_t in vols.columns and not vols[yf_t].dropna().empty) else 0.0
+            pct_chg = round(((last_p - prev_c) / max(1.0, prev_c)) * 100.0, 2) if prev_c > 0.0 else 0.0
+            result_map[s].update({
+                'live_spot': round(last_p, 2),
+                'close': round(last_p, 2),
+                'open': round(op_p, 2),
+                'high': round(hi_p, 2),
+                'low': round(lo_p, 2),
+                'previous_close': round(prev_c, 2),
+                'pct_change': pct_chg,
+                'volume': vol_v,
+                'turnover': round(last_p * vol_v, 2),
+                'turnover_cr': round((last_p * vol_v) / 1e7, 2),
+            })
+    except Exception as e:
+        logger.warning(f"[BULK YF FALLBACK WARNING]: {e}")
+
 
 def fetch_bulk_nse_snapshot(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
     """
-    Fetches official NSE equity snapshot in bulk with session recovery and caching.
-    Loads from fno_universe_cache.json instantly (zero network requests, immune to Akamai rate-limits).
+    Fetches F&O universe metadata + live spot, previous_close, pct_change, and turnover.
+    Preserves official lot_size/step_size from fno_universe_cache.json, queries NSE indices at most once per 60s,
+    and fills any missing live equity/index quotes via batch yfinance without Akamai risk.
     """
-    global _BULK_CACHE, _BULK_CACHE_TIME
+    global _BULK_CACHE, _BULK_CACHE_TIME, _LAST_IDX_NSE_TIME
     now = time.time()
     if not force_refresh and _BULK_CACHE is not None and (now - _BULK_CACHE_TIME < _BULK_CACHE_TTL):
         return _BULK_CACHE
 
-    result_map = {}
-    
-    # 1. Load from local F&O universe cache (0 network requests, avoids Akamai throttling)
-    fb_cache_p = os.path.join(SYSTEM_ROOT, "modules", "fno_universe_cache.json")
-    if os.path.exists(fb_cache_p):
-        try:
-            with open(fb_cache_p, 'r', encoding='utf-8') as f:
-                u_list = json.load(f)
-                for item in u_list:
-                    s = (item.get('symbol') if isinstance(item, dict) else str(item)).strip().upper()
-                    if s:
-                        is_idx = s in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']
-                        result_map[s] = {
-                            'symbol': s,
-                            'is_index': is_idx,
-                            'lot_size': item.get('lot', 25 if is_idx else 250) if isinstance(item, dict) else 250,
-                            'step_size': item.get('step', 50.0 if is_idx else 10.0) if isinstance(item, dict) else 10.0
-                        }
-        except Exception:
-            pass
+    with _BULK_LOCK:
+        now = time.time()
+        if not force_refresh and _BULK_CACHE is not None and (now - _BULK_CACHE_TIME < _BULK_CACHE_TTL):
+            return _BULK_CACHE
 
-    # Ensure major indices are always present
-    for idx_sym in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']:
-        if idx_sym not in result_map:
-            result_map[idx_sym] = {'symbol': idx_sym, 'is_index': True}
+        result_map = {}
 
-    if result_map:
-        _BULK_CACHE = result_map
-        _BULK_CACHE_TIME = now
-        return result_map
+        # 1. Load official lot_size & step_size from local F&O universe cache
+        fb_cache_p = os.path.join(SYSTEM_ROOT, "modules", "fno_universe_cache.json")
+        if os.path.exists(fb_cache_p):
+            try:
+                with open(fb_cache_p, 'r', encoding='utf-8') as f:
+                    u_list = json.load(f)
+                    for item in u_list:
+                        s = (item.get('symbol') if isinstance(item, dict) else str(item)).strip().upper()
+                        if s:
+                            is_idx = s in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']
+                            result_map[s] = {
+                                'symbol': s,
+                                'is_index': is_idx,
+                                'lot_size': item.get('lot', 25 if is_idx else 250) if isinstance(item, dict) else 250,
+                                'step_size': item.get('step', 50.0 if is_idx else 10.0) if isinstance(item, dict) else 10.0
+                            }
+            except Exception:
+                pass
 
-    # Fallback to NSE API only if local cache was completely missing
-    underlying_url = "https://www.nseindia.com/api/underlying-information"
-    origin_deriv = "https://www.nseindia.com/products-services/equity-derivatives-list-underlyings-information"
-    eq_data = _safe_nse_fetch(underlying_url, origin_url=origin_deriv)
-    if eq_data and 'data' in eq_data:
-        underlyings = eq_data['data'].get('UnderlyingList', [])
-        for row in underlyings:
-            sym = str(row.get('symbol', '')).strip().upper()
-            if sym:
-                result_map[sym] = {
-                    'symbol': sym,
-                    'is_index': False
+        for idx_sym in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']:
+            if idx_sym not in result_map:
+                result_map[idx_sym] = {'symbol': idx_sym, 'is_index': True, 'lot_size': 25, 'step_size': 50.0}
+
+        # 2. Fetch live NSE Indices snapshot (rate-limited to <= 1 call/60s, zero flooding)
+        if (now - _LAST_IDX_NSE_TIME >= 60.0) and (now >= _AKAMAI_BACKOFF_UNTIL):
+            idx_data = _safe_nse_fetch(NSE_INDICES_URL, origin_url=NSE_HOME_URL)
+            _LAST_IDX_NSE_TIME = time.time()
+            if idx_data and 'data' in idx_data:
+                idx_alias_map = {
+                    'NIFTY 50': 'NIFTY',
+                    'NIFTY BANK': 'BANKNIFTY',
+                    'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
+                    'NIFTY MIDCAP SELECT': 'MIDCPNIFTY'
                 }
+                for row in idx_data['data']:
+                    idx_name = str(row.get('index', '')).strip().upper()
+                    target_key = idx_alias_map.get(idx_name)
+                    if target_key and target_key in result_map:
+                        last_p = clean_num(row.get('last', 0.0))
+                        open_p = clean_num(row.get('open', last_p))
+                        high_p = clean_num(row.get('high', last_p))
+                        low_p = clean_num(row.get('low', last_p))
+                        prev_c = clean_num(row.get('previousClose', last_p))
+                        pct_chg = clean_num(row.get('percentChange', 0.0))
+                        if last_p > 0.0:
+                            result_map[target_key].update({
+                                'live_spot': last_p,
+                                'close': last_p,
+                                'open': open_p,
+                                'high': high_p,
+                                'low': low_p,
+                                'previous_close': prev_c,
+                                'pct_change': pct_chg,
+                                'is_index': True
+                            })
 
-    # 2. Fetch Indices Bulk
-    idx_data = _safe_nse_fetch(NSE_INDICES_URL, origin_url=NSE_HOME_URL)
-    if idx_data and 'data' in idx_data:
-        idx_alias_map = {
-            'NIFTY 50': 'NIFTY',
-            'NIFTY BANK': 'BANKNIFTY',
-            'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
-            'NIFTY MIDCAP SELECT': 'MIDCPNIFTY'
-        }
-        for row in idx_data['data']:
-            idx_name = str(row.get('index', '')).strip().upper()
-            target_key = idx_alias_map.get(idx_name)
-            if target_key:
-                last_p = clean_num(row.get('last', 0.0))
-                open_p = clean_num(row.get('open', last_p))
-                high_p = clean_num(row.get('high', last_p))
-                low_p = clean_num(row.get('low', last_p))
-                prev_c = clean_num(row.get('previousClose', last_p))
-                pct_chg = clean_num(row.get('percentChange', 0.0))
-                result_map[target_key] = {
-                    'symbol': target_key,
-                    'live_spot': last_p,
-                    'close': last_p,
-                    'open': open_p,
-                    'high': high_p,
-                    'low': low_p,
-                    'previous_close': prev_c,
-                    'pct_change': pct_chg,
-                    'volume': 0.0,
-                    'turnover_cr': 0.0,
-                    'is_index': True
-                }
+        # 3. Populate live spot, prior_close, pct_change & turnover for equities (and any unpopulated index)
+        _populate_bulk_quotes_from_yf(result_map)
 
-    # Ensure major indices are always present even if NSE indices endpoint is blocked
-    for idx_sym in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']:
-        if idx_sym not in result_map:
-            result_map[idx_sym] = {'symbol': idx_sym, 'is_index': True}
+        if result_map:
+            _BULK_CACHE = result_map
+            _BULK_CACHE_TIME = time.time()
+            return result_map
 
-    if result_map:
-        _BULK_CACHE = result_map
-        _BULK_CACHE_TIME = now
-        return result_map
-
-    # Return empty dict if fetch failed
-    return _BULK_CACHE if _BULK_CACHE is not None else {}
+        return _BULK_CACHE if _BULK_CACHE is not None else {}
 
 
 class LiveMarketDataFeed:
@@ -400,14 +463,16 @@ class LiveMarketDataFeed:
         self._last_oc_fetch: Dict[str, float] = {}
         self._expiry_cache: Dict[str, List[str]] = {}
         self._atr_cache: Dict[str, float] = self._load_wilder_atr_cache()
+        self._live_atr_cache: Dict[str, float] = {}
+        self._live_atr_date: str = ""
 
     def _load_wilder_atr_cache(self) -> Dict[str, float]:
-        """Loads cached 14-day Wilder daily ATR values from JSON."""
+        """Loads cached 14-day Wilder daily ATR values from JSON (offline backup only)."""
         if os.path.exists(ATR_CACHE_FILE):
             try:
                 with open(ATR_CACHE_FILE, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    return {k.upper(): float(v.get('atr_wilder_14', 30.0) if isinstance(v, dict) else v) for k, v in data.items()}
+                    return {k.upper(): float(v.get('atr_wilder_14', 0.0) if isinstance(v, dict) else v) for k, v in data.items()}
             except Exception:
                 return {}
         return {}
@@ -418,51 +483,42 @@ class LiveMarketDataFeed:
 
     def get_wilder_daily_atr(self, symbol: str) -> float:
         """
-        Returns verified 14-day Wilder Daily ATR for a symbol.
-        Checks cache first, then fetches 1-month daily history to compute Wilder ATR.
+        Returns live 14-day Wilder Daily ATR computed fresh once per trading day
+        from completed prior daily sessions (stocks & indices alike), falling back
+        to disk JSON cache only if yfinance fails. Zero hardcoded magic fallbacks.
         """
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
-        if sym_clean in self._atr_cache and self._atr_cache[sym_clean] > 0:
-            return float(self._atr_cache[sym_clean])
+        today_str = datetime.datetime.now().strftime('%Y-%m-%d')
+        if self._live_atr_date != today_str:
+            self._live_atr_cache = {}
+            self._live_atr_date = today_str
 
-        # Fetch daily history via yfinance
+        if sym_clean in self._live_atr_cache and self._live_atr_cache[sym_clean] > 0.0:
+            return float(self._live_atr_cache[sym_clean])
+
         yf_sym = self._resolve_yf_symbol(sym_clean)
         try:
             t = yf.Ticker(yf_sym)
             df_d = t.history(period='1mo', interval='1d', auto_adjust=False)
-            if df_d is not None and len(df_d) >= 10:
+            if df_d is not None and len(df_d) >= 5:
                 df_d.columns = [c.lower() for c in df_d.columns]
-                atr_val = calculate_wilder_atr(df_d, period=14)
-                self._atr_cache[sym_clean] = round(atr_val, 2)
-                return round(atr_val, 2)
-        except Exception as e:
-            atr_val = None
+                last_d_date = str(df_d.index[-1].date()) if hasattr(df_d.index, 'date') else ''
+                # Exclude partial today bar if prior completed sessions exist (matches backtest)
+                completed_df = df_d.iloc[:-1] if (last_d_date == today_str and len(df_d) >= 15) else df_d
+                atr_val = calculate_wilder_atr(completed_df, period=14)
+                if atr_val > 0.0:
+                    self._live_atr_cache[sym_clean] = round(atr_val, 2)
+                    return round(atr_val, 2)
+        except Exception:
+            pass
 
-        # Fallback approximation: 2.2% of spot for stocks, point estimate for index
-        if sym_clean == 'BANKNIFTY':
-            return 450.0
-        elif sym_clean in ['NIFTY', 'FINNIFTY']:
-            return 160.0
-        elif sym_clean == 'MIDCPNIFTY':
-            return 120.0
-        return 35.0
+        if sym_clean in self._atr_cache and self._atr_cache[sym_clean] > 0.0:
+            return float(self._atr_cache[sym_clean])
+        return 0.0
 
     def _resolve_yf_symbol(self, sym_clean: str) -> str:
         """Resolves yfinance ticker string for equities and indices."""
-        yf_map = {
-            'NIFTY': '^NSEI',
-            'NSEI': '^NSEI',
-            'NIFTY 50': '^NSEI',
-            'BANKNIFTY': '^NSEBANK',
-            'NSEBANK': '^NSEBANK',
-            'NIFTY BANK': '^NSEBANK',
-            'FINNIFTY': 'NIFTY_FIN_SERVICE.NS',
-            'NIFTY_FIN_SERVICE': 'NIFTY_FIN_SERVICE.NS',
-            'MIDCPNIFTY': '^NSEMDCP50',
-            'NIFTY_MID_SELECT': '^NSEMDCP50',
-            'NIFTYNXT50': '^NSMIDCP'
-        }
-        return yf_map.get(sym_clean, f"{sym_clean}.NS")
+        return _resolve_yf_ticker_static(sym_clean)
 
     def get_live_asset_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Fast live asset quote retrieval from bulk NSE snapshot cache."""
@@ -477,7 +533,8 @@ class LiveMarketDataFeed:
             last_b = df.iloc[-1]
             c = float(last_b['close'])
             o = float(df.iloc[0]['open'])
-            pct = round(((c - o) / max(1.0, o)) * 100.0, 2)
+            prev_c = float(df.attrs.get('prior_close', o) or o)
+            pct = round(((c - prev_c) / max(1.0, prev_c)) * 100.0, 2)
             return {
                 'symbol': sym_clean,
                 'live_spot': c,
@@ -485,7 +542,7 @@ class LiveMarketDataFeed:
                 'open': o,
                 'high': float(df['high'].max()),
                 'low': float(df['low'].min()),
-                'previous_close': float(df.attrs.get('prior_close', o)),
+                'previous_close': prev_c,
                 'pct_change': pct,
                 'volume': float(df['volume'].sum()),
                 'turnover_cr': round((c * df['volume'].sum()) / 1e7, 2),
@@ -577,10 +634,10 @@ class LiveMarketDataFeed:
             if df_today.empty or len(df_today) < 2:
                 return None
 
-            # Add hist_slot_vol
+            # Add hist_slot_vol (strictly real prior median volume; zero synthetic 100.0 floor)
             df_today['time_slot'] = df_today.index.strftime('%H:%M')
-            overall_prior_median = float(prior_days_df['volume'].median()) if not prior_days_df.empty else float(df_today['volume'].median())
-            df_today['hist_slot_vol'] = df_today['time_slot'].map(slot_vol_map).fillna(overall_prior_median).clip(lower=100.0)
+            overall_prior_median = float(prior_days_df['volume'].median()) if not prior_days_df.empty else 0.0
+            df_today['hist_slot_vol'] = df_today['time_slot'].map(slot_vol_map).fillna(overall_prior_median).fillna(0.0)
 
             # Order Flow BVC Delta and CVD
             rng_3m = np.maximum(0.01, df_today['high'] - df_today['low'])
@@ -593,15 +650,17 @@ class LiveMarketDataFeed:
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
             # Intraday Market Profile (VWAP, Developing Histogram POC, 70% VAH/VAL)
+            # Stocks weight by cash volume; Indices weight uniformly by True Range so live and backtest match 100%.
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
-            cum_v = df_today['volume'].cumsum()
-            cum_pv = (tp * df_today['volume']).cumsum()
-            vwap = cum_pv / np.maximum(1.0, cum_v) if not is_spot_index else tp.expanding().mean()
+            prof_w = df_today['volume'].astype(float) if not is_spot_index else np.maximum(0.5, df_today['high'] - df_today['low'])
+            cum_w = prof_w.cumsum()
+            cum_pw = (tp * prof_w).cumsum()
+            vwap = cum_pw / np.maximum(1.0, cum_w)
             df_today['vwap'] = vwap.round(2)
 
-            cum_pv2 = ((tp ** 2) * df_today['volume']).cumsum()
-            variance = np.maximum(0.0, (cum_pv2 / np.maximum(1.0, cum_v)) - (vwap ** 2))
-            std_dev = np.sqrt(variance) if not is_spot_index else df_today['close'].expanding().std().fillna(1.0)
+            cum_pw2 = ((tp ** 2) * prof_w).cumsum()
+            variance = np.maximum(0.0, (cum_pw2 / np.maximum(1.0, cum_w)) - (vwap ** 2))
+            std_dev = np.sqrt(variance)
             df_today['vah'] = (vwap + 1.28 * std_dev).round(2)
             df_today['val'] = (vwap - 1.28 * std_dev).round(2)
 
@@ -883,17 +942,26 @@ class LiveMarketDataFeed:
             atm_prev_ce = max(1.0, atm_ce_oi - atm_ce_chg)
             upper_unwind_pct = (-tot_upper_ce_chg / upper_prev_ce) if tot_upper_ce_chg < 0 else 0.0
             atm_unwind_pct = (-atm_ce_chg / atm_prev_ce) if atm_ce_chg < 0 else 0.0
+            net_call_oi_chg = atm_ce_chg + tot_upper_ce_chg
+            upper_prev_all = max(1.0, (atm_ce_oi + upper_ce_oi) - net_call_oi_chg)
+            net_unwind_pct = (-net_call_oi_chg / upper_prev_all) if net_call_oi_chg < 0 else 0.0
             has_unwind = (
                 ((tot_upper_ce_chg <= -min_unwind or tot_upper_ce_chg <= -min_unwind_shares) and upper_unwind_pct >= 0.05)
                 or ((atm_ce_chg <= -min_unwind or atm_ce_chg <= -min_unwind_shares) and atm_unwind_pct >= 0.05)
+                or ((net_call_oi_chg <= -min_unwind or net_call_oi_chg <= -min_unwind_shares) and net_unwind_pct >= 0.05)
                 or is_gamma_squeeze
             )
-            has_support = ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.50 * min_write)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.50 * min_write_shares))
+            has_support = (
+                ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg))
+                or (atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares)
+            )
 
-            # Must strictly have BOTH institutional Call Unwinding (>= 300 lot & >= 5%) AND Put Support Floor (>= 400 lot)
+            # Must strictly have institutional Call Unwinding (>= 300 lot & >= 5%) AND Put Support Floor (>= 400 lot),
+            # permitting minor far-OTM hedging only when net ATM..+4 Call OI is sharply unwinding.
             if not has_unwind:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
-            if not has_support or tot_upper_ce_chg > 0:
+            net_call_unwinding_ok = (tot_upper_ce_chg <= 0) or (net_call_oi_chg <= -min_unwind and tot_upper_ce_chg <= 0.25 * max(0.0, tot_lower_pe_chg))
+            if not has_support or not net_call_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_OR_CALL_BUILDING_FAIL'}
 
             # 7. Call Buyer Volume Presence
@@ -1001,17 +1069,26 @@ class LiveMarketDataFeed:
             atm_prev_pe = max(1.0, atm_pe_oi - atm_pe_chg)
             lower_unwind_pct = (-tot_lower_pe_chg / lower_prev_pe) if tot_lower_pe_chg < 0 else 0.0
             atm_unwind_pct = (-atm_pe_chg / atm_prev_pe) if atm_pe_chg < 0 else 0.0
+            net_put_oi_chg = atm_pe_chg + tot_lower_pe_chg
+            lower_prev_all = max(1.0, (atm_pe_oi + lower_pe_oi) - net_put_oi_chg)
+            net_unwind_pct = (-net_put_oi_chg / lower_prev_all) if net_put_oi_chg < 0 else 0.0
             has_unwind = (
                 ((tot_lower_pe_chg <= -min_unwind or tot_lower_pe_chg <= -min_unwind_shares) and lower_unwind_pct >= 0.05)
                 or ((atm_pe_chg <= -min_unwind or atm_pe_chg <= -min_unwind_shares) and atm_unwind_pct >= 0.05)
+                or ((net_put_oi_chg <= -min_unwind or net_put_oi_chg <= -min_unwind_shares) and net_unwind_pct >= 0.05)
                 or is_panic_squeeze
             )
-            has_resistance = ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.50 * min_write)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.50 * min_write_shares))
+            has_resistance = (
+                ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg))
+                or (atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares)
+            )
 
-            # Must strictly have BOTH institutional Put Unwinding (>= 300 lot & >= 5%) AND Call Resistance Ceiling (>= 400 lot)
+            # Must strictly have institutional Put Unwinding (>= 300 lot & >= 5%) AND Call Resistance Ceiling (>= 400 lot),
+            # permitting minor far-OTM Put hedging only when net ATM..-4 Put OI is sharply unwinding.
             if not has_unwind:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
-            if not has_resistance or tot_lower_pe_chg > 0:
+            net_put_unwinding_ok = (tot_lower_pe_chg <= 0) or (net_put_oi_chg <= -min_unwind and tot_lower_pe_chg <= 0.25 * max(0.0, tot_upper_ce_chg))
+            if not has_resistance or not net_put_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_OR_PUT_BUILDING_FAIL'}
 
             # 7. Put Buyer Volume Presence
@@ -1106,18 +1183,24 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Proven 191-Day Institutional Index Option Rules (NIFTY BE=25/T1=45/SL=45, BANKNIFTY BE=60/T1=110/SL=110):
-            # SL widened from 18 -> max(22, 14% opt) so normal chop does not wick out healthy winners
-            sl_pts = round(max(22.0, 0.14 * entry_p), 2)
+            # Proven 191-Day Institutional Index Option Rules with positive Risk:Reward cap
+            # Caps option SL so expensive ITM/monthly options never suffer inverted 3:1 Risk > Reward!
             if 'BANK' in sym_clean:
-                t1_pts = 55.0
-                t2_pts = 100.0
+                sl_pts = round(min(60.0, max(40.0, 0.14 * entry_p)), 2)
+                t1_pts = round(max(55.0, sl_pts * 1.15), 2)
+                t2_pts = round(max(100.0, sl_pts * 2.00), 2)
             elif 'FIN' in sym_clean:
-                t1_pts = 25.0
-                t2_pts = 45.0
+                sl_pts = round(min(32.0, max(22.0, 0.14 * entry_p)), 2)
+                t1_pts = round(max(25.0, sl_pts * 1.15), 2)
+                t2_pts = round(max(45.0, sl_pts * 2.00), 2)
+            elif 'MIDCP' in sym_clean:
+                sl_pts = round(min(25.0, max(16.0, 0.14 * entry_p)), 2)
+                t1_pts = round(max(18.0, sl_pts * 1.15), 2)
+                t2_pts = round(max(35.0, sl_pts * 2.00), 2)
             else:
-                t1_pts = 22.5
-                t2_pts = 40.0
+                sl_pts = round(min(30.0, max(22.0, 0.14 * entry_p)), 2)
+                t1_pts = round(max(22.5, sl_pts * 1.15), 2)
+                t2_pts = round(max(40.0, sl_pts * 2.00), 2)
         else:
             # Balanced % Institutional Stock Option Rules across all liquid stocks:
             # Spot BE +0.60% | Lock +1.00% | T1 +1.35% spot | T2 +2.50% spot | SL -0.85% (~12%-22% opt)

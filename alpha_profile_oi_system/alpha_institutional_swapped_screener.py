@@ -954,7 +954,7 @@ class ActiveOptionTrade:
         self.lot_size = lot_map.get(self.sym, (25 if self.is_idx else 250))
         self.opt_entry_premium = float(v_opt.get('entry_price') or max(8.0, round(self.opt_sl_pts * 2.5, 2)))
 
-    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False):
+    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False, holding_vwap: bool = True):
         if self.is_closed:
             return
         self.step += 1
@@ -986,6 +986,13 @@ class ActiveOptionTrade:
             lock_pts = round(max(self.spot_t1 * 0.85, prev_max_fav * 0.75), 2)
             if cur_gain <= lock_pts:
                 self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
+                self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
+                self.exit_time = ts
+                self.is_closed = True
+                return
+
+            if cur_cvd_flipped and not holding_vwap:
+                self.spot_exit = b_close
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
                 self.exit_time = ts
                 self.is_closed = True
@@ -1042,10 +1049,10 @@ class ActiveOptionTrade:
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
 
-        # Smart 15-Minute Timeout: ONLY when spot failed to move +0.25% AND CVD reversed against trade
+        # VWAP-Aware Smart Timeout: at >= 15m cut only if spot stalled AND (VWAP broke + CVD reversed) OR extended >= 24m stagnation
         if not self.t1_hit and not self.breakeven_armed and self.step >= 5:
             spot_stalled = (cur_gain < (self.spot_entry * 0.0025))
-            if spot_stalled and cur_cvd_flipped:
+            if spot_stalled and cur_cvd_flipped and ((not holding_vwap) or self.step >= 8):
                 self.spot_exit = b_close
                 self.exit_reason = "15M_SMART_TIMEOUT_CVD_REVERSAL"
                 self.exit_time = ts
@@ -1285,7 +1292,7 @@ class AlphaInstitutionalSwappedScreener:
                 today_j = jdf[(jdf['Date'].astype(str) == today_str) & (jdf['Symbol'].isin(syms))]
                 if not today_j.empty:
                     active_or_win = today_j[
-                        (today_j['Status'].astype(str) == 'OPEN') |
+                        (today_j['Status'].astype(str).isin(['OPEN', 'SIGNAL_GENERATED_OPEN'])) |
                         (pd.to_numeric(today_j['Net_PnL_INR'], errors='coerce').fillna(0.0) > 0.0)
                     ]
                     return min(raw_count, len(active_or_win))
@@ -1753,11 +1760,12 @@ class AlphaInstitutionalSwappedScreener:
 
     def get_stock_atr(self, symbol: str, live_q: Optional[Dict[str, Any]] = None) -> float:
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
+        live_atr = self.data_feed.get_wilder_daily_atr(sym_clean)
+        if live_atr and live_atr > 0.0:
+            return float(live_atr)
         if sym_clean in self.atr_cache and float(self.atr_cache[sym_clean]) > 0.0:
             return float(self.atr_cache[sym_clean])
-        if live_q and 'live_spot' in live_q and float(live_q['live_spot']) > 0:
-            return float(live_q['live_spot']) * 0.022
-        return 45.0 if sym_clean not in INDEX_NAMES else 120.0
+        return 0.0
 
     def get_nifty_market_regime(self, force_refresh: bool = False) -> Dict[str, Any]:
         now = time.time()
@@ -1771,31 +1779,28 @@ class AlphaInstitutionalSwappedScreener:
                 today_bars = df_nifty[df_nifty.index.date == today_date]
                 if len(today_bars) > 0:
                     n_open = float(today_bars['open'].iloc[0])
-                    n_spot = float(today_bars['close'].iloc[-1])
+                    n_spot = float(today_bars['close'].iloc[-2]) if len(today_bars) >= 2 else float(today_bars['close'].iloc[-1])
                     move_pts = n_spot - n_open
-                    pct = (move_pts / n_open) * 100.0
+                    pct = round((move_pts / max(1.0, n_open)) * 100.0, 2)
 
                     if pct >= 0.30:
-                        regime = {
-                            'allow_call': True, 'allow_put': False,
-                            'allow_stock_call': True, 'allow_stock_put': False,
-                            'reason': 'NIFTY_UPTREND', 'move_pts': round(move_pts, 1),
-                            'nifty_spot': n_spot, 'timestamp': now
-                        }
+                        reason = 'NIFTY_UPTREND'
                     elif pct <= -0.30:
-                        regime = {
-                            'allow_call': False, 'allow_put': True,
-                            'allow_stock_call': False, 'allow_stock_put': True,
-                            'reason': 'NIFTY_DOWNTREND', 'move_pts': round(move_pts, 1),
-                            'nifty_spot': n_spot, 'timestamp': now
-                        }
+                        reason = 'NIFTY_DOWNTREND'
                     else:
-                        regime = {
-                            'allow_call': True, 'allow_put': True,
-                            'allow_stock_call': True, 'allow_stock_put': True,
-                            'reason': 'NIFTY_NEUTRAL_CHOP', 'move_pts': round(move_pts, 1),
-                            'nifty_spot': n_spot, 'timestamp': now
-                        }
+                        reason = 'NIFTY_NEUTRAL_CHOP'
+
+                    regime = {
+                        'allow_call': bool(pct >= -0.25),
+                        'allow_put': bool(pct <= 0.25),
+                        'allow_stock_call': bool(pct >= -0.30),
+                        'allow_stock_put': bool(pct <= 0.30),
+                        'reason': reason,
+                        'move_pts': round(move_pts, 1),
+                        'nifty_pct': pct,
+                        'nifty_spot': n_spot,
+                        'timestamp': now
+                    }
                     self.nifty_regime_cache = regime
                     return regime
         except Exception as e:
@@ -1804,7 +1809,7 @@ class AlphaInstitutionalSwappedScreener:
         return {
             'allow_call': False, 'allow_put': False,
             'allow_stock_call': False, 'allow_stock_put': False,
-            'reason': 'FAIL_CLOSED_NO_NIFTY_DATA', 'move_pts': 0.0, 'timestamp': now
+            'reason': 'FAIL_CLOSED_NO_NIFTY_DATA', 'move_pts': 0.0, 'nifty_pct': None, 'timestamp': now
         }
 
     def run_screener(self, ignore_window: bool = False, send_heartbeat: bool = True, cycle_num: Optional[int] = None):
@@ -1812,7 +1817,7 @@ class AlphaInstitutionalSwappedScreener:
         ist_time_str = ist_now.strftime('%I:%M:%S %p IST')
 
         if not ignore_window and not is_in_active_trading_slab(ist_now):
-            print(f"[SLAB CHECK]: {ist_time_str} is outside active slabs (09:30-10:15 & 13:15-14:15). Running status heartbeat.")
+            print(f"[SLAB CHECK]: {ist_time_str} is outside active slabs (09:30-10:50 & 13:15-14:15). Running status heartbeat.")
             return
 
         print(f"\n=======================================================")
@@ -1822,12 +1827,10 @@ class AlphaInstitutionalSwappedScreener:
 
         self.update_open_paper_trades()
 
-        # Enforce 15-Minute Slab Runway Buffer:
-        # In the final 15 minutes of each slab (10:00-10:15 AM & 02:00-02:15 PM IST),
-        # NO fresh signals can be taken because trades require at least 15-20 minutes
-        # of runway before slab conclusion. Existing trades continue to be trailed and managed.
+        # Enforce Slab Runway Buffer:
+        # Morning Fresh: 09:30-10:45 (10:45-10:50 runway lock) | Afternoon Fresh: 13:15-14:08 (14:08-14:15 runway lock)
         if not ignore_window and not is_in_fresh_signal_window(ist_now):
-            print(f"[SLAB RUNWAY BUFFER]: {ist_time_str} is in the 15m slab runway buffer (10:00-10:15 / 14:00-14:15).")
+            print(f"[SLAB RUNWAY BUFFER]: {ist_time_str} is in the slab runway buffer (10:45-10:50 / 14:08-14:15).")
             print(f"[SLAB RUNWAY BUFFER]: Fresh entries LOCKED to protect capital. Existing positions actively managed.")
             if send_heartbeat:
                 cycle_str = f" (Cycle #{cycle_num})" if cycle_num else ""
@@ -1835,8 +1838,8 @@ class AlphaInstitutionalSwappedScreener:
                     f"🛡️ <b>ALPHA INSTITUTIONAL SWAPPED SCANNER{cycle_str}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"⏰ <b>Execution Time:</b> {ist_time_str}\n"
-                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:00-10:15 / 14:00-14:15)\n"
-                    f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum 15m runway required)\n"
+                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:45-10:50 / 14:08-14:15)\n"
+                    f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum runway required)\n"
                     f"🎯 <b>Position Management:</b> Active (Trailing SL & Targets Monitored)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"🔒 <i>Delivered strictly to Owner Chatbot. Capital 100% Protected.</i>"
@@ -1986,7 +1989,8 @@ class AlphaInstitutionalSwappedScreener:
         opt_sl = float(opt['sl_price'])
         opt_tgt1 = float(opt['target_1'])
         opt_tgt2 = float(opt['target_2'])
-        fixed_spot_sl_str = "18.0 Pts SL" if is_idx else "5.0 Pts SL"
+        opt_sl_pts = round(max(0.0, opt_entry - opt_sl), 2)
+        fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts" if is_idx else f"-{opt_sl_pts:.1f} Opt Pts / -0.85% Spot"
 
         pure_signal_msg = (
             f"🚀 <b>ALPHA 5-PILLAR INSTITUTIONAL TRADE (SWAPPED)</b>\n"
@@ -2147,20 +2151,46 @@ class AlphaInstitutionalSwappedScreener:
                 if cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
                     exit_price = t2_p
-                # 2. Target 1 Hit (Profit Lock >= 80% of T1 gain)
+                # 2. Target 1 Hit -> Lock +85% of T1 gain and exit cleanly if bid/momentum stalls at T1
                 elif cur_bid >= t1_p:
-                    new_sl = round(buy_p + 0.80 * (t1_p - buy_p), 2)
+                    new_sl = round(buy_p + 0.85 * (t1_p - buy_p), 2)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
                         sl_p = new_sl
                         print(f"[TRAILING SL]: {contract} T1 reached. SL trailed to Rs {new_sl:.2f}")
-                # 3. Stop Loss Hit
+                    t1_cvd_flip = False
+                    try:
+                        df_sym_t1 = self.data_feed.get_live_intraday_bars(sym)
+                        if df_sym_t1 is not None and len(df_sym_t1) >= 4:
+                            cl_s = df_sym_t1.iloc[-4:-1]
+                            h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
+                            r_a = np.maximum(1e-6, h_a - l_a)
+                            clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
+                            w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
+                            slope_t1 = float((clv_a * w_a).sum())
+                            vw_t1 = float(df_sym_t1['vwap'].iloc[-2]) if 'vwap' in df_sym_t1.columns else cur_spot
+                            vwap_broken_t1 = (cur_spot < vw_t1) if (is_call and cur_spot > 0 and vw_t1 > 0) else ((cur_spot > vw_t1) if (not is_call and cur_spot > 0 and vw_t1 > 0) else False)
+                            t1_cvd_flip = vwap_broken_t1 and ((slope_t1 < 0.0) if is_call else (slope_t1 > 0.0))
+                    except Exception:
+                        t1_cvd_flip = False
+                    if t1_cvd_flip:
+                        exit_reason = 'T1_PROFIT_LOCKED_EXIT'
+                        exit_price = cur_bid
+                # 3. Stop Loss / Trailing Shield Hit
                 elif cur_bid <= sl_p:
-                    exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT' if sl_p >= buy_p else 'STOP_LOSS_HIT'
+                    if sl_p >= round(buy_p + 0.75 * (t1_p - buy_p), 2):
+                        exit_reason = 'T1_PROFIT_LOCKED_EXIT'
+                    elif sl_p >= round(buy_p * 1.10, 2):
+                        exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'
+                    elif sl_p >= buy_p:
+                        exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
+                    else:
+                        exit_reason = 'STOP_LOSS_HIT'
                     exit_price = sl_p
-                # 4. Smart 15-Minute Timeout SL: ONLY when spot < +0.25% AND live CVD flipped against trade
+                # 4. VWAP-Aware Smart 15m Timeout: if spot < +0.25% & CVD flipped AND (VWAP violated OR >= 24m extended stall)
                 elif elapsed_mins >= 15 and cur_bid <= buy_p and spot_pct_gain < 0.0025:
                     cvd_flipped_live = False
+                    holding_vwap = True
                     try:
                         df_sym_live = self.data_feed.get_live_intraday_bars(sym)
                         if df_sym_live is not None and len(df_sym_live) >= 5:
@@ -2171,9 +2201,13 @@ class AlphaInstitutionalSwappedScreener:
                             w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
                             slope_val = float((clv_a * w_a).sum())
                             cvd_flipped_live = (slope_val < 0.0) if is_call else (slope_val > 0.0)
+                            cur_vwap = float(df_sym_live['vwap'].iloc[-2]) if 'vwap' in df_sym_live.columns else 0.0
+                            chk_spot = cur_spot if cur_spot > 0 else float(df_sym_live['close'].iloc[-2])
+                            if cur_vwap > 0 and chk_spot > 0:
+                                holding_vwap = (chk_spot >= cur_vwap * 0.999) if is_call else (chk_spot <= cur_vwap * 1.001)
                     except Exception:
                         cvd_flipped_live = False
-                    if cvd_flipped_live:
+                    if cvd_flipped_live and ((not holding_vwap) or elapsed_mins >= 24):
                         exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL'
                         exit_price = cur_bid
                 # 5. Force EOD / Slab Close (Guarantees zero trades are ever carried overnight)
@@ -2258,7 +2292,7 @@ class AlphaInstitutionalSwappedScreener:
             print(f"\n>>> [SLAB CYCLE #{cycle}] Active Scan & Position Management at {ist_now.strftime('%I:%M:%S %p IST')}...")
             try:
                 self.update_open_paper_trades()
-                self.run_screener(ignore_window=True, send_heartbeat=True, cycle_num=cycle)
+                self.run_screener(ignore_window=False, send_heartbeat=True, cycle_num=cycle)
             except Exception as e:
                 print(f"[SLAB ERROR in Cycle #{cycle}]: {e}")
 
