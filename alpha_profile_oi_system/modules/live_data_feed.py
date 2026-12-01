@@ -309,6 +309,42 @@ def _resolve_yf_ticker_static(sym_clean: str) -> str:
     return yf_map.get(sym_clean, f"{sym_clean}.NS")
 
 
+def fetch_batch_stock_turnover(all_raw_symbols: List[str]) -> Dict[str, float]:
+    """Safely computes live daily cash turnover (Close * Volume) across F&O stocks in one batch call."""
+    yf_to_sym = {}
+    for s in all_raw_symbols:
+        su = str(s).strip().upper()
+        if not su or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
+            continue
+        yf_to_sym[f"{su}.NS"] = su
+    if not yf_to_sym:
+        return {}
+    t_map: Dict[str, float] = {}
+    try:
+        batch_data = yf.download(list(yf_to_sym.keys()), period='2d', interval='1d', progress=False, threads=True)
+        if batch_data is None or batch_data.empty:
+            return {}
+        closes = batch_data['Close'] if 'Close' in batch_data.columns else None
+        vols = batch_data['Volume'] if 'Volume' in batch_data.columns else None
+        if closes is None or vols is None:
+            return {}
+        if isinstance(closes, pd.Series):
+            closes = closes.to_frame(name=list(yf_to_sym.keys())[0])
+        if isinstance(vols, pd.Series):
+            vols = vols.to_frame(name=list(yf_to_sym.keys())[0])
+        for yf_t, clean_sym in yf_to_sym.items():
+            if yf_t in closes.columns and yf_t in vols.columns:
+                c_s = closes[yf_t].dropna()
+                v_s = vols[yf_t].dropna()
+                if not c_s.empty and not v_s.empty:
+                    val = float(c_s.iloc[-1]) * float(v_s.iloc[-1])
+                    if not np.isnan(val) and val > 0.0:
+                        t_map[clean_sym] = val
+    except Exception as e:
+        logger.warning(f"[BATCH TURNOVER WARNING]: {e}")
+    return t_map
+
+
 def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None:
     """Populates live_spot, previous_close, pct_change, and turnover cleanly via batch yf.download (Zero Akamai risk)."""
     missing_syms = [
@@ -1155,19 +1191,18 @@ class LiveMarketDataFeed:
                 'rejected_reason': 'NO_LIVE_BID_ASK_LIQUIDITY_FAIL_CLOSED'
             }
 
-        # Order Book Data Spread Lock:
-        # Spread cannot exceed 3.0% and max allowed spread is scaled for high-premium contracts
+        # Tight Order Book Spread Gate (max 5.0% spread so wide-spread contracts are blocked before entry)
         spread_abs = round(ask - bid, 2)
         spread_pct = round((spread_abs / max(0.5, ltp)) * 100.0, 2)
-        max_allowed_spread = max(25.0, round(0.05 * ltp, 2)) if is_index else max(8.0, round(0.075 * ltp, 2))
+        max_allowed_spread = max(25.0, round(0.05 * ltp, 2)) if is_index else max(8.0, round(0.05 * ltp, 2))
         if spread_abs > max_allowed_spread:
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
                 'rejected_reason': f'WIDE_BID_ASK_SPREAD (Spread Rs {spread_abs:.2f} > Rs {max_allowed_spread:.2f} max allowed for risk budget)'
             }
-        if spread_pct > 8.0:
-            return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 8.0%)'}
+        if spread_pct > 5.0:
+            return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 5.0%)'}
 
         exp_str = str(oi_res.get('expiry_date', ''))
         try:
@@ -1209,7 +1244,8 @@ class LiveMarketDataFeed:
             t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
             t2_pts = round(max(0.45 * entry_p, 0.50 * (0.0250 * ref_spot)), 2)
 
-        opt_sl = round(max(0.5, entry_p - sl_pts), 2)
+        # Spread-buffered SL: anchor SL below executable bid so entry bid-ask spread does not eat risk cushion
+        opt_sl = round(max(0.5, bid - sl_pts), 2)
         opt_t1 = round(entry_p + t1_pts, 2)
         opt_t2 = round(entry_p + t2_pts, 2)
 

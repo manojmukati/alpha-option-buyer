@@ -49,6 +49,7 @@ for p in [CURRENT_DIR, PROJECT_ROOT]:
 from modules.live_data_feed import (
     LiveMarketDataFeed,
     fetch_bulk_nse_snapshot,
+    fetch_batch_stock_turnover,
     get_ist_time
 )
 from modules.fno_universe import get_instrument_meta, determine_step_size
@@ -1180,16 +1181,8 @@ class AlphaInstitutionalSwappedScreener:
             return self._dynamic_top_stocks
 
         try:
-            batch_tickers = [f"{s}.NS" for s in all_raw_symbols if not s.startswith('^') and not s.startswith('NIFTY') and not s.endswith('FPI')]
-            batch_data = yf.download(batch_tickers, period='1d', interval='1d', progress=False)
-            if 'Volume' in batch_data.columns and 'Close' in batch_data.columns:
-                vol_s = batch_data['Volume'].iloc[-1]
-                cls_s = batch_data['Close'].iloc[-1]
-                turnover_series = (vol_s * cls_s).fillna(0.0)
-                t_map = {}
-                for t_col, val in turnover_series.items():
-                    clean_sym = str(t_col).replace('.NS', '').strip().upper()
-                    t_map[clean_sym] = float(val) if not np.isnan(val) else 0.0
+            t_map = fetch_batch_stock_turnover(all_raw_symbols)
+            if t_map:
                 sorted_syms = sorted(all_raw_symbols, key=lambda s: t_map.get(s.upper(), 0.0), reverse=True)
                 top_stocks = sorted_syms[:top_n]
                 self._dynamic_top_stocks = top_stocks
@@ -2038,7 +2031,7 @@ class AlphaInstitutionalSwappedScreener:
             'Option_Contract': contract,
             'Lots': 1,
             'Quantity': qty,
-            'Spot_Entry': cand['spot_price'],
+            'Spot_Entry': cand.get('entry_price', cand['spot_price']),
             'Buying_Price_INR': opt_entry,
             'Stop_Loss_INR': opt_sl,
             'Trailing_SL_INR': opt_sl,
@@ -2147,6 +2140,17 @@ class AlphaInstitutionalSwappedScreener:
                 exit_reason = None
                 exit_price = cur_bid
 
+                spot_sl_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else 45.0))
+                is_spot_sl_hit = (
+                    (spot_entry > 0 and cur_spot > 0) and
+                    ((spot_pts_gain <= -spot_sl_limit) if is_index_trade else (spot_pct_gain <= -0.0085))
+                )
+                spot_adverse_confirm = (
+                    (spot_entry <= 0 or cur_spot <= 0) or
+                    ((spot_pts_gain <= -(spot_sl_limit * 0.45)) if is_index_trade else (spot_pct_gain <= -0.0040)) or
+                    (cur_bid <= round(sl_p * 0.96, 2))
+                )
+
                 # 1. Target 2 Hit (Jackpot)
                 if cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
@@ -2176,8 +2180,8 @@ class AlphaInstitutionalSwappedScreener:
                     if t1_cvd_flip:
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
                         exit_price = cur_bid
-                # 3. Stop Loss / Trailing Shield Hit
-                elif cur_bid <= sl_p:
+                # 3. Spot-Anchored Dual Stop Loss / Trailing Shield Hit (avoids pure bid-ask spread noise shakeouts)
+                elif cur_bid <= sl_p and (sl_p >= buy_p or spot_adverse_confirm):
                     if sl_p >= round(buy_p + 0.75 * (t1_p - buy_p), 2):
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
                     elif sl_p >= round(buy_p * 1.10, 2):
@@ -2187,6 +2191,9 @@ class AlphaInstitutionalSwappedScreener:
                     else:
                         exit_reason = 'STOP_LOSS_HIT'
                     exit_price = sl_p
+                elif is_spot_sl_hit:
+                    exit_reason = 'STOP_LOSS_HIT'
+                    exit_price = cur_bid
                 # 4. VWAP-Aware Smart 15m Timeout: if spot < +0.25% & CVD flipped AND (VWAP violated OR >= 24m extended stall)
                 elif elapsed_mins >= 15 and cur_bid <= buy_p and spot_pct_gain < 0.0025:
                     cvd_flipped_live = False
