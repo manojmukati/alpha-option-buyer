@@ -794,17 +794,18 @@ class LiveMarketDataFeed:
             meta_lot = float(_BULK_CACHE[sym_clean].get('lot_size', meta_lot))
 
         # True Institutional Dual-Scale Thresholds (Contracts & Shares)
-        # Tightened strictly to reject retail noise & require true institutional OI footprints
-        min_unwind = 5000.0 if is_index else 250.0
-        min_unwind_shares = 125000.0 if is_index else (250.0 * meta_lot)
-        min_write = 10000.0 if is_index else 350.0
-        min_write_shares = 250000.0 if is_index else (350.0 * meta_lot)
+        # Strictly: Stocks 300+ lot Unwinding (>= 5%), 400+ lot Support/Ceiling, 2000+ lot Static Wall
+        # Indices: 5000+ Unwinding (>= 5%), 10000+ Support/Ceiling, 50000+ Static Wall
+        min_unwind = 5000.0 if is_index else 300.0
+        min_unwind_shares = 125000.0 if is_index else (300.0 * meta_lot)
+        min_write = 10000.0 if is_index else 400.0
+        min_write_shares = 250000.0 if is_index else (400.0 * meta_lot)
         min_wall_oi = 40000.0 if is_index else 1000.0
         min_wall_oi_shares = 1000000.0 if is_index else (1000.0 * meta_lot)
         static_wall_oi = 50000.0 if is_index else 2000.0
         static_wall_oi_shares = 1250000.0 if is_index else (2000.0 * meta_lot)
-        ambush_min_chg = 10000.0 if is_index else 250.0
-        ambush_min_chg_shares = 250000.0 if is_index else (250.0 * meta_lot)
+        ambush_min_chg = 10000.0 if is_index else 300.0
+        ambush_min_chg_shares = 250000.0 if is_index else (300.0 * meta_lot)
         strike_step = sorted_strikes[1] - sorted_strikes[0] if len(sorted_strikes) > 1 else 50.0
 
         if direction.upper() == 'CALL':
@@ -874,12 +875,26 @@ class LiveMarketDataFeed:
             if tot_upper_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
 
-            has_unwind = (tot_upper_ce_chg <= -min_unwind) or (tot_upper_ce_chg <= -min_unwind_shares) or (atm_info.get('ce_chg_oi', 0.0) <= -min_unwind) or (atm_info.get('ce_chg_oi', 0.0) <= -min_unwind_shares) or is_gamma_squeeze or (atm_info['ce_oi'] > 0 and abs(atm_info['ce_chg_oi']) / atm_info['ce_oi'] >= 0.08 and atm_info['ce_chg_oi'] < 0)
-            has_support = ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.45 * min_write)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.45 * min_write_shares))
+            # Require >= 300+ lot unwinding AND >= 5% percentage unwind (Prev OI = cur OI - chg_oi)
+            atm_ce_oi = float(atm_info.get('ce_oi', 0.0))
+            atm_ce_chg = float(atm_info.get('ce_chg_oi', 0.0))
+            upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4)
+            upper_prev_ce = max(1.0, upper_ce_oi - tot_upper_ce_chg)
+            atm_prev_ce = max(1.0, atm_ce_oi - atm_ce_chg)
+            upper_unwind_pct = (-tot_upper_ce_chg / upper_prev_ce) if tot_upper_ce_chg < 0 else 0.0
+            atm_unwind_pct = (-atm_ce_chg / atm_prev_ce) if atm_ce_chg < 0 else 0.0
+            has_unwind = (
+                ((tot_upper_ce_chg <= -min_unwind or tot_upper_ce_chg <= -min_unwind_shares) and upper_unwind_pct >= 0.05)
+                or ((atm_ce_chg <= -min_unwind or atm_ce_chg <= -min_unwind_shares) and atm_unwind_pct >= 0.05)
+                or is_gamma_squeeze
+            )
+            has_support = ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.50 * min_write)) or (atm_info.get('pe_chg_oi', 0.0) >= (0.50 * min_write_shares))
 
-            # Must have either explicit Call Unwinding OR a dominant Put Support Floor with ZERO Call building
-            if not has_unwind and not (has_support and tot_upper_ce_chg <= 0):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_OR_SUPPORT_FAIL'}
+            # Must strictly have BOTH institutional Call Unwinding (>= 300 lot & >= 5%) AND Put Support Floor (>= 400 lot)
+            if not has_unwind:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
+            if not has_support or tot_upper_ce_chg > 0:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_OR_CALL_BUILDING_FAIL'}
 
             # 7. Call Buyer Volume Presence
             atm_ce_vol = atm_info.get('ce_vol', 0.0)
@@ -978,12 +993,26 @@ class LiveMarketDataFeed:
             if tot_lower_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
 
-            has_unwind = (tot_lower_pe_chg <= -min_unwind) or (tot_lower_pe_chg <= -min_unwind_shares) or (atm_info.get('pe_chg_oi', 0.0) <= -min_unwind) or (atm_info.get('pe_chg_oi', 0.0) <= -min_unwind_shares) or is_panic_squeeze or (atm_info['pe_oi'] > 0 and abs(atm_info['pe_chg_oi']) / atm_info['pe_oi'] >= 0.08 and atm_info['pe_chg_oi'] < 0)
-            has_resistance = ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.45 * min_write)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.45 * min_write_shares))
+            # Require >= 300+ lot unwinding AND >= 5% percentage unwind (Prev OI = cur OI - chg_oi)
+            atm_pe_oi = float(atm_info.get('pe_oi', 0.0))
+            atm_pe_chg = float(atm_info.get('pe_chg_oi', 0.0))
+            lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4)
+            lower_prev_pe = max(1.0, lower_pe_oi - tot_lower_pe_chg)
+            atm_prev_pe = max(1.0, atm_pe_oi - atm_pe_chg)
+            lower_unwind_pct = (-tot_lower_pe_chg / lower_prev_pe) if tot_lower_pe_chg < 0 else 0.0
+            atm_unwind_pct = (-atm_pe_chg / atm_prev_pe) if atm_pe_chg < 0 else 0.0
+            has_unwind = (
+                ((tot_lower_pe_chg <= -min_unwind or tot_lower_pe_chg <= -min_unwind_shares) and lower_unwind_pct >= 0.05)
+                or ((atm_pe_chg <= -min_unwind or atm_pe_chg <= -min_unwind_shares) and atm_unwind_pct >= 0.05)
+                or is_panic_squeeze
+            )
+            has_resistance = ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.50 * min_write)) or (atm_info.get('ce_chg_oi', 0.0) >= (0.50 * min_write_shares))
 
-            # Must have either explicit Put Unwinding OR a dominant Call Ceiling with ZERO Put building
-            if not has_unwind and not (has_resistance and tot_lower_pe_chg <= 0):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_OR_RESISTANCE_FAIL'}
+            # Must strictly have BOTH institutional Put Unwinding (>= 300 lot & >= 5%) AND Call Resistance Ceiling (>= 400 lot)
+            if not has_unwind:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
+            if not has_resistance or tot_lower_pe_chg > 0:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_OR_PUT_BUILDING_FAIL'}
 
             # 7. Put Buyer Volume Presence
             atm_pe_vol = atm_info.get('pe_vol', 0.0)
@@ -1091,11 +1120,11 @@ class LiveMarketDataFeed:
                 t2_pts = 40.0
         else:
             # Balanced % Institutional Stock Option Rules across all liquid stocks:
-            # Spot SL -0.90% (~12%-22% option bounds) / T1 +1.00% spot / T2 +2.00% spot
-            raw_opt_sl = 0.50 * (0.0090 * ref_spot)
+            # Spot BE +0.60% | Lock +1.00% | T1 +1.35% spot | T2 +2.50% spot | SL -0.85% (~12%-22% opt)
+            raw_opt_sl = 0.50 * (0.0085 * ref_spot)
             sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.22 * entry_p), raw_opt_sl)), 2)
-            t1_pts = round(max(0.18 * entry_p, 0.50 * (0.0100 * ref_spot)), 2)
-            t2_pts = round(max(0.38 * entry_p, 0.50 * (0.0200 * ref_spot)), 2)
+            t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
+            t2_pts = round(max(0.45 * entry_p, 0.50 * (0.0250 * ref_spot)), 2)
 
         opt_sl = round(max(0.5, entry_p - sl_pts), 2)
         opt_t1 = round(entry_p + t1_pts, 2)

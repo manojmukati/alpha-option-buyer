@@ -215,9 +215,8 @@ def evaluate_institutional_index_engine(
     fuel_spent = day_high - day_low
 
     # =========================================================================
-    # 1. INDEPENDENT DIRECTION SELECTION & INTER-MARKET DIVERGENCE HANDLING
-    # BANKNIFTY is evaluated independently based on its own Banking Confluence
-    # (HDFCBANK, ICICIBANK, SBIN, AXISBANK, KOTAKBANK). Never blocked by Nifty IT/Reliance!
+    # 1. INDEPENDENT DIRECTION SELECTION & DYNAMIC MARKET BREADTH CONFLUENCE
+    # (Zero Hardcoded Stock Symbols - Top-5 liquid constituents ranked dynamically)
     # =========================================================================
     is_bn = (sym_clean == 'BANKNIFTY')
     directions_to_test = []
@@ -225,15 +224,20 @@ def evaluate_institutional_index_engine(
     heavy_call_allow = True
     heavy_put_allow = True
     if bulk_snapshot and sym_clean in ['NIFTY', 'BANKNIFTY']:
-        heavy_syms = ['HDFCBANK', 'ICICIBANK', 'RELIANCE'] if sym_clean == 'NIFTY' else ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK']
+        ranked_constituents = [
+            (k, v) for k, v in bulk_snapshot.items()
+            if k not in INDEX_NAMES and isinstance(v, dict) and v.get('pct_change') is not None
+        ]
+        ranked_constituents.sort(
+            key=lambda kv: float(kv[1].get('turnover', kv[1].get('totalTradedValue', 0.0)) or 0.0),
+            reverse=True
+        )
         heavy_pcts = []
-        for h_s in heavy_syms:
-            h_q = bulk_snapshot.get(h_s)
-            if h_q and h_q.get('pct_change') is not None:
-                try:
-                    heavy_pcts.append(float(h_q['pct_change']))
-                except Exception:
-                    pass
+        for _, h_q in ranked_constituents[:5]:
+            try:
+                heavy_pcts.append(float(h_q['pct_change']))
+            except Exception:
+                pass
         if heavy_pcts:
             avg_heavy = float(np.mean(heavy_pcts))
             if avg_heavy < -0.30:
@@ -743,7 +747,7 @@ def verify_authoritative_bhavcopy_oi(
 
     sorted_strikes = sorted([s for s in strike_data.keys() if pd.notna(s) and s > 0])
     if len(sorted_strikes) < 5:
-        return {'confluent': True, 'score': 12.0, 'atm_strike': spot, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'INSUFFICIENT_STRIKES_FALLBACK'}
+        return {'confluent': False, 'score': 0.0, 'atm_strike': spot, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_INSUFFICIENT_STRIKES'}
 
     atm_strike = min(sorted_strikes, key=lambda s: abs(s - spot))
     atm_idx = sorted_strikes.index(atm_strike)
@@ -751,9 +755,9 @@ def verify_authoritative_bhavcopy_oi(
     upper_4 = sorted_strikes[atm_idx + 1:min(len(sorted_strikes), atm_idx + 5)]
 
     atm_info = strike_data[atm_strike]
-    min_unwind = 5000.0 if is_index else 250.0
-    min_write = 10000.0 if is_index else 350.0
-    ambush_min_chg = 10000.0 if is_index else 250.0
+    min_unwind = 5000.0 if is_index else 300.0
+    min_write = 10000.0 if is_index else 400.0
+    ambush_min_chg = 10000.0 if is_index else 300.0
     min_wall_oi = 40000.0 if is_index else 1000.0
     static_wall_oi = 50000.0 if is_index else 2000.0
     immediate_target_dist = 110.0 if (is_index and sym == 'BANKNIFTY') else (45.0 if is_index else max(15.0, spot * 0.0135))
@@ -791,8 +795,13 @@ def verify_authoritative_bhavcopy_oi(
                 is_gamma_squeeze = True
                 break
 
-        has_unwind = (tot_upper_ce_chg <= -min_unwind) or (atm_info['ce_chg_oi'] <= -min_unwind) or is_gamma_squeeze
-        has_support = (tot_lower_pe_chg >= min_write) or (atm_info['pe_chg_oi'] >= 0.45 * min_write)
+        upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4) if upper_4 else 0.0
+        upper_prev_ce = max(1.0, upper_ce_oi - tot_upper_ce_chg)
+        atm_prev_ce = max(1.0, float(atm_info['ce_oi']) - float(atm_info['ce_chg_oi']))
+        upper_unwind_pct = (-tot_upper_ce_chg / upper_prev_ce) if tot_upper_ce_chg < 0 else 0.0
+        atm_unwind_pct = (-float(atm_info['ce_chg_oi']) / atm_prev_ce) if atm_info['ce_chg_oi'] < 0 else 0.0
+        has_unwind = ((tot_upper_ce_chg <= -min_unwind) and upper_unwind_pct >= 0.05) or ((atm_info['ce_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_gamma_squeeze
+        has_support = (tot_lower_pe_chg >= min_write) or (atm_info['pe_chg_oi'] >= 0.50 * min_write)
 
         if not has_unwind and not is_gamma_squeeze:
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING'}
@@ -849,8 +858,13 @@ def verify_authoritative_bhavcopy_oi(
                 is_panic_squeeze = True
                 break
 
-        has_unwind = (tot_lower_pe_chg <= -min_unwind) or (atm_info['pe_chg_oi'] <= -min_unwind) or is_panic_squeeze
-        has_support = (tot_upper_ce_chg >= min_write) or (atm_info['ce_chg_oi'] >= 0.45 * min_write)
+        lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
+        lower_prev_pe = max(1.0, lower_pe_oi - tot_lower_pe_chg)
+        atm_prev_pe = max(1.0, float(atm_info['pe_oi']) - float(atm_info['pe_chg_oi']))
+        lower_unwind_pct = (-tot_lower_pe_chg / lower_prev_pe) if tot_lower_pe_chg < 0 else 0.0
+        atm_unwind_pct = (-float(atm_info['pe_chg_oi']) / atm_prev_pe) if atm_info['pe_chg_oi'] < 0 else 0.0
+        has_unwind = ((tot_lower_pe_chg <= -min_unwind) and lower_unwind_pct >= 0.05) or ((atm_info['pe_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_panic_squeeze
+        has_support = (tot_upper_ce_chg >= min_write) or (atm_info['ce_chg_oi'] >= 0.50 * min_write)
 
         if not has_unwind and not is_panic_squeeze:
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING'}
@@ -919,14 +933,15 @@ class ActiveOptionTrade:
                 self.spot_sl, self.spot_t1, self.spot_t2 = 45.0, 45.0, 80.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 22.5, 22.5, 40.0
         else:
-            # Balanced % Target / BE Shield across ALL Liquid F&O Stocks
-            self.spot_be = round(self.spot_entry * 0.0055, 2)
+            # Balanced % Target / BE Shield across ALL Liquid F&O Stocks:
+            # BE +0.60% | Lock +1.00% | T1 +1.35% | T2 +2.50% | SL -0.85%
+            self.spot_be = round(self.spot_entry * 0.0060, 2)
             self.spot_be_lock = round(self.spot_entry * 0.0012, 2)
-            self.spot_lock_trig = round(self.spot_entry * 0.0085, 2)
+            self.spot_lock_trig = round(self.spot_entry * 0.0100, 2)
             self.spot_lock_floor = round(self.spot_entry * 0.0045, 2)
-            self.spot_sl = round(self.spot_entry * 0.0090, 2)
-            self.spot_t1 = round(self.spot_entry * 0.0100, 2)
-            self.spot_t2 = round(self.spot_entry * 0.0200, 2)
+            self.spot_sl = round(self.spot_entry * 0.0085, 2)
+            self.spot_t1 = round(self.spot_entry * 0.0135, 2)
+            self.spot_t2 = round(self.spot_entry * 0.0250, 2)
             self.opt_sl_pts = round(max(2.0, self.spot_sl * 0.50), 2)
             self.opt_t1_pts = round(max(4.0, self.spot_t1 * 0.50), 2)
             self.opt_t2_pts = round(max(8.0, self.spot_t2 * 0.50), 2)
@@ -939,7 +954,7 @@ class ActiveOptionTrade:
         self.lot_size = lot_map.get(self.sym, (25 if self.is_idx else 250))
         self.opt_entry_premium = float(v_opt.get('entry_price') or max(8.0, round(self.opt_sl_pts * 2.5, 2)))
 
-    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime):
+    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False):
         if self.is_closed:
             return
         self.step += 1
@@ -1027,12 +1042,14 @@ class ActiveOptionTrade:
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
 
-        # Smart 18-Minute Timeout: cut flat/underwater stalls only (never cut positive green trades)
-        if not self.t1_hit and not self.breakeven_armed and self.step >= 6 and cur_gain <= 0.0:
-            self.spot_exit = b_close
-            self.exit_reason = "18M_SMART_TIMEOUT"
-            self.exit_time = ts
-            self.is_closed = True
+        # Smart 15-Minute Timeout: ONLY when spot failed to move +0.25% AND CVD reversed against trade
+        if not self.t1_hit and not self.breakeven_armed and self.step >= 5:
+            spot_stalled = (cur_gain < (self.spot_entry * 0.0025))
+            if spot_stalled and cur_cvd_flipped:
+                self.spot_exit = b_close
+                self.exit_reason = "15M_SMART_TIMEOUT_CVD_REVERSAL"
+                self.exit_time = ts
+                self.is_closed = True
 
     def close_eod(self, final_close: float, ts: datetime.datetime):
         if not self.is_closed:
@@ -1785,9 +1802,9 @@ class AlphaInstitutionalSwappedScreener:
             self.logger.warning(f"Error computing Nifty regime: {e}")
 
         return {
-            'allow_call': True, 'allow_put': True,
-            'allow_stock_call': True, 'allow_stock_put': True,
-            'reason': 'NEUTRAL_FALLBACK', 'move_pts': 0.0, 'timestamp': now
+            'allow_call': False, 'allow_put': False,
+            'allow_stock_call': False, 'allow_stock_put': False,
+            'reason': 'FAIL_CLOSED_NO_NIFTY_DATA', 'move_pts': 0.0, 'timestamp': now
         }
 
     def run_screener(self, ignore_window: bool = False, send_heartbeat: bool = True, cycle_num: Optional[int] = None):
@@ -2105,8 +2122,8 @@ class AlphaInstitutionalSwappedScreener:
                     m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else 25.0)) or (opt_pts_gain >= 12.0)
                     m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else 35.0))) or (opt_pts_gain >= 18.0)
                 else:
-                    m1_hit = (spot_pct_gain >= 0.0055) or (opt_pct_gain >= 0.14)
-                    m2_hit = (spot_pct_gain >= 0.0085) or (opt_pct_gain >= 0.22)
+                    m1_hit = (spot_pct_gain >= 0.0060) or (opt_pct_gain >= 0.15)
+                    m2_hit = (spot_pct_gain >= 0.0100) or (opt_pct_gain >= 0.25)
 
                 if m1_hit:
                     be_guard = round(buy_p * 1.03, 2)
@@ -2141,10 +2158,24 @@ class AlphaInstitutionalSwappedScreener:
                 elif cur_bid <= sl_p:
                     exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT' if sl_p >= buy_p else 'STOP_LOSS_HIT'
                     exit_price = sl_p
-                # 4. Smart 18-Minute Timeout SL (only cuts flat/underwater stalls, protects green momentum)
-                elif elapsed_mins >= 18 and cur_bid <= buy_p and spot_pct_gain <= 0.0:
-                    exit_reason = '18MIN_SMART_TIMEOUT_EXIT'
-                    exit_price = cur_bid
+                # 4. Smart 15-Minute Timeout SL: ONLY when spot < +0.25% AND live CVD flipped against trade
+                elif elapsed_mins >= 15 and cur_bid <= buy_p and spot_pct_gain < 0.0025:
+                    cvd_flipped_live = False
+                    try:
+                        df_sym_live = self.data_feed.get_live_intraday_bars(sym)
+                        if df_sym_live is not None and len(df_sym_live) >= 5:
+                            cl_s = df_sym_live.iloc[-4:-1]
+                            h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
+                            r_a = np.maximum(1e-6, h_a - l_a)
+                            clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
+                            w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
+                            slope_val = float((clv_a * w_a).sum())
+                            cvd_flipped_live = (slope_val < 0.0) if is_call else (slope_val > 0.0)
+                    except Exception:
+                        cvd_flipped_live = False
+                    if cvd_flipped_live:
+                        exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL'
+                        exit_price = cur_bid
                 # 5. Force EOD / Slab Close (Guarantees zero trades are ever carried overnight)
                 elif force_slab_close:
                     exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'

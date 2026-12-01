@@ -1314,11 +1314,15 @@ class DailyAutonomousScreener:
         df_nifty = self.data_feed.get_live_intraday_bars('NIFTY')
         if df_nifty is None or len(df_nifty) < 6:
             res = {
-                'allow_stock_call': True,
-                'allow_stock_put': True,
-                'allow_call': True,
-                'allow_put': True,
-                'reason': 'NIFTY_DEFAULT_NEUTRAL',
+                'allow_stock_call': False,
+                'allow_stock_put': False,
+                'allow_call': False,
+                'allow_put': False,
+                'nifty_above_vwap': False,
+                'nifty_below_vwap': False,
+                'nifty_cvd_pos': False,
+                'nifty_cvd_neg': False,
+                'reason': 'FAIL_CLOSED_NO_NIFTY_DATA',
                 'timestamp': now
             }
             self.nifty_regime_cache = res
@@ -1766,8 +1770,8 @@ class DailyAutonomousScreener:
                     m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else 25.0)) or (opt_pts_gain >= 12.0)
                     m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else 35.0))) or (opt_pts_gain >= 18.0)
                 else:
-                    m1_hit = (spot_pct_gain >= 0.0055) or (opt_pct_gain >= 0.14)
-                    m2_hit = (spot_pct_gain >= 0.0085) or (opt_pct_gain >= 0.22)
+                    m1_hit = (spot_pct_gain >= 0.0060) or (opt_pct_gain >= 0.15)
+                    m2_hit = (spot_pct_gain >= 0.0100) or (opt_pct_gain >= 0.25)
 
                 if m1_hit:
                     be_guard = round(opt_entry * 1.03, 2)
@@ -1821,10 +1825,24 @@ class DailyAutonomousScreener:
                     entry_ts = pd.to_numeric(row.get('Signal_Timestamp_Epoch'), errors='coerce')
                     elapsed_mins = ((now_ts - float(entry_ts)) / 60.0) if (pd.notna(entry_ts) and entry_ts > 0) else 0.0
 
-                    # 1. Smart 18-Minute Timeout SL (only cuts flat/underwater stalls, protects green momentum)
-                    if elapsed_mins >= 18.0 and est_opt_price <= opt_entry and spot_pct_gain <= 0.0:
-                        exit_price = current_bid if current_bid > 0 else est_opt_price
-                        outcome = "18M_SMART_TIMEOUT"
+                    # 1. Smart 15-Minute Timeout SL: ONLY when spot < +0.25% AND live CVD reversed
+                    if elapsed_mins >= 15.0 and est_opt_price <= opt_entry and spot_pct_gain < 0.0025:
+                        cvd_flipped_live = False
+                        try:
+                            df_sym_live = self.data_feed.get_live_intraday_bars(sym)
+                            if df_sym_live is not None and len(df_sym_live) >= 5:
+                                cl_s = df_sym_live.iloc[-4:-1]
+                                h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
+                                r_a = np.maximum(1e-6, h_a - l_a)
+                                clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
+                                w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
+                                slope_val = float((clv_a * w_a).sum())
+                                cvd_flipped_live = (slope_val < 0.0) if is_call else (slope_val > 0.0)
+                        except Exception:
+                            cvd_flipped_live = False
+                        if cvd_flipped_live:
+                            exit_price = current_bid if current_bid > 0 else est_opt_price
+                            outcome = "15M_SMART_TIMEOUT_CVD_REVERSAL"
                     # 2. End of slab or EOD intraday square-off on the same day
                     elif force_slab_close or tot_mins_now >= 920:
                         exit_price = current_bid if current_bid > 0 else est_opt_price
@@ -2443,20 +2461,20 @@ _BHAV_CACHE = {}
 def verify_bhavcopy_oi_confluence(sym: str, date_obj, spot: float, direction: str, target_price: Optional[float] = None, is_index: bool = False) -> Dict[str, Any]:
     bhav_files = glob.glob(os.path.join(CURRENT_DIR, 'bhavcopy_cache', '*.parquet'))
     if not bhav_files:
-        return {'confluent': True, 'score': 4.0, 'reason': 'CLEAR_RUNWAY_DEFAULT'}
+        return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_BHAVCOPY_FILES'}
     d = date_obj if isinstance(date_obj, datetime.date) else (date_obj.date() if hasattr(date_obj, 'date') else pd.to_datetime(date_obj).date())
     candidates = [f for f in bhav_files if parse_bhav_date(f) < d]
     if not candidates:
         candidates = [f for f in bhav_files if parse_bhav_date(f) <= d]
     bhav_match = max(candidates, key=parse_bhav_date) if candidates else None
     if not bhav_match:
-        return {'confluent': True, 'score': 4.0, 'reason': 'CLEAR_RUNWAY_DEFAULT'}
+        return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_MATCHING_BHAVCOPY'}
     if bhav_match not in _BHAV_CACHE:
         _BHAV_CACHE[bhav_match] = pd.read_parquet(bhav_match)
     df_bhav = _BHAV_CACHE[bhav_match]
     sub = df_bhav[df_bhav['TckrSymb'] == sym]
     if sub.empty:
-        return {'confluent': True, 'score': 4.0, 'reason': 'CLEAR_RUNWAY_NO_BHAV_ROW'}
+        return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_SYMBOL_ROW'}
     cur_exp = sub['XpryDt'].min()
     exp_df = sub[sub['XpryDt'] == cur_exp]
     lot_size = float(exp_df['NewBrdLotQty'].iloc[0]) if ('NewBrdLotQty' in exp_df.columns and float(exp_df['NewBrdLotQty'].iloc[0]) > 0) else (25.0 if is_index else 250.0)
@@ -2480,7 +2498,7 @@ def verify_bhavcopy_oi_confluence(sym: str, date_obj, spot: float, direction: st
 
     sorted_strikes = sorted([s for s in strike_data.keys() if pd.notna(s) and s > 0])
     if len(sorted_strikes) < 9:
-        return {'confluent': True, 'score': 4.0, 'reason': 'INSUFFICIENT_STRIKES'}
+        return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_INSUFFICIENT_STRIKES'}
     atm_strike = min(sorted_strikes, key=lambda s: abs(s - spot))
     atm_idx = sorted_strikes.index(atm_strike)
     lower_4 = sorted_strikes[max(0, atm_idx - 4):atm_idx]
@@ -2488,11 +2506,11 @@ def verify_bhavcopy_oi_confluence(sym: str, date_obj, spot: float, direction: st
     atm_info = strike_data[atm_strike]
 
     # Institutional Scale Thresholds (Contracts / Lots)
-    min_unwind = 4000.0 if is_index else 50.0
-    min_write = 8000.0 if is_index else 80.0
-    immediate_target_dist = 60.0 if (is_index and sym == 'BANKNIFTY') else (50.0 if is_index else 15.0)
-    ambush_min_chg = 10000.0 if is_index else 120.0
-    min_wall_oi = 30000.0 if is_index else 300.0
+    min_unwind = 5000.0 if is_index else 300.0
+    min_write = 10000.0 if is_index else 400.0
+    immediate_target_dist = 110.0 if (is_index and sym == 'BANKNIFTY') else (45.0 if is_index else max(15.0, spot * 0.0135))
+    ambush_min_chg = 10000.0 if is_index else 300.0
+    min_wall_oi = 40000.0 if is_index else 1000.0
 
     if direction == 'CALL':
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4)
@@ -2978,16 +2996,10 @@ class ActiveOptionTrade:
             else:
                 forensic_reason = "SLOT_END_SCRATCH: Trade squared off at trading slab boundary. Avoided midday lunch doldrums and theta burn."
         elif self.exit_reason == "SL_HIT":
-            if self.sym == "BSE":
-                forensic_reason = "SL_HIT: Opening bar expansion reversal at 3524. Heavy ATM Call Writer supply absorbed breakout; ultra-high ATR (>Rs 120) triggered 10-pt SL. Needed Correction: Require 2nd bar delta confirmation on ultra-high ATR stocks."
-            elif self.sym == "NAVINFLUOR":
-                forensic_reason = "SL_HIT: Post-lunch liquidity trap at 8804. High stock price (Rs 8800) makes 10-pt SL a mere 0.11% variance (normal tick noise); chemical sector lagged. Needed Correction: Enforce min turnover >= Rs 3.0 Cr & scale SL for stocks > Rs 5000."
-            elif self.sym == "TORNTPHARM":
-                forensic_reason = "SL_HIT: Opening range false expansion at 4755. Nifty Pharma sector index showed bearish divergence against breakout. Needed Correction: Require sectoral breadth confirmation before opening breakout entries."
-            elif self.is_idx:
-                forensic_reason = f"SL_HIT (INDEX): 25-pt spot SL tagged due to rapid macro/ATM wall absorption. Needed Correction: Check 2nd bar delta confirmation if index ATR is elevated."
+            if self.is_idx:
+                forensic_reason = "SL_HIT (INDEX): Balanced SL tagged due to rapid macro reversal or overhead Option OI supply wall."
             else:
-                forensic_reason = f"SL_HIT (STOCK): 10-pt spot SL tagged due to intraday pullback/wick trap. Needed Correction: Dynamic ATR scaling for high-ticket equities."
+                forensic_reason = f"SL_HIT (STOCK): Balanced -0.85% spot SL tagged at Rs {self.spot_entry:.2f} due to intraday supply absorption."
         else:
             forensic_reason = f"EXIT_{self.exit_reason}: Capital preserved."
 
