@@ -447,14 +447,20 @@ def evaluate_5pillar_stock_engine(
         return None
     real_rvol = round(eval_vol / base_vol, 2)
 
-    # Sustained 3-bar volume RVOL
-    vol_3bar = float(df_slice.iloc[-4:-1]['volume'].mean()) if len(df_slice) >= 4 else eval_vol
-    rvol_3bar = round(vol_3bar / base_vol, 2)
+    # Sustained 3-bar volume RVOL (Per-Bar Historical Slot Normalized)
+    if len(df_slice) >= 4:
+        bar_rvols = [
+            float(b['volume']) / max(1.0, float(b.get('hist_slot_vol', 0.0) or base_vol))
+            for b in [df_slice.iloc[-4], df_slice.iloc[-3], eval_bar]
+        ]
+        rvol_3bar = round(float(np.mean(bar_rvols)), 2)
+    else:
+        rvol_3bar = real_rvol
 
-    # Time-aware RVOL Gate: Pre-09:42 requires >= 3.0x; Midday >= 2.0x; Afternoon steady expansion >= 1.75x (ZERO synthetic bypass)
+    # Time-aware RVOL Gate: Pre-09:42 >= 3.0x; Midday >= 2.0x; Afternoon >= 1.75x; Post-13:55 late-slab velocity >= 2.75x
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_rvol_req = 3.0 if eval_mins < 582 else (1.75 if eval_mins >= 795 else 2.0)
+    min_rvol_req = 3.0 if eval_mins < 582 else (2.75 if eval_mins >= 835 else (1.75 if eval_mins >= 795 else 2.0))
     min_rvol_3bar = 1.35 if eval_mins >= 795 else 1.50
     if real_rvol < min_rvol_req or rvol_3bar < min_rvol_3bar:
         return None
@@ -464,13 +470,22 @@ def evaluate_5pillar_stock_engine(
     if atr_pct < 1.80:
         return None
 
-    # Fail-Closed Direction Selection & Relative Alpha + RS Institutional Decoupling in Gate 1
+    # Fail-Closed Direction Selection & Relative Alpha + Two-Tier RS Institutional Decoupling in Gate 1
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
-    is_rs_leader_call = (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75)
-    is_rs_leader_put = (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75)
+    if eval_mins >= 835 and abs(rel_alpha_pct) < 2.50:
+        return None  # Late afternoon (13:55+) requires explosive relative alpha so trades finish before 14:15 close
+
+    is_rs_leader_call = (
+        (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75) or
+        (real_rvol >= 1.85 and rel_alpha_pct >= 4.00 and nifty_pct >= -0.50)
+    )
+    is_rs_leader_put = (
+        (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75) or
+        (real_rvol >= 1.85 and rel_alpha_pct <= -4.00 and nifty_pct <= 0.50)
+    )
 
     if target_direction:
         directions_to_test = [target_direction]
@@ -515,6 +530,18 @@ def evaluate_5pillar_stock_engine(
     poc = prof['poc']
 
     vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
+    vwap_aft_dist_pct = None
+    if eval_mins >= 795 and hasattr(df_slice.index, 'hour'):
+        aft_bars = df_slice.iloc[:-1]
+        if hasattr(aft_bars.index, 'date'):
+            aft_bars = aft_bars[aft_bars.index.date == df_slice.index[-1].date()]
+        aft_bars = aft_bars[(aft_bars.index.hour * 60 + aft_bars.index.minute) >= 795]
+        if len(aft_bars) >= 2:
+            tp_a = (aft_bars['high'] + aft_bars['low'] + aft_bars['close']) / 3.0
+            v_a = np.maximum(1.0, aft_bars['volume'].astype(float))
+            vwap_aft = float((tp_a * v_a).sum() / v_a.sum())
+            if vwap_aft > 0.0:
+                vwap_aft_dist_pct = ((eval_close - vwap_aft) / vwap_aft) * 100.0
 
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
@@ -581,7 +608,10 @@ def evaluate_5pillar_stock_engine(
             min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
             orh_recovery_clear = (day_open < float(pdh) * 0.992) and (eval_mins >= 585) and (eval_close >= (orh_30m * 1.0005)) and (((float(pdh) - eval_close) / eval_close) >= min_gap_runway)
             vah_accepted = (eval_close > vwap) if eval_mins < 582 else ((eval_close >= vah) and (prev_close >= (vah * 0.999)))
-            if (0.25 <= vwap_dist_pct <= max_vwap_ext) and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
+            vwap_band_ok = (0.25 <= vwap_dist_pct <= max_vwap_ext) or (
+                vwap_aft_dist_pct is not None and real_rvol >= 2.00 and (0.25 <= vwap_aft_dist_pct <= 1.80)
+            )
+            if vwap_band_ok and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
                 is_breakout = True
 
             # Pure Numerical Support Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
@@ -636,7 +666,10 @@ def evaluate_5pillar_stock_engine(
             min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
             orl_breakdown_clear = (day_open > float(pdl) * 1.008) and (eval_mins >= 585) and (eval_close <= (orl_30m * 0.9995)) and (((eval_close - float(pdl)) / eval_close) >= min_gap_runway)
             val_accepted = (eval_close < vwap) if eval_mins < 582 else ((eval_close <= val) and (prev_close <= (val * 1.001)))
-            if (min_vwap_ext <= vwap_dist_pct <= -0.25) and val_accepted and eval_close <= (poc * 1.002) and (pdl_clear or orl_breakdown_clear):
+            vwap_band_ok = (min_vwap_ext <= vwap_dist_pct <= -0.25) or (
+                vwap_aft_dist_pct is not None and real_rvol >= 2.00 and (-1.80 <= vwap_aft_dist_pct <= -0.25)
+            )
+            if vwap_band_ok and val_accepted and eval_close <= (poc * 1.002) and (pdl_clear or orl_breakdown_clear):
                 is_breakout = True
 
             # Pure Numerical Resistance Sweep Reversal (level + absorption only; candle shape checked in Gate 5)

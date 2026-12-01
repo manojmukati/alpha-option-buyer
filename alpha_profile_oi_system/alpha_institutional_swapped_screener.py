@@ -1046,6 +1046,10 @@ class ActiveOptionTrade:
             self.breakeven_armed = True
         elif fav_move >= self.spot_be:
             self.breakeven_armed = True
+        elif (645 <= tot_m < 650) or (850 <= tot_m < 855) or (tot_m >= 915):
+            # End-of-Slab Early Profit Lock: protect green gains (+0.35% spot) 5m before slab closure
+            if cur_gain >= (self.spot_entry * 0.0035):
+                self.breakeven_armed = True
 
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
@@ -2136,6 +2140,16 @@ class AlphaInstitutionalSwappedScreener:
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         sl_p = profit_sl
                         print(f"[MILESTONE 2 - PROFIT LOCK +12%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
+
+                # End-of-Slab Early Profit Lock (10:45-10:50 AM / 14:10-14:15 PM / 15:15+ EOD): lock +2% if trade is green
+                now_m = now_ist.hour * 60 + now_ist.minute
+                if (645 <= now_m <= 650) or (850 <= now_m <= 855) or (now_m >= 915):
+                    if spot_pct_gain >= 0.0035 or opt_pct_gain >= 0.08:
+                        slab_guard = round(buy_p * 1.02, 2)
+                        if sl_p < slab_guard:
+                            df.at[idx, 'Trailing_SL_INR'] = slab_guard
+                            sl_p = slab_guard
+                            print(f"[END-OF-SLAB EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
 
                 exit_reason = None
                 exit_price = cur_bid

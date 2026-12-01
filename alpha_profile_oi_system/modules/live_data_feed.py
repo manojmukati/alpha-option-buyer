@@ -1201,8 +1201,8 @@ class LiveMarketDataFeed:
                 'is_liquid': False,
                 'rejected_reason': f'WIDE_BID_ASK_SPREAD (Spread Rs {spread_abs:.2f} > Rs {max_allowed_spread:.2f} max allowed for risk budget)'
             }
-        if spread_pct > 5.0:
-            return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 5.0%)'}
+        if spread_pct > 4.5:
+            return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 4.5%)'}
 
         exp_str = str(oi_res.get('expiry_date', ''))
         try:
@@ -1244,8 +1244,9 @@ class LiveMarketDataFeed:
             t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
             t2_pts = round(max(0.45 * entry_p, 0.50 * (0.0250 * ref_spot)), 2)
 
-        # Spread-buffered SL: anchor SL below executable bid so entry bid-ask spread does not eat risk cushion
-        opt_sl = round(max(0.5, bid - sl_pts), 2)
+        # Half-Spread Risk Budget Equalization: keep total (ask - opt_sl) aligned with risk budget while shielding bid
+        eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)
+        opt_sl = round(max(0.5, bid - eff_sl_pts), 2)
         opt_t1 = round(entry_p + t1_pts, 2)
         opt_t2 = round(entry_p + t2_pts, 2)
 
