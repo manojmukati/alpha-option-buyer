@@ -207,11 +207,23 @@ def _get_active_session() -> requests.Session:
                 # Priming Handshake: Acquire 1 slot for the session creation
                 if _acquire_nse_request_slot(timeout=120.0):
                     r1 = sess.get(NSE_HOME_URL, timeout=10)
+                    if r1.status_code in [401, 403, 429]:
+                        logger.warning(f"[AKAMAI SHIELD] Handshake HTTP {r1.status_code} on home page. Engaging 120s backoff.")
+                        _AKAMAI_BACKOFF_UNTIL = time.time() + 120.0
+                        _GLOBAL_SESSION = None
+                        _LAST_COOKIE_TIME = 0.0
+                        return sess
                     if r1.status_code == 200:
                         time.sleep(0.4)
                         step2_headers = dict(base_headers)
                         step2_headers['Referer'] = NSE_HOME_URL
-                        sess.get(NSE_OC_PAGE_URL, headers=step2_headers, timeout=10)
+                        r2 = sess.get(NSE_OC_PAGE_URL, headers=step2_headers, timeout=10)
+                        if r2.status_code in [401, 403, 429]:
+                            logger.warning(f"[AKAMAI SHIELD] Handshake HTTP {r2.status_code} on option-chain page. Engaging 120s backoff.")
+                            _AKAMAI_BACKOFF_UNTIL = time.time() + 120.0
+                            _GLOBAL_SESSION = None
+                            _LAST_COOKIE_TIME = 0.0
+                            return sess
                     _GLOBAL_SESSION = sess
                     _LAST_COOKIE_TIME = now
                 else:
@@ -249,6 +261,14 @@ def _safe_nse_fetch(url: str, origin_url: str = NSE_OC_PAGE_URL, max_retries: in
         try:
             resp = session.get(url, headers=headers, timeout=10)
             if resp.status_code == 200:
+                body_head = (resp.text or "")[:64].lstrip()
+                if body_head.startswith('<'):
+                    logger.warning(f"[AKAMAI HTML CHALLENGE] Non-JSON HTML returned with HTTP 200 on {url}. Engaging 120s backoff.")
+                    _AKAMAI_BACKOFF_UNTIL = time.time() + 120.0
+                    with _SESSION_LOCK:
+                        _LAST_COOKIE_TIME = 0.0
+                        _GLOBAL_SESSION = None
+                    return None
                 try:
                     return resp.json()
                 except Exception as e:

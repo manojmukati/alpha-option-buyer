@@ -1223,7 +1223,7 @@ class AlphaInstitutionalSwappedScreener:
         Caches results for 15 minutes to guarantee lightning-fast 15s execution cycles.
         """
         now = time.time()
-        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 900.0):
+        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 300.0):
             return self._dynamic_top_stocks
 
         try:
