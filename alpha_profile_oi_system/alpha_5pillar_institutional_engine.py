@@ -87,6 +87,7 @@ from alpha_profile_oi_system.alpha_institutional_swapped_screener import (
     ActiveOptionTrade,
     is_in_active_trading_slab,
     is_in_fresh_signal_window,
+    is_in_stock_fresh_signal_window,
     get_current_trading_slab_name,
     get_symbol_lot_size,
     verify_authoritative_bhavcopy_oi,
@@ -494,11 +495,13 @@ def evaluate_5pillar_stock_engine(
     is_rs_leader_call = (
         (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75) or
         (real_rvol >= 1.85 and rel_alpha_pct >= 4.00 and nifty_pct >= -0.50) or
+        (real_rvol >= 2.25 and rel_alpha_pct >= 3.00 and pct_day_open >= 1.50 and nifty_pct >= -1.25) or
         (real_rvol >= 3.00 and rel_alpha_pct >= 4.50 and pct_day_open >= 2.00 and nifty_pct >= -1.50)
     )
     is_rs_leader_put = (
         (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75) or
         (real_rvol >= 1.85 and rel_alpha_pct <= -4.00 and nifty_pct <= 0.50) or
+        (real_rvol >= 2.25 and rel_alpha_pct <= -3.00 and pct_day_open <= -1.50 and nifty_pct <= 1.25) or
         (real_rvol >= 3.00 and rel_alpha_pct <= -4.50 and pct_day_open <= -2.00 and nifty_pct <= 1.50)
     )
 
@@ -661,8 +664,12 @@ def evaluate_5pillar_stock_engine(
             if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
                 is_breakout = True
 
-            # Institutional Anti-Chase Fair-Value Pullback Reclaim (Morning Wave-2 VWAP Dip instead of chasing VAH peak IV)
-            wave1_proven_call = pdh_clear or (day_high_prior >= pdh_f * 0.995)
+            # Institutional Anti-Chase Fair-Value Pullback Reclaim (Morning/Afternoon Wave-2 VWAP Dip, including Gap-Down ORH breakouts)
+            wave1_proven_call = (
+                pdh_clear
+                or (day_high_prior >= pdh_f * 0.995)
+                or (eval_mins >= 585 and day_high_prior >= (orh_30m * 1.003) and ((day_high_prior - day_open) / max(1.0, day_open)) >= 0.010)
+            )
             pullback_discount_call = (day_high_prior > eval_close) and (((day_high_prior - eval_close) / eval_close) >= 0.0050)
             if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_call and pullback_discount_call:
                 if (rel_alpha_pct >= 1.50) and (real_rvol >= 1.50) and (-0.15 <= vwap_dist_pct <= 0.85):
@@ -733,8 +740,12 @@ def evaluate_5pillar_stock_engine(
             if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and val_accepted and eval_close <= (poc * 1.002) and (pdl_clear or orl_breakdown_clear):
                 is_breakout = True
 
-            # Institutional Anti-Chase Fair-Value Pullback Reject (Wave-2 VWAP Rally Reject instead of chasing VAL bottom IV)
-            wave1_proven_put = pdl_clear or (day_low_prior <= pdl_f * 1.005)
+            # Institutional Anti-Chase Fair-Value Pullback Reject (Wave-2 VWAP Rally Reject, including Gap-Up ORL breakdowns)
+            wave1_proven_put = (
+                pdl_clear
+                or (day_low_prior <= pdl_f * 1.005)
+                or (eval_mins >= 585 and day_low_prior <= (orl_30m * 0.997) and ((day_open - day_low_prior) / max(1.0, day_open)) >= 0.010)
+            )
             pullback_discount_put = (day_low_prior < eval_close) and (((eval_close - day_low_prior) / eval_close) >= 0.0050)
             if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_put and pullback_discount_put:
                 if (rel_alpha_pct <= -1.50) and (real_rvol >= 1.50) and (-0.85 <= vwap_dist_pct <= 0.15):
@@ -1463,7 +1474,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             ]
             if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
         ]
-        symbols_to_scan = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45)
+        allow_stock_runway = ignore_window or is_in_stock_fresh_signal_window(ist_now)
+        symbols_to_scan = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45) if allow_stock_runway else []
 
         def scan_stock_worker(sym):
             try:
@@ -1472,10 +1484,20 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if df is None or len(df) < 5:
                     return None
                 atr = self.get_stock_atr(sym_clean, bulk.get(sym_clean))
+                live_q = bulk.get(sym_clean)
+                if isinstance(live_q, dict) and live_q.get('quote_source') == 'yf_1d' and not df.empty:
+                    c_1m = float(df['close'].iloc[-1])
+                    p_c = float(df.attrs.get('prior_close') or live_q.get('previous_close', 0.0) or float(df['open'].iloc[0]))
+                    synced_q = dict(live_q)
+                    synced_q['live_spot'] = round(c_1m, 2)
+                    if p_c > 0.0:
+                        synced_q['previous_close'] = round(p_c, 2)
+                        synced_q['pct_change'] = round(((c_1m - p_c) / p_c) * 100.0, 2)
+                    live_q = synced_q
                 return evaluate_5pillar_stock_engine(
                     symbol=sym_clean,
                     df_slice=df,
-                    live_q=bulk.get(sym_clean),
+                    live_q=live_q,
                     nifty_regime=regime,
                     data_feed=self.data_feed,
                     daily_atr=atr
@@ -1483,10 +1505,13 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             except Exception as e:
                 return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=14) as executor:
-            stock_results = list(executor.map(scan_stock_worker, symbols_to_scan))
-
-        stock_candidates = [r for r in stock_results if r and r.get('passed', False)]
+        if allow_stock_runway:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=14) as executor:
+                stock_results = list(executor.map(scan_stock_worker, symbols_to_scan))
+            stock_candidates = [r for r in stock_results if r and r.get('passed', False)]
+        else:
+            symbols_to_scan = []
+            stock_candidates = []
 
         print(f"[5-PILLAR SCAN COMPLETE]: Scanned {len(INDEX_NAMES)} Indices & {len(symbols_to_scan)} Stocks.")
         print(f"[5-PILLAR DISCOVERY]: {len(index_candidates)} Index candidate(s), {len(stock_candidates)} Stock candidate(s).")
@@ -1819,8 +1844,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             else:
                                 a_idx_count += 1
 
-                # Evaluate Stocks strictly Data-First (Gate 4 calls bt_feed only if Gates 1-3 pass)
-                if cur_stk_count < MAX_STOCKS_PER_SLAB:
+                # Evaluate Stocks strictly Data-First (25m+ minimum runway before slab close so stocks aren't killed by SLOT_END_CLOSE)
+                if cur_stk_count < MAX_STOCKS_PER_SLAB and is_in_stock_fresh_signal_window(curr_t):
                     for ssym in stock_syms:
                         if cur_stk_count >= MAX_STOCKS_PER_SLAB:
                             break

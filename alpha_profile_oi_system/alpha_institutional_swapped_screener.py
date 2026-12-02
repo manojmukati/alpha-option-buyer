@@ -105,6 +105,17 @@ def is_in_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     return is_m_fresh or is_a_fresh
 
 
+def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
+    """
+    Stock Fresh Signal Runway Window (25m+ runway before slab closure at 10:50 AM / 02:15 PM IST):
+    Morning: 09:30 AM to 10:25 AM IST (570 to 625 mins)
+    Afternoon: 01:15 PM to 01:50 PM IST (795 to 830 mins)
+    Prevents stocks from getting cut prematurely by SLOT_END_CLOSE before hitting +0.80% BE / +1.35% T1.
+    """
+    tot_m = ist_dt.hour * 60 + ist_dt.minute
+    return (570 <= tot_m <= 625) or (795 <= tot_m <= 830)
+
+
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
     """Returns 'morning' for 09:30-10:50 or 'afternoon' for 13:15-14:15."""
     tot_m = ist_dt.hour * 60 + ist_dt.minute
