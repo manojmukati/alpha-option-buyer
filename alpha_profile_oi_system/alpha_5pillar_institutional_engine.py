@@ -438,13 +438,13 @@ def evaluate_5pillar_stock_engine(
     turnover_15m = float(sum(bars_5_turnover)) if bars_5_turnover else turnover_cr
 
     if eval_close >= 4000.0:
-        min_turnover_15m, min_turnover_bar, tier_p1_base = 2.5, 0.80, 2.5
-    elif eval_close >= 2000.0:
-        min_turnover_15m, min_turnover_bar, tier_p1_base = 6.0, 2.0, 6.0
-    else:
         min_turnover_15m, min_turnover_bar, tier_p1_base = 12.0, 3.5, 12.0
+    elif eval_close >= 2000.0:
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 16.0, 5.0, 16.0
+    else:
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 18.0, 5.5, 18.0
 
-    # Hard Gate 1A: Strict Tiered Cash Turnover Floor
+    # Hard Gate 1A: Strict Institutional Cash Turnover Floor (eliminates illiquid <18 Cr whipsaws)
     if turnover_15m < min_turnover_15m and turnover_cr < min_turnover_bar:
         return None
 
@@ -479,9 +479,9 @@ def evaluate_5pillar_stock_engine(
     if (not breakout_vol_ok) and (not pullback_vol_ok):
         return None
 
-    # ATR Volatility Floor (>= 1.80% daily ATR so Balanced % Target/BE is mathematically achievable)
+    # ATR Volatility Floor (>= 2.20% daily ATR so Balanced % Target/BE clears spread+theta cleanly)
     atr_pct = (atr / max(1.0, eval_close)) * 100.0
-    if atr_pct < 1.80:
+    if atr_pct < 2.20:
         return None
 
     # Fail-Closed Direction Selection & Relative Alpha + Three-Tier RS Institutional Decoupling in Gate 1
@@ -491,6 +491,8 @@ def evaluate_5pillar_stock_engine(
     rel_alpha_pct = pct_change - nifty_pct
     if is_late_slab_window and abs(rel_alpha_pct) < 2.50:
         return None  # Final 15m before slab end (10:35+ / 13:55+) requires explosive relative alpha to reach T1 before boundary close
+    if eval_mins >= 795 and abs(rel_alpha_pct) < 2.50:
+        return None  # Afternoon stocks require strong decoupled relative alpha (>= 2.5%) to beat afternoon chop/theta
 
     is_rs_leader_call = (
         (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75) or
@@ -552,6 +554,7 @@ def evaluate_5pillar_stock_engine(
     vwap_aft_dist_pct = None
     vah_aft = None
     val_aft = None
+    slab_fuel_pct = ((day_high - day_low) / max(1.0, eval_close)) * 100.0
     if eval_mins >= 795 and hasattr(df_slice.index, 'hour'):
         aft_bars = df_slice.iloc[:-1]
         if hasattr(aft_bars.index, 'date'):
@@ -561,12 +564,15 @@ def evaluate_5pillar_stock_engine(
             tp_a = (aft_bars['high'] + aft_bars['low'] + aft_bars['close']) / 3.0
             v_a = np.maximum(1.0, aft_bars['volume'].astype(float))
             vwap_aft = float((tp_a * v_a).sum() / v_a.sum())
+            slab_fuel_pct = ((float(aft_bars['high'].max()) - float(aft_bars['low'].min())) / max(1.0, eval_close)) * 100.0
             if vwap_aft > 0.0:
                 vwap_aft_dist_pct = ((eval_close - vwap_aft) / vwap_aft) * 100.0
                 var_a = max(0.0, float(((tp_a ** 2) * v_a).sum() / v_a.sum()) - (vwap_aft ** 2))
                 std_a = float(np.sqrt(var_a))
                 vah_aft = vwap_aft + 0.50 * std_a
                 val_aft = vwap_aft - 0.50 * std_a
+    chk_vwap_ref = vwap_aft if (eval_mins >= 795 and vwap_aft is not None and vwap_aft > 0.0) else vwap
+    live_vwap_pct = ((live_spot - chk_vwap_ref) / max(1.0, chk_vwap_ref)) * 100.0
 
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
@@ -676,25 +682,20 @@ def evaluate_5pillar_stock_engine(
                     if (min(eval_low, prev_low) <= (vwap * 1.004)) and (eval_close >= (vwap * 0.999)) and (eval_bvc >= 0.35) and (delta_inflection >= 0.15):
                         is_vwap_pullback = True
 
-            # Pure Numerical Support Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
-            recent_15_low = float(comp_bars['low'].tail(15).min()) if len(comp_bars) >= 15 else day_low
-            low_swept = (
-                (comp_bars['low'].tail(3).min() <= (day_low * 1.003)) or
-                (eval_low <= (day_low * 1.003)) or
-                (eval_low <= (val * 1.003)) or
-                (comp_bars['low'].tail(3).min() <= (recent_15_low + (atr * 0.05)))
-            )
-            support_reclaimed_level = (eval_close >= (val * 0.998))
-            buying_absorption = (eval_bvc >= 0.35) and (delta_inflection >= 0.12)
-            runway_to_vwap = ((vwap - eval_close) / eval_close) if vwap > eval_close else 0.0
-            if (not pb_cvd_bypass_only) and (not is_breakout) and (not is_vwap_pullback) and low_swept and support_reclaimed_level and buying_absorption and eval_close <= (vwap * 1.010):
-                if runway_to_vwap >= 0.0050 or eval_close < (vwap * 0.995):
-                    is_reversal = True
-
-            if not (is_breakout or is_vwap_pullback or is_reversal):
+            # Pure Numerical Support Sweep Reversal disabled on stocks unless explosive 3.0x RVOL climax (eliminates falling-knife losers)
+            if not (is_breakout or is_vwap_pullback):
                 continue
 
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
+                continue
+
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (rejects forming-bar dump or vertical >1.2% climax chase)
+            max_fuel_atr = 1.50 if is_rs_leader_call else 1.35
+            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
+                continue
+            if live_spot < (eval_close * 0.9965):
+                continue
+            if is_breakout and (((live_spot - eval_close) / max(1.0, eval_close) > 0.0120) or (live_vwap_pct > max(max_vwap_ext + 0.50, 2.25))):
                 continue
 
             p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
@@ -752,25 +753,20 @@ def evaluate_5pillar_stock_engine(
                     if (max(eval_high, prev_high) >= (vwap * 0.996)) and (eval_close <= (vwap * 1.001)) and (eval_bvc <= -0.35) and (delta_inflection <= -0.15):
                         is_vwap_pullback = True
 
-            # Pure Numerical Resistance Sweep Reversal (level + absorption only; candle shape checked in Gate 5)
-            recent_15_high = float(comp_bars['high'].tail(15).max()) if len(comp_bars) >= 15 else day_high
-            high_swept = (
-                (comp_bars['high'].tail(3).max() >= (day_high * 0.997)) or
-                (eval_high >= (day_high * 0.997)) or
-                (eval_high >= (vah * 0.997)) or
-                (comp_bars['high'].tail(3).max() >= (recent_15_high - (atr * 0.05)))
-            )
-            resistance_rejected_level = (eval_close <= (vah * 1.002))
-            selling_absorption = (eval_bvc <= -0.35) and (delta_inflection <= -0.12)
-            runway_to_vwap = ((eval_close - vwap) / eval_close) if eval_close > vwap else 0.0
-            if (not pb_cvd_bypass_only) and (not is_breakout) and (not is_vwap_pullback) and high_swept and resistance_rejected_level and selling_absorption and eval_close >= (vwap * 0.990):
-                if runway_to_vwap >= 0.0050 or eval_close > (vwap * 1.005):
-                    is_reversal = True
-
-            if not (is_breakout or is_vwap_pullback or is_reversal):
+            # Pure Numerical Resistance Sweep Reversal disabled on stocks (eliminates bounce traps)
+            if not (is_breakout or is_vwap_pullback):
                 continue
 
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
+                continue
+
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (rejects forming-bar spike back or vertical >1.2% climax dump)
+            max_fuel_atr = 1.50 if is_rs_leader_put else 1.35
+            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
+                continue
+            if live_spot > (eval_close * 1.0035):
+                continue
+            if is_breakout and (((eval_close - live_spot) / max(1.0, eval_close) > 0.0120) or (live_vwap_pct < min(min_vwap_ext - 0.50, -2.25))):
                 continue
 
             p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
