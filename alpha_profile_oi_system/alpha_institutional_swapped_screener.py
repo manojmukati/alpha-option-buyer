@@ -2044,7 +2044,12 @@ class AlphaInstitutionalSwappedScreener:
         opt_tgt1 = float(opt['target_1'])
         opt_tgt2 = float(opt['target_2'])
         opt_sl_pts = round(max(0.0, opt_entry - opt_sl), 2)
-        fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts" if is_idx else f"-{opt_sl_pts:.1f} Opt Pts / -0.85% Spot"
+        if is_idx:
+            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts"
+        else:
+            stk_atr = float(cand.get('stock_atr', 0.0) or 0.0)
+            atr_sl_pct = round(min(1.35, max(0.85, 0.45 * ((stk_atr / max(1.0, spot)) * 100.0))), 2) if (stk_atr > 0.0 and spot > 0.0) else 0.85
+            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts / -{atr_sl_pct:.2f}% ATR Spot"
 
         pure_signal_msg = (
             f"🚀 <b>ALPHA 5-PILLAR INSTITUTIONAL TRADE (SWAPPED)</b>\n"
@@ -2056,7 +2061,7 @@ class AlphaInstitutionalSwappedScreener:
             f"🛡️ <b>STOP LOSS:</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
             f"🎯 <b>TARGET 1 (Lock Profit):</b> <b>Rs. {opt_tgt1:,.2f}</b>\n"
             f"🏆 <b>TARGET 2 (Jackpot):</b> <b>Rs. {opt_tgt2:,.2f}</b>\n"
-            f"⏱️ <b>15-MIN TIMEOUT SL:</b> <b>{time_sl_time} (Cut if Stagnant/Red)</b>\n"
+            f"⏱️ <b>SMART TIMEOUT SL:</b> <b>{time_sl_time} (VWAP Break / 24m Stall)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⏳ <b>4-MIN BUFFER VALID TILL:</b> <b>{buffer_end_time}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2304,11 +2309,23 @@ class AlphaInstitutionalSwappedScreener:
                         cvd_flipped_live = False
                     if cvd_flipped_live and ((not holding_vwap) or elapsed_mins >= 24):
                         exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL'
-                        exit_price = cur_bid
+                        if quote_valid and cur_bid > 0.0:
+                            exit_price = cur_bid
+                        elif spot_entry > 0.0 and cur_spot > 0.0:
+                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.45), 2))
+                        else:
+                            exit_price = cur_bid
                 # 5. Force EOD / Slab Close (Guarantees zero trades are ever carried overnight)
-                elif force_slab_close:
+                if (not exit_reason) and force_slab_close:
                     exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
-                    exit_price = cur_bid
+                    if quote_valid and cur_bid > 0.0:
+                        exit_price = cur_bid
+                    elif quote and float(quote.get('ltp', 0.0) or 0.0) > 0.0:
+                        exit_price = float(quote.get('ltp'))
+                    elif spot_entry > 0.0 and cur_spot > 0.0:
+                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
+                    else:
+                        exit_price = cur_bid
 
                 if exit_reason:
                     qty = int(row.get('Quantity', 25))
