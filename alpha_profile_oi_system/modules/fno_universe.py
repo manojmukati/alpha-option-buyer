@@ -1,4 +1,5 @@
-﻿# Dynamic FNO Universe from Official NSE Servers
+# -*- coding: utf-8 -*-
+# Dynamic FNO Universe from Official NSE Servers
 import os
 import json
 import datetime

@@ -117,24 +117,28 @@ def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
 
 def compute_bar_delta_proxy(df_slice: pd.DataFrame, is_index: bool = False) -> Tuple[float, float, float]:
     """
-    Computes instant bar delta, previous bar delta, and delta slope/inflection.
-    Returns: (eval_bvc, prev_bvc, delta_inflection)
-    - eval_bvc: current bar order flow delta [-1.0, +1.0]
-    - prev_bvc: previous bar order flow delta [-1.0, +1.0]
-    - delta_inflection: eval_bvc - prev_bvc (positive = selling drying up / buying expanding)
+    Computes instant bar delta, previous bar delta, and delta slope/inflection
+    using pure Close Location Value (CLV) weighted by volume (Stocks) or range (Indices).
+    ZERO close-open candle formulas.
     """
     if df_slice is None or len(df_slice) < 3:
         return 0.0, 0.0, 0.0
     bars_3 = df_slice.iloc[-4:-1]
-    price_chg = bars_3['close'] - bars_3['open']
-    std_val = float(price_chg.std()) if len(bars_3) > 1 else 0.0
-    sigma = std_val if std_val > 0.01 else float((bars_3['high'] - bars_3['low']).mean() * 0.5)
-    bvc_z = np.clip(price_chg / max(0.01, sigma), -3.0, 3.0)
-    bvc_fraction = np.tanh(bvc_z)
-    eval_bvc = float(bvc_fraction.iloc[-1])
-    prev_bvc = float(bvc_fraction.iloc[-2]) if len(bvc_fraction) >= 2 else 0.0
+    hi = bars_3['high'].astype(float)
+    lo = bars_3['low'].astype(float)
+    cl = bars_3['close'].astype(float)
+    rng = np.maximum(1e-6, hi - lo)
+    clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
+    if not is_index and 'volume' in bars_3.columns:
+        weights = np.maximum(1.0, bars_3['volume'].astype(float))
+        # Volume-adjusted signed flow scaled into [-1, +1]
+        eval_bvc = float(np.clip(clv.iloc[-1] * min(1.5, float(weights.iloc[-1]) / max(1.0, float(weights.mean()))), -1.0, 1.0))
+        prev_bvc = float(np.clip(clv.iloc[-2] * min(1.5, float(weights.iloc[-2]) / max(1.0, float(weights.mean()))), -1.0, 1.0)) if len(clv) >= 2 else 0.0
+    else:
+        eval_bvc = float(clv.iloc[-1])
+        prev_bvc = float(clv.iloc[-2]) if len(clv) >= 2 else 0.0
     delta_inflection = round(eval_bvc - prev_bvc, 4)
-    return eval_bvc, prev_bvc, delta_inflection
+    return round(eval_bvc, 4), round(prev_bvc, 4), delta_inflection
 
 
 # =========================================================================
@@ -176,7 +180,8 @@ def evaluate_institutional_index_engine(
     eval_high = float(eval_bar['high'])
     eval_low = float(eval_bar['low'])
     bar_rng = max(0.5, eval_high - eval_low)
-    live_spot = float(live_spot_override) if live_spot_override is not None else float(live_bar['close'])
+    live_q_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+    live_spot = float(live_spot_override) if live_spot_override is not None else (live_q_spot if live_q_spot > 0.0 else float(live_bar['close']))
 
     atr = float(daily_atr) if float(daily_atr or 0.0) > 0.0 else (live_spot * 0.015)
 
@@ -343,18 +348,24 @@ def evaluate_institutional_index_engine(
         if not opt or not opt.get('is_liquid', False):
             continue
 
-        # Market Maker Straddle Pinning Check (Chop Blocker)
+        # Market Maker Straddle Pinning Check (only when BOTH CE & PE writers build equilibrium OI)
         atm_info = opt.get('atm_info', {})
         if atm_info:
-            ce_chg = abs(float(atm_info.get('ce_chg_oi', 0.0)))
-            pe_chg = abs(float(atm_info.get('pe_chg_oi', 0.0)))
-            tot_chg = ce_chg + pe_chg
-            if tot_chg > 2000.0 and (abs(ce_chg - pe_chg) / tot_chg) < 0.15:
-                continue  # Market maker equilibrium straddle pinning veto (Chop trap)
+            ce_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+            pe_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+            if ce_chg > 0.0 and pe_chg > 0.0:
+                tot_chg = ce_chg + pe_chg
+                diff_chg = (ce_chg - pe_chg) if ce_chg >= pe_chg else (pe_chg - ce_chg)
+                if tot_chg > 2000.0 and (diff_chg / tot_chg) < 0.15:
+                    continue  # Market maker equilibrium straddle pinning veto (Chop trap)
 
-        # PILLAR SCORING MATRIX (100 PTS) - FREE FROM BACKWARD ATR CONSTRAINTS
+        # PILLAR SCORING MATRIX (100 PTS) - STRICTLY DIRECTIONAL, ZERO abs()
+        dir_bvc = eval_bvc if direction == 'CALL' else -eval_bvc
+        dir_inf = delta_inflection if direction == 'CALL' else -delta_inflection
+        if dir_bvc <= 0.0:
+            continue
         p1_score = round(min(25.0, max(15.0, 14.0 + (idx_rvol * 3.5) + (thrust * 5.0))), 2)
-        p2_score = round(min(25.0, max(14.0, (abs(eval_bvc) * 12.0) + (abs(delta_inflection) * 12.0))), 2)
+        p2_score = round(min(25.0, max(14.0, (max(0.0, dir_bvc) * 14.0) + (max(0.0, dir_inf) * 10.0))), 2)
         p3_score = 18.0 if ((direction == 'CALL' and eval_close > vwap) or (direction == 'PUT' and eval_close < vwap) or is_mode_rev) else 14.0
         p5_score = 10.0 if (idx_rvol >= 1.50 or is_mode_rev) else 7.0
 
@@ -447,7 +458,8 @@ def evaluate_institutional_stock_engine(
     eval_low = float(eval_bar['low'])
     eval_vol = float(eval_bar.get('volume', 0.0))
     bar_rng = max(0.01, eval_high - eval_low)
-    live_spot = float(live_spot_override) if live_spot_override is not None else float(live_bar['close'])
+    live_q_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+    live_spot = float(live_spot_override) if live_spot_override is not None else (live_q_spot if live_q_spot > 0.0 else float(live_bar['close']))
 
     # 1. Price Floor (Instantly eliminates penny / low-price option illiquidity)
     if live_spot < MIN_STOCK_PRICE:
@@ -468,8 +480,11 @@ def evaluate_institutional_stock_engine(
     else:
         day_open, day_high, day_low = float(df_slice['open'].iloc[0]), float(df_slice['high'].max()), float(df_slice['low'].min())
 
+    live_q_prev = float(live_q.get('previous_close', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
     if pct_change_override is not None:
         pct_change = float(pct_change_override)
+    elif live_q_prev > 0.0:
+        pct_change = round(((live_spot - live_q_prev) / max(1.0, live_q_prev)) * 100.0, 2)
     else:
         pct_change = round(((live_spot - day_open) / max(1.0, day_open)) * 100.0, 2)
 
@@ -616,18 +631,24 @@ def evaluate_institutional_stock_engine(
         if not opt or not opt.get('is_liquid', False):
             continue
 
-        # Market Maker Straddle Pinning Check (Chop Trap Blocker)
+        # Market Maker Straddle Pinning Check (only when BOTH CE & PE writers build equilibrium OI)
         atm_info = opt.get('atm_info', {})
         if atm_info:
-            ce_chg = abs(float(atm_info.get('ce_chg_oi', 0.0)))
-            pe_chg = abs(float(atm_info.get('pe_chg_oi', 0.0)))
-            tot_chg = ce_chg + pe_chg
-            if tot_chg > 500.0 and (abs(ce_chg - pe_chg) / tot_chg) < 0.15:
-                continue  # Market maker equilibrium straddle pinning veto (Chop trap)
+            ce_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+            pe_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+            if ce_chg > 0.0 and pe_chg > 0.0:
+                tot_chg = ce_chg + pe_chg
+                diff_chg = (ce_chg - pe_chg) if ce_chg >= pe_chg else (pe_chg - ce_chg)
+                if tot_chg > 500.0 and (diff_chg / tot_chg) < 0.15:
+                    continue  # Market maker equilibrium straddle pinning veto (Chop trap)
 
-        # PILLAR SCORING MATRIX (100 PTS) - ZERO ATR RESTRICTIONS
+        # PILLAR SCORING MATRIX (100 PTS) - STRICTLY DIRECTIONAL, ZERO abs()
+        dir_bvc = eval_bvc if direction == 'CALL' else -eval_bvc
+        dir_inf = delta_inflection if direction == 'CALL' else -delta_inflection
+        if dir_bvc <= 0.0:
+            continue
         p1_score = round(min(25.0, max(14.0, 13.0 + min(7.0, real_rvol * 2.5) + min(5.0, turnover_15m / 10.0))), 2)
-        p2_score = round(min(25.0, max(14.0, (abs(eval_bvc) * 12.0) + (abs(delta_inflection) * 12.0))), 2)
+        p2_score = round(min(25.0, max(14.0, (max(0.0, dir_bvc) * 14.0) + (max(0.0, dir_inf) * 10.0))), 2)
         p3_score = 18.0 if ((direction == 'CALL' and eval_close >= vwap) or (direction == 'PUT' and eval_close <= vwap) or is_mode_retest or is_mode_reversal) else 14.0
         p5_score = 10.0 if (real_rvol >= 2.0 or is_mode_retest or is_mode_reversal) else 7.0
 
@@ -921,31 +942,34 @@ class ActiveOptionTrade:
 
         v_opt = self.cand.get('verified_opt', {}) or {}
         if self.is_idx:
-            # Proven 191-Day Balanced Index Targets & BE Shield (buffer covers theta+brokerage)
+            # Spread+Theta-Safe Balanced Index Targets & Net-Green BE Shield
             if self.sym == 'BANKNIFTY':
-                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 60.0, 12.0, 85.0, 45.0
+                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 80.0, 40.0, 95.0, 55.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 110.0, 110.0, 200.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 55.0, 55.0, 100.0
             elif self.sym == 'FINNIFTY':
-                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 25.0, 6.0, 38.0, 20.0
+                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 34.0, 18.0, 42.0, 24.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 50.0, 50.0, 90.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 25.0, 25.0, 45.0
             elif self.sym == 'MIDCPNIFTY':
-                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 18.0, 4.0, 24.0, 12.0
+                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 22.0, 12.0, 26.0, 16.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 30.0, 30.0, 55.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 16.0, 18.0, 35.0
             else:
-                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 25.0, 5.0, 35.0, 18.0
+                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 32.0, 18.0, 38.0, 24.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 45.0, 45.0, 80.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 22.5, 22.5, 40.0
         else:
-            # Balanced % Target / BE Shield across ALL Liquid F&O Stocks:
-            # BE +0.60% | Lock +1.00% | T1 +1.35% | T2 +2.50% | SL -0.85%
-            self.spot_be = round(self.spot_entry * 0.0060, 2)
-            self.spot_be_lock = round(self.spot_entry * 0.0012, 2)
-            self.spot_lock_trig = round(self.spot_entry * 0.0100, 2)
-            self.spot_lock_floor = round(self.spot_entry * 0.0045, 2)
-            self.spot_sl = round(self.spot_entry * 0.0085, 2)
+            # ATR-Calibrated Institutional Stock Option Geometry:
+            # SL adapts cleanly (0.85% to 1.35%) from daily ATR so high-ATR leaders aren't wicked out;
+            # BE Lock (+0.35% spot after +0.80% move) clears spread + theta + brokerage net-green.
+            atr_ratio = (self.atr / max(1.0, self.spot_entry)) if self.atr > 0.0 else 0.02
+            dyn_sl_pct = round(min(0.0135, max(0.0085, 0.45 * atr_ratio)), 4)
+            self.spot_be = round(self.spot_entry * 0.0080, 2)
+            self.spot_be_lock = round(self.spot_entry * 0.0035, 2)
+            self.spot_lock_trig = round(self.spot_entry * 0.0110, 2)
+            self.spot_lock_floor = round(self.spot_entry * 0.0060, 2)
+            self.spot_sl = round(self.spot_entry * dyn_sl_pct, 2)
             self.spot_t1 = round(self.spot_entry * 0.0135, 2)
             self.spot_t2 = round(self.spot_entry * 0.0250, 2)
             self.opt_sl_pts = round(max(2.0, self.spot_sl * 0.50), 2)
@@ -1059,9 +1083,9 @@ class ActiveOptionTrade:
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
 
-        # VWAP-Aware Smart Timeout: at >= 15m cut only if spot stalled AND (VWAP broke + CVD reversed) OR extended >= 24m stagnation
+        # VWAP-Aware Smart Timeout: at >= 15m cut only if spot stalled (< 35% of T1 on indices / < +0.25% on stocks) AND (VWAP broke + CVD reversed) OR extended >= 24m stagnation
         if not self.t1_hit and not self.breakeven_armed and self.step >= 5:
-            spot_stalled = (cur_gain < (self.spot_entry * 0.0025))
+            spot_stalled = (cur_gain < (self.spot_t1 * 0.35)) if self.is_idx else (cur_gain < (self.spot_entry * 0.0025))
             if spot_stalled and cur_cvd_flipped and ((not holding_vwap) or self.step >= 8):
                 self.spot_exit = b_close
                 self.exit_reason = "15M_SMART_TIMEOUT_CVD_REVERSAL"
@@ -1193,12 +1217,21 @@ class AlphaInstitutionalSwappedScreener:
 
         try:
             t_map = fetch_batch_stock_turnover(all_raw_symbols)
+            bulk_q = fetch_bulk_nse_snapshot(force_refresh=False) or {}
             if t_map:
-                sorted_syms = sorted(all_raw_symbols, key=lambda s: t_map.get(s.upper(), 0.0), reverse=True)
+                def _liq_mom_key(s: str) -> float:
+                    su = s.upper()
+                    t_val = float(t_map.get(su, 0.0) or 0.0)
+                    q = bulk_q.get(su, {})
+                    raw_pct = float(q.get('pct_change', 0.0) or 0.0) if isinstance(q, dict) else 0.0
+                    move_mag = raw_pct if raw_pct >= 0.0 else -raw_pct
+                    return t_val * (1.0 + min(2.5, move_mag * 0.40))
+
+                sorted_syms = sorted(all_raw_symbols, key=_liq_mom_key, reverse=True)
                 top_stocks = sorted_syms[:top_n]
                 self._dynamic_top_stocks = top_stocks
                 self._dynamic_top_stocks_ts = now
-                print(f"[DYNAMIC LIQUIDITY SELECTION]: Selected Top {len(top_stocks)} F&O stocks by live turnover (Zero Hardcoding).")
+                print(f"[DYNAMIC LIQUIDITY SELECTION]: Selected Top {len(top_stocks)} F&O stocks by turnover+momentum (Zero Hardcoding).")
                 return top_stocks
         except Exception as e:
             print(f"[DYNAMIC LIQUIDITY SELECTION WARNING]: {e}. Using fallback.")
@@ -1273,7 +1306,11 @@ class AlphaInstitutionalSwappedScreener:
         if slab:
             slab_key = f"dispatched_{today_str}_{slab}_{sym_clean}"
             self.dispatched_today[slab_key] = time.time()
+            if contract:
+                self.dispatched_today[f"{slab_key}_contract"] = str(contract)
         self.dispatched_today[sym_clean] = time.time()
+        if contract:
+            self.dispatched_today[f"{sym_clean}_contract"] = str(contract)
         self._save_dispatched_cache()
 
     def get_slab_stock_dispatched_count(self, ist_now: datetime.datetime) -> int:
@@ -1637,7 +1674,7 @@ class AlphaInstitutionalSwappedScreener:
                             test_dirs.append('PUT')
 
                         for dir_test in test_dirs:
-                            t_dist = 50.0 if isym == 'BANKNIFTY' else 45.0
+                            t_dist = 110.0 if 'BANK' in isym else (50.0 if 'FIN' in isym else (30.0 if 'MIDCP' in isym else 45.0))
                             t_price = (spot_eval + t_dist) if dir_test == 'CALL' else (spot_eval - t_dist)
                             oi_res = verify_authoritative_bhavcopy_oi(isym, d, spot_eval, dir_test, target_price=t_price, is_index=True)
                             if not oi_res.get('confluent', False):
@@ -1778,6 +1815,8 @@ class AlphaInstitutionalSwappedScreener:
         live_atr = self.data_feed.get_wilder_daily_atr(sym_clean)
         if live_atr and live_atr > 0.0:
             return float(live_atr)
+        if isinstance(live_q, dict) and float(live_q.get('atr', 0.0) or 0.0) > 0.0:
+            return float(live_q['atr'])
         if sym_clean in self.atr_cache and float(self.atr_cache[sym_clean]) > 0.0:
             return float(self.atr_cache[sym_clean])
         return 0.0
@@ -2097,6 +2136,9 @@ class AlphaInstitutionalSwappedScreener:
             df = pd.read_csv(csv_path)
             if df.empty or 'Status' not in df.columns:
                 return
+            for txt_col in ['Exit_Time_IST', 'Holding_Time', 'Trade_Outcome', 'Status']:
+                if txt_col in df.columns:
+                    df[txt_col] = df[txt_col].astype(object)
 
             open_mask = df['Status'] == 'SIGNAL_GENERATED_OPEN'
             if not open_mask.any():
@@ -2137,36 +2179,41 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                # Balanced % Milestone Trailing (Stocks) & 191-Day Index BE Shield:
-                # Milestone 1 (Breakeven Shield): +0.60% Stock / +60 pts BN / +25 pts NIFTY-FN OR +15% opt:
-                if is_index_trade:
-                    m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else (18.0 if sym == 'MIDCPNIFTY' else 25.0))) or (opt_pts_gain >= 12.0)
-                    m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else (24.0 if sym == 'MIDCPNIFTY' else 35.0)))) or (opt_pts_gain >= 18.0)
-                else:
-                    m1_hit = (spot_pct_gain >= 0.0060) or (opt_pct_gain >= 0.15)
-                    m2_hit = (spot_pct_gain >= 0.0100) or (opt_pct_gain >= 0.25)
+                was_be_armed_prior = (sl_p >= round(buy_p * 1.03, 2))
+                was_profit_locked_prior = (sl_p >= round(buy_p * 1.12, 2))
+                spot_t1_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else (30.0 if sym == 'MIDCPNIFTY' else 45.0)))
 
-                if m1_hit:
-                    be_guard = round(buy_p * 1.03, 2)
-                    if sl_p < be_guard:
+                # Balanced % Milestone Trailing (Stocks) & Spread+Theta-Safe Index BE Shield:
+                if is_index_trade:
+                    m1_spot = 80.0 if sym == 'BANKNIFTY' else (34.0 if sym == 'FINNIFTY' else (22.0 if sym == 'MIDCPNIFTY' else 32.0))
+                    m2_spot = 95.0 if sym == 'BANKNIFTY' else (42.0 if sym == 'FINNIFTY' else (26.0 if sym == 'MIDCPNIFTY' else 38.0))
+                    m1_hit = (spot_pts_gain >= m1_spot) or (opt_pct_gain >= 0.14)
+                    m2_hit = (spot_pts_gain >= m2_spot) or (opt_pct_gain >= 0.24)
+                else:
+                    m1_hit = (spot_pct_gain >= 0.0080) or (opt_pct_gain >= 0.15)
+                    m2_hit = (spot_pct_gain >= 0.0110) or (opt_pct_gain >= 0.25)
+
+                # Never arm SL >= current live bid on the same cycle (prevents instant self-exit at ask/spread jitter)
+                if m1_hit and quote_valid:
+                    be_guard = round(buy_p * 1.06, 2)
+                    if sl_p < be_guard and cur_bid > round(be_guard * 1.01, 2):
                         df.at[idx, 'Trailing_SL_INR'] = be_guard
                         sl_p = be_guard
-                        print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Breakeven+Buffer Rs {be_guard:.2f}!")
+                        print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Net-Green Shield Rs {be_guard:.2f}!")
 
-                # Milestone 2 (Profit Lock): Lock +12% on option premium!
-                if m2_hit:
-                    profit_sl = round(buy_p * 1.12, 2)
-                    if sl_p < profit_sl:
+                if m2_hit and quote_valid:
+                    profit_sl = round(buy_p * 1.14, 2)
+                    if sl_p < profit_sl and cur_bid > round(profit_sl * 1.02, 2):
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         sl_p = profit_sl
-                        print(f"[MILESTONE 2 - PROFIT LOCK +12%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
+                        print(f"[MILESTONE 2 - PROFIT LOCK +14%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
 
-                # End-of-Slab Early Profit Lock (10:45-10:50 AM / 14:10-14:15 PM / 15:15+ EOD): lock +2% if trade is green
+                # End-of-Slab Early Profit Lock (10:45-10:50 AM / 14:10-14:15 PM / 15:15+ EOD): lock +4% only if live bid already exceeds +5.5%
                 now_m = now_ist.hour * 60 + now_ist.minute
                 if (645 <= now_m <= 650) or (850 <= now_m <= 855) or (now_m >= 915):
-                    if spot_pct_gain >= 0.0035 or opt_pct_gain >= 0.08:
-                        slab_guard = round(buy_p * 1.02, 2)
-                        if sl_p < slab_guard:
+                    if quote_valid and (spot_pct_gain >= 0.0045 or opt_pct_gain >= 0.08):
+                        slab_guard = round(buy_p * 1.04, 2)
+                        if sl_p < slab_guard and cur_bid > round(buy_p * 1.055, 2):
                             df.at[idx, 'Trailing_SL_INR'] = slab_guard
                             sl_p = slab_guard
                             print(f"[END-OF-SLAB EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
@@ -2174,23 +2221,26 @@ class AlphaInstitutionalSwappedScreener:
                 exit_reason = None
                 exit_price = cur_bid
 
-                spot_sl_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else (30.0 if sym == 'MIDCPNIFTY' else 45.0)))
+                spot_sl_limit = spot_t1_limit
+                stk_atr_val = self.get_stock_atr(sym) if (not is_index_trade and spot_entry > 0) else 0.0
+                stk_sl_pct = round(min(0.0135, max(0.0085, 0.45 * (stk_atr_val / max(1.0, spot_entry)))), 4) if stk_atr_val > 0.0 else 0.0085
                 is_spot_sl_hit = (
                     (spot_entry > 0 and cur_spot > 0) and
-                    ((spot_pts_gain <= -spot_sl_limit) if is_index_trade else (spot_pct_gain <= -0.0085))
+                    ((spot_pts_gain <= -spot_sl_limit) if is_index_trade else (spot_pct_gain <= -stk_sl_pct))
                 )
                 spot_adverse_confirm = (
                     (spot_entry <= 0 or cur_spot <= 0) or
-                    ((spot_pts_gain <= -(spot_sl_limit * 0.45)) if is_index_trade else (spot_pct_gain <= -0.0040)) or
+                    ((spot_pts_gain <= -(spot_sl_limit * 0.45)) if is_index_trade else (spot_pct_gain <= -(stk_sl_pct * 0.50))) or
                     (cur_bid <= round(sl_p * 0.96, 2))
                 )
+                shield_ready_for_exit = was_be_armed_prior or was_profit_locked_prior or (cur_bid < buy_p) or (sl_p < buy_p)
 
                 # 1. Target 2 Hit (Jackpot)
-                if cur_bid >= t2_p:
+                if quote_valid and cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
                     exit_price = t2_p
                 # 2. Target 1 Hit -> Lock +85% of T1 gain and exit cleanly if bid/momentum stalls at T1
-                elif cur_bid >= t1_p:
+                elif quote_valid and cur_bid >= t1_p:
                     new_sl = round(buy_p + 0.85 * (t1_p - buy_p), 2)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
@@ -2214,22 +2264,26 @@ class AlphaInstitutionalSwappedScreener:
                     if t1_cvd_flip:
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
                         exit_price = cur_bid
-                # 3. Spot-Anchored Dual Stop Loss / Trailing Shield Hit (avoids pure bid-ask spread noise shakeouts)
-                elif cur_bid <= sl_p and (sl_p >= buy_p or spot_adverse_confirm):
+                # 3. Spot-Anchored Dual Stop Loss / Trailing Shield Hit (zero same-cycle self-liquidation)
+                elif quote_valid and cur_bid <= sl_p and shield_ready_for_exit and (sl_p >= buy_p or spot_adverse_confirm):
                     if sl_p >= round(buy_p + 0.75 * (t1_p - buy_p), 2):
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
-                    elif sl_p >= round(buy_p * 1.10, 2):
+                    elif sl_p >= round(buy_p * 1.12, 2):
                         exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'
                     elif sl_p >= buy_p:
                         exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
                     else:
                         exit_reason = 'STOP_LOSS_HIT'
-                    exit_price = min(sl_p, cur_bid) if (quote_valid and cur_bid > 0.0) else sl_p
+                    exit_price = min(sl_p, cur_bid) if cur_bid > 0.0 else sl_p
                 elif is_spot_sl_hit:
                     exit_reason = 'STOP_LOSS_HIT'
-                    exit_price = cur_bid
-                # 4. VWAP-Aware Smart 15m Timeout: if spot < +0.25% & CVD flipped AND (VWAP violated OR >= 24m extended stall)
-                elif elapsed_mins >= 15 and cur_bid <= buy_p and spot_pct_gain < 0.0025:
+                    if quote_valid and cur_bid > 0.0:
+                        exit_price = cur_bid
+                    else:
+                        # Fallback delta-based loss mark when option quote bid is unavailable (never log fake zero loss!)
+                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
+                # 4. VWAP-Aware Smart 15m Timeout: indices check spot_pts_gain < 35% of T1; stocks check < +0.25%
+                elif elapsed_mins >= 15 and ((not quote_valid) or cur_bid <= buy_p) and ((spot_pts_gain < (spot_t1_limit * 0.35)) if is_index_trade else (spot_pct_gain < 0.0025)):
                     cvd_flipped_live = False
                     holding_vwap = True
                     try:

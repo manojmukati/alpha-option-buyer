@@ -381,6 +381,15 @@ def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None
                 continue
             last_p = float(s_cl.iloc[-1])
             prev_c = float(s_cl.iloc[-2]) if len(s_cl) >= 2 else last_p
+            if len(s_cl) < 2 and s == 'MIDCPNIFTY':
+                try:
+                    df_mid_15 = yf.Ticker(yf_t).history(period='5d', interval='15m', auto_adjust=False)
+                    if df_mid_15 is not None and not df_mid_15.empty:
+                        d_cls = df_mid_15.groupby(df_mid_15.index.date)['Close'].last().dropna()
+                        if len(d_cls) >= 2:
+                            prev_c = float(d_cls.iloc[-2])
+                except Exception:
+                    pass
             if last_p <= 0.0:
                 continue
             op_p = float(opens[yf_t].dropna().iloc[-1]) if (opens is not None and yf_t in opens.columns and not opens[yf_t].dropna().empty) else last_p
@@ -1164,7 +1173,7 @@ class LiveMarketDataFeed:
                 'live_chain_verified': True
             }
 
-    def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False) -> Dict[str, Any]:
+    def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0) -> Dict[str, Any]:
         """
         Fail-Closed Real Option Pricing Engine:
         - Completely zero synthetic fallbacks.
@@ -1225,29 +1234,29 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Proven 191-Day Institutional Index Option Rules with positive Risk:Reward cap
-            # Caps option SL so expensive ITM/monthly options never suffer inverted 3:1 Risk > Reward!
+            # Institutional Index Option Risk Geometry (scales fairly on monthly/high-premium contracts, positive R:R)
             if 'BANK' in sym_clean:
-                sl_pts = round(min(60.0, max(40.0, 0.14 * entry_p)), 2)
-                t1_pts = round(max(55.0, sl_pts * 1.15), 2)
-                t2_pts = round(max(100.0, sl_pts * 2.00), 2)
+                sl_pts = round(min(95.0, max(40.0, 0.16 * entry_p)), 2)
+                t1_pts = round(max(55.0, sl_pts * 1.25), 2)
+                t2_pts = round(max(100.0, sl_pts * 2.25), 2)
             elif 'FIN' in sym_clean:
-                sl_pts = round(min(32.0, max(22.0, 0.14 * entry_p)), 2)
-                t1_pts = round(max(25.0, sl_pts * 1.15), 2)
-                t2_pts = round(max(45.0, sl_pts * 2.00), 2)
+                sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
+                t1_pts = round(max(30.0, sl_pts * 1.25), 2)
+                t2_pts = round(max(55.0, sl_pts * 2.25), 2)
             elif 'MIDCP' in sym_clean:
-                sl_pts = round(min(25.0, max(16.0, 0.14 * entry_p)), 2)
-                t1_pts = round(max(18.0, sl_pts * 1.15), 2)
-                t2_pts = round(max(35.0, sl_pts * 2.00), 2)
+                sl_pts = round(min(45.0, max(18.0, 0.16 * entry_p)), 2)
+                t1_pts = round(max(22.5, sl_pts * 1.25), 2)
+                t2_pts = round(max(42.0, sl_pts * 2.25), 2)
             else:
-                sl_pts = round(min(30.0, max(22.0, 0.14 * entry_p)), 2)
-                t1_pts = round(max(22.5, sl_pts * 1.15), 2)
-                t2_pts = round(max(40.0, sl_pts * 2.00), 2)
+                sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
+                t1_pts = round(max(30.0, sl_pts * 1.25), 2)
+                t2_pts = round(max(55.0, sl_pts * 2.25), 2)
         else:
-            # Balanced % Institutional Stock Option Rules across all liquid stocks:
-            # Spot BE +0.60% | Lock +1.00% | T1 +1.35% spot | T2 +2.50% spot | SL -0.85% (~12%-22% opt)
-            raw_opt_sl = 0.50 * (0.0085 * ref_spot)
-            sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.22 * entry_p), raw_opt_sl)), 2)
+            # Balanced ATR-Calibrated Institutional Stock Option Rules (0.85% - 1.35% spot SL, 12% - 24% option risk):
+            atr_ratio = (float(daily_atr) / max(1.0, ref_spot)) if (daily_atr and float(daily_atr) > 0.0) else 0.02
+            dyn_spot_sl_pct = min(0.0135, max(0.0085, 0.45 * atr_ratio))
+            raw_opt_sl = 0.50 * (dyn_spot_sl_pct * ref_spot)
+            sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), raw_opt_sl)), 2)
             t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
             t2_pts = round(max(0.45 * entry_p, 0.50 * (0.0250 * ref_spot)), 2)
 
@@ -1318,17 +1327,19 @@ class LiveMarketDataFeed:
                             'valid': (ltp >= 2.0 and bid > 0 and ask >= bid and vol > 0)
                         }
 
-            m_after = re.search(r'(CE|PE)(\d+(?:\.\d+)?)', c_str, re.IGNORECASE)
-            m_before = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)', c_str, re.IGNORECASE)
-            if m_after and ('OPT' in c_str or '03-11' in c_str or '23-11' in c_str):
-                target_side = m_after.group(1).upper()
-                target_strike = float(m_after.group(2))
-            elif m_before:
+            m_after = re.search(r'(CE|PE)(\d+(?:\.\d+)?)$', c_str, re.IGNORECASE)
+            m_before = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)$', c_str, re.IGNORECASE)
+            if m_before:
                 target_strike = float(m_before.group(1))
                 target_side = m_before.group(2).upper()
             elif m_after:
                 target_side = m_after.group(1).upper()
                 target_strike = float(m_after.group(2))
+            else:
+                m_before_any = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)', c_str, re.IGNORECASE)
+                if m_before_any:
+                    target_strike = float(m_before_any.group(1))
+                    target_side = m_before_any.group(2).upper()
 
             if target_strike is None:
                 m_nums = re.findall(r'(\d+(?:\.\d+)?)', c_str)
