@@ -1,4 +1,5 @@
 import datetime
+import re
 import os
 import sys
 import json
@@ -128,7 +129,8 @@ class TelegramNotifier:
 
     def send_document_to_group(self, file_path, caption=""):
         """Sends journal document to official Telegram group/channel."""
-        if not self.is_configured() or not self.group_chat_id:
+        target_group = self.group_chat_ids[0] if getattr(self, 'group_chat_ids', None) else None
+        if not self.is_configured() or not target_group:
             return {"ok": False, "reason": "not_configured"}
         if not os.path.exists(file_path):
             return {"ok": False, "reason": "file_not_found"}
@@ -137,7 +139,7 @@ class TelegramNotifier:
             with open(file_path, "rb") as doc_f:
                 resp = requests.post(
                     url,
-                    data={"chat_id": self.group_chat_id, "caption": caption, "parse_mode": "HTML"},
+                    data={"chat_id": target_group, "caption": caption, "parse_mode": "HTML"},
                     files={"document": doc_f},
                     timeout=30
                 )

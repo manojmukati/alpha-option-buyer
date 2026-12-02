@@ -575,13 +575,14 @@ class LiveMarketDataFeed:
         return _resolve_yf_ticker_static(sym_clean)
 
     def get_live_asset_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Fast live asset quote retrieval from bulk NSE snapshot cache."""
+        """Fast live asset quote retrieval, upgrading lagged yf_1d bulk fallback to fresh 1m bars."""
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
         bulk = fetch_bulk_nse_snapshot()
-        if sym_clean in bulk and bulk[sym_clean].get('live_spot'):
-            return bulk[sym_clean]
-        
-        # Fallback to intraday bars close if not in bulk snapshot
+        bulk_entry = bulk.get(sym_clean) if (bulk and isinstance(bulk.get(sym_clean), dict)) else None
+        if bulk_entry and bulk_entry.get('live_spot') and bulk_entry.get('quote_source') == 'nse_live':
+            return bulk_entry
+
+        # Prefer fresh 1m-synced intraday bar close over lagged 45s yf_1d daily bar fallback
         df = self.get_live_intraday_bars(sym_clean)
         if df is not None and not df.empty:
             last_b = df.iloc[-1]
@@ -589,7 +590,9 @@ class LiveMarketDataFeed:
             o = float(df.iloc[0]['open'])
             prev_c = float(df.attrs.get('prior_close', o) or o)
             pct = round(((c - prev_c) / max(1.0, prev_c)) * 100.0, 2)
-            return {
+            vol_sum = float(df['volume'].sum()) if 'volume' in df.columns else 0.0
+            merged = dict(bulk_entry) if bulk_entry else {}
+            merged.update({
                 'symbol': sym_clean,
                 'live_spot': c,
                 'close': c,
@@ -598,10 +601,15 @@ class LiveMarketDataFeed:
                 'low': float(df['low'].min()),
                 'previous_close': prev_c,
                 'pct_change': pct,
-                'volume': float(df['volume'].sum()),
-                'turnover_cr': round((c * df['volume'].sum()) / 1e7, 2),
+                'volume': vol_sum if vol_sum > 0.0 else float(merged.get('volume', 0.0) or 0.0),
+                'turnover_cr': round((c * vol_sum) / 1e7, 2) if vol_sum > 0.0 else float(merged.get('turnover_cr', 0.0) or 0.0),
+                'quote_source': 'yf_1m_live',
                 'is_index': sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']
-            }
+            })
+            return merged
+
+        if bulk_entry and bulk_entry.get('live_spot'):
+            return bulk_entry
         return None
 
     def get_live_intraday_bars(self, symbol: str) -> Optional[pd.DataFrame]:

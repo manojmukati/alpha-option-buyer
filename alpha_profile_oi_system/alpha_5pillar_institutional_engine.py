@@ -76,7 +76,8 @@ from modules.live_data_feed import (
     LiveMarketDataFeed,
     fetch_bulk_nse_snapshot,
     get_ist_time,
-    clean_num
+    clean_num,
+    calculate_wilder_atr
 )
 from modules.fno_universe import get_instrument_meta, determine_step_size
 from modules.telegram_notifier import TelegramNotifier
@@ -1045,7 +1046,7 @@ def evaluate_5pillar_index_engine(
     # Dynamic Market Breadth Confluence Check (Zero Hardcoded Stock Price Floors - Banking Constituents for BANKNIFTY, Top-10 for NIFTY)
     heavy_call_allow = True
     heavy_put_allow = True
-    _BANK_HEAVYWEIGHTS = {'HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'FEDERLBANK', 'IDFCFIRSTB', 'AUBANK', 'CANBK'}
+    _BANK_HEAVYWEIGHTS = {'HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'FEDERALBNK', 'IDFCFIRSTB', 'AUBANK', 'CANBK'}
     if bulk_snapshot and sym_clean in ['NIFTY', 'BANKNIFTY']:
         ranked_constituents = [
             (k, v) for k, v in bulk_snapshot.items()
@@ -1662,19 +1663,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         trading_days = sorted(list(set(nifty_df.index.date)))[-5:]
         print(f"5-Day Window: {trading_days[0]} to {trading_days[-1]} ({len(trading_days)} Trading Days)")
 
-        # Daily ATR from prior 14 sessions per symbol
+        # Daily ATR from prior 14 sessions per symbol (Wilder EMA — exact parity with Live get_stock_atr)
         atrs = {}
         for sym, df_item in asset_data.items():
             daily_ohlc = df_item.groupby(df_item.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
             if len(daily_ohlc) >= 3:
-                tr = np.maximum(
-                    daily_ohlc['high'] - daily_ohlc['low'],
-                    np.maximum(
-                        (daily_ohlc['high'] - daily_ohlc['close'].shift(1)).abs(),
-                        (daily_ohlc['low'] - daily_ohlc['close'].shift(1)).abs()
-                    )
-                )
-                atrs[sym] = round(float(tr.iloc[:-1].tail(14).mean()), 2)
+                atrs[sym] = round(calculate_wilder_atr(daily_ohlc.iloc[:-1], period=14), 2)
             else:
                 atrs[sym] = round(float(df_item['close'].iloc[-1] * (0.015 if sym in INDEX_NAMES else 0.022)), 2)
 
@@ -1715,13 +1709,15 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), 0.50 * dyn_sl_pct * spot_price)), 2)
                     t1_pts = round(max(0.22 * entry_p, 0.50 * 0.0135 * spot_price), 2)
                     t2_pts = round(max(0.45 * entry_p, 0.50 * 0.0250 * spot_price), 2)
+                sl_val = round(max(0.5, entry_p - sl_pts), 2)
                 return {
                     'is_live_chain_verified': True,
                     'is_liquid': True,
                     'oi_score': float(oi_res.get('score', 12.0)),
                     'entry_price': entry_p,
                     'entry_premium': entry_p,
-                    'stop_loss': round(max(0.5, entry_p - sl_pts), 2),
+                    'sl_price': sl_val,
+                    'stop_loss': sl_val,
                     'target_1': round(entry_p + t1_pts, 2),
                     'target_2': round(entry_p + t2_pts, 2),
                     'contract': f"{sym_c} {int(oi_res.get('atm_strike', spot_price))} {'CE' if direction == 'CALL' else 'PE'}",
@@ -1841,10 +1837,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                                 a_idx_count += 1
 
                 # Evaluate Stocks strictly Data-First (25m+ minimum runway before slab close so stocks aren't killed by SLOT_END_CLOSE)
+                # Score-rank all passing candidates on this bar before picking (exact parity with Live run_screener)
                 if cur_stk_count < MAX_STOCKS_PER_SLAB and is_in_stock_fresh_signal_window(curr_t):
+                    bar_stk_candidates = []
                     for ssym in stock_syms:
-                        if cur_stk_count >= MAX_STOCKS_PER_SLAB:
-                            break
                         if ssym in cur_slab_traded or ssym not in asset_data:
                             continue
                         sdf = asset_data[ssym]
@@ -1861,14 +1857,19 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             live_spot_override=float(today_bars['close'].iloc[-1])
                         )
                         if sig and sig.get('passed', False):
-                            tr = ActiveOptionTrade(sig, curr_t, lot_map)
-                            active_positions.append(tr)
-                            cur_slab_traded.add(ssym)
-                            if is_m_fresh:
-                                m_stk_count += 1
-                            else:
-                                a_stk_count += 1
-                            cur_stk_count += 1
+                            bar_stk_candidates.append((ssym, sig))
+                    bar_stk_candidates.sort(key=lambda item: float(item[1].get('score', 0.0)), reverse=True)
+                    for ssym, sig in bar_stk_candidates:
+                        if cur_stk_count >= MAX_STOCKS_PER_SLAB:
+                            break
+                        tr = ActiveOptionTrade(sig, curr_t, lot_map)
+                        active_positions.append(tr)
+                        cur_slab_traded.add(ssym)
+                        if is_m_fresh:
+                            m_stk_count += 1
+                        else:
+                            a_stk_count += 1
+                        cur_stk_count += 1
 
         # Compile summaries
         summaries = [tr.get_summary(tr.signal_time.strftime('%Y-%m-%d')) for tr in all_closed_trades]

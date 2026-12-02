@@ -2173,6 +2173,8 @@ class AlphaInstitutionalSwappedScreener:
                 t2_p = float(row['Target_Price_INR'])
                 sig_epoch = float(row.get('Signal_Timestamp_Epoch', now_epoch))
                 elapsed_mins = max(1, int((now_epoch - sig_epoch) / 60.0))
+                # Parity with Backtest ActiveOptionTrade: 15m/24m timeout starts AFTER the 4m entry delay buffer
+                entry_elapsed_mins = max(0, int((now_epoch - (sig_epoch + 240.0)) / 60.0))
 
                 quote = self.data_feed.get_option_quote(sym, contract_identifier=contract)
                 raw_bid = float(quote.get('bid', 0.0) or 0.0) if quote else 0.0
@@ -2298,8 +2300,8 @@ class AlphaInstitutionalSwappedScreener:
                     else:
                         # Fallback delta-based loss mark when option quote bid is unavailable (never log fake zero loss!)
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                # 4. VWAP-Aware Smart 15m Timeout: indices check spot_pts_gain < 35% of T1; stocks check < +0.25%
-                elif elapsed_mins >= 15 and ((not quote_valid) or cur_bid <= buy_p) and ((spot_pts_gain < (spot_t1_limit * 0.35)) if is_index_trade else (spot_pct_gain < 0.0025)):
+                # 4. VWAP-Aware Smart 15m Timeout (after 4m Entry): indices check spot_pts_gain < 35% of T1; stocks check < +0.25%
+                elif entry_elapsed_mins >= 15 and ((not quote_valid) or cur_bid <= buy_p) and ((spot_pts_gain < (spot_t1_limit * 0.35)) if is_index_trade else (spot_pct_gain < 0.0025)):
                     cvd_flipped_live = False
                     holding_vwap = True
                     try:
@@ -2311,14 +2313,15 @@ class AlphaInstitutionalSwappedScreener:
                             clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
                             w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
                             slope_val = float((clv_a * w_a).sum())
-                            cvd_flipped_live = (slope_val < 0.0) if is_call else (slope_val > 0.0)
+                            eval_bvc_last = float(clv_a.iloc[-1] * w_a.iloc[-1])
+                            cvd_flipped_live = (slope_val < 0.0 and eval_bvc_last < 0.0) if is_call else (slope_val > 0.0 and eval_bvc_last > 0.0)
                             cur_vwap = float(df_sym_live['vwap'].iloc[-2]) if 'vwap' in df_sym_live.columns else 0.0
                             chk_spot = cur_spot if cur_spot > 0 else float(df_sym_live['close'].iloc[-2])
                             if cur_vwap > 0 and chk_spot > 0:
                                 holding_vwap = (chk_spot >= cur_vwap * 0.999) if is_call else (chk_spot <= cur_vwap * 1.001)
                     except Exception:
                         cvd_flipped_live = False
-                    if cvd_flipped_live and ((not holding_vwap) or elapsed_mins >= 24):
+                    if cvd_flipped_live and ((not holding_vwap) or entry_elapsed_mins >= 24):
                         exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
@@ -2448,6 +2451,9 @@ def check_github_actions_concurrency_guard() -> bool:
         cur_id = int(github_run_id)
         api_url = "https://api.github.com/repos/manojmukati/alpha-option-buyer/actions/runs?status=in_progress"
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'AlphaTrading-ConcurrencyGuard'}
+        gh_token = os.environ.get('GITHUB_TOKEN')
+        if gh_token:
+            headers['Authorization'] = f'Bearer {gh_token}'
         resp = requests.get(api_url, headers=headers, timeout=5)
         if resp.status_code == 200:
             runs = resp.json().get('workflow_runs', [])

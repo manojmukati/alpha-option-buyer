@@ -3139,6 +3139,9 @@ def check_github_actions_concurrency_guard() -> bool:
         cur_id = int(github_run_id)
         api_url = "https://api.github.com/repos/manojmukati/alpha-option-buyer/actions/runs?status=in_progress"
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'AlphaTrading-ConcurrencyGuard'}
+        gh_token = os.environ.get('GITHUB_TOKEN')
+        if gh_token:
+            headers['Authorization'] = f'Bearer {gh_token}'
         resp = requests.get(api_url, headers=headers, timeout=5)
         if resp.status_code == 200:
             runs = resp.json().get('workflow_runs', [])
