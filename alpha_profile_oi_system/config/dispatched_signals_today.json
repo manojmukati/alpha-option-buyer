@@ -1,23 +1,6 @@
 {
-  "date": "2026-12-01",
-  "dispatched": {
-    "dispatched_2026-12-01_morning_KALYANKJIL": 1796097761.9088469,
-    "KALYANKJIL": 1796097761.9088478,
-    "slab_stocks_2026-12-01_morning": [
-      "KALYANKJIL",
-      "BSE",
-      "AXISBANK"
-    ],
-    "dispatched_2026-12-01_morning_BSE": 1796097878.2981527,
-    "BSE": 1796097878.2981546,
-    "dispatched_2026-12-01_morning_AXISBANK": 1796098195.7070978,
-    "AXISBANK": 1796098195.7070992,
-    "dispatched_2026-12-01_morning_FINNIFTY": 1796099135.8590255,
-    "FINNIFTY": 1796099135.8590271,
-    "slab_indices_2026-12-01_morning": [
-      "FINNIFTY"
-    ]
-  },
+  "date": "2026-12-02",
+  "dispatched": {},
   "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:42 PM IST"
+  "eod_dispatched_time": "03:35:43 PM IST"
 }
