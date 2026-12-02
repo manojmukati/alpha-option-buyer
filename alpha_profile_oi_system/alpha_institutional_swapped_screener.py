@@ -761,7 +761,8 @@ def verify_authoritative_bhavcopy_oi(
     ambush_min_chg = 10000.0 if is_index else 300.0
     min_wall_oi = 40000.0 if is_index else 1000.0
     static_wall_oi = 50000.0 if is_index else 2000.0
-    immediate_target_dist = 110.0 if (is_index and sym == 'BANKNIFTY') else (45.0 if is_index else max(15.0, spot * 0.0135))
+    default_target_dist = 110.0 if (is_index and sym == 'BANKNIFTY') else (50.0 if (is_index and sym == 'FINNIFTY') else (30.0 if (is_index and sym == 'MIDCPNIFTY') else (45.0 if is_index else max(15.0, spot * 0.0135))))
+    immediate_target_dist = abs(float(target_price) - spot) if (target_price is not None and abs(float(target_price) - spot) > 0.0) else default_target_dist
 
     if direction == 'CALL':
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4) if lower_4 else 0.0
@@ -929,6 +930,10 @@ class ActiveOptionTrade:
                 self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 25.0, 6.0, 38.0, 20.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 50.0, 50.0, 90.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 25.0, 25.0, 45.0
+            elif self.sym == 'MIDCPNIFTY':
+                self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 18.0, 4.0, 24.0, 12.0
+                self.spot_sl, self.spot_t1, self.spot_t2 = 30.0, 30.0, 55.0
+                self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 16.0, 18.0, 35.0
             else:
                 self.spot_be, self.spot_be_lock, self.spot_lock_trig, self.spot_lock_floor = 25.0, 5.0, 35.0, 18.0
                 self.spot_sl, self.spot_t1, self.spot_t2 = 45.0, 45.0, 80.0
@@ -1283,16 +1288,27 @@ class AlphaInstitutionalSwappedScreener:
         # Smart Quota Recovery: quick timeout/SL exits (Net_PnL_INR <= 0) free their stock slot up to 5 total attempts
         if raw_count >= 5:
             return MAX_STOCKS_PER_SLAB
-        if os.path.exists(PAPER_JOURNAL_CSV):
+        journal_csv = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
+        if os.path.exists(journal_csv):
             try:
-                jdf = pd.read_csv(PAPER_JOURNAL_CSV)
-                today_j = jdf[(jdf['Date'].astype(str) == today_str) & (jdf['Symbol'].isin(syms))]
+                jdf = pd.read_csv(journal_csv)
+                sym_col = 'Stock_Index' if 'Stock_Index' in jdf.columns else 'Symbol'
+                journal_date_str = ist_now.strftime('%d-%b-%Y')
+                today_j = jdf[
+                    jdf['Date'].astype(str).isin([journal_date_str, today_str]) &
+                    jdf[sym_col].astype(str).isin(syms)
+                ]
                 if not today_j.empty:
-                    active_or_win = today_j[
-                        (today_j['Status'].astype(str).isin(['OPEN', 'SIGNAL_GENERATED_OPEN'])) |
-                        (pd.to_numeric(today_j['Net_PnL_INR'], errors='coerce').fillna(0.0) > 0.0)
-                    ]
-                    return min(raw_count, len(active_or_win))
+                    reclaimed = 0
+                    for s_name in syms:
+                        s_rows = today_j[today_j[sym_col].astype(str) == s_name]
+                        if s_rows.empty:
+                            continue
+                        is_open = s_rows['Status'].astype(str).isin(['OPEN', 'SIGNAL_GENERATED_OPEN']).any()
+                        has_win = (pd.to_numeric(s_rows['Net_PnL_INR'], errors='coerce').fillna(0.0) > 0.0).any()
+                        if not is_open and not has_win:
+                            reclaimed += 1
+                    return max(0, raw_count - reclaimed)
             except Exception:
                 pass
         return raw_count
@@ -2099,7 +2115,9 @@ class AlphaInstitutionalSwappedScreener:
                 elapsed_mins = max(1, int((now_epoch - sig_epoch) / 60.0))
 
                 quote = self.data_feed.get_option_quote(sym, contract_identifier=contract)
-                cur_bid = float(quote.get('bid', buy_p)) if quote else buy_p
+                raw_bid = float(quote.get('bid', 0.0) or 0.0) if quote else 0.0
+                quote_valid = bool(quote and raw_bid > 0.0 and quote.get('valid', True))
+                cur_bid = raw_bid if quote_valid else (float(quote.get('ltp', buy_p) or buy_p) if (quote and force_slab_close) else buy_p)
 
                 # Fetch live spot price for spot-based milestone trailing
                 asset_q = self.data_feed.get_live_asset_quote(sym)
@@ -2120,8 +2138,8 @@ class AlphaInstitutionalSwappedScreener:
                 # Balanced % Milestone Trailing (Stocks) & 191-Day Index BE Shield:
                 # Milestone 1 (Breakeven Shield): +0.60% Stock / +60 pts BN / +25 pts NIFTY-FN OR +15% opt:
                 if is_index_trade:
-                    m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else 25.0)) or (opt_pts_gain >= 12.0)
-                    m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else 35.0))) or (opt_pts_gain >= 18.0)
+                    m1_hit = (spot_pts_gain >= (60.0 if sym == 'BANKNIFTY' else (18.0 if sym == 'MIDCPNIFTY' else 25.0))) or (opt_pts_gain >= 12.0)
+                    m2_hit = (spot_pts_gain >= (85.0 if sym == 'BANKNIFTY' else (38.0 if sym == 'FINNIFTY' else (24.0 if sym == 'MIDCPNIFTY' else 35.0)))) or (opt_pts_gain >= 18.0)
                 else:
                     m1_hit = (spot_pct_gain >= 0.0060) or (opt_pct_gain >= 0.15)
                     m2_hit = (spot_pct_gain >= 0.0100) or (opt_pct_gain >= 0.25)
@@ -2154,7 +2172,7 @@ class AlphaInstitutionalSwappedScreener:
                 exit_reason = None
                 exit_price = cur_bid
 
-                spot_sl_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else 45.0))
+                spot_sl_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else (30.0 if sym == 'MIDCPNIFTY' else 45.0)))
                 is_spot_sl_hit = (
                     (spot_entry > 0 and cur_spot > 0) and
                     ((spot_pts_gain <= -spot_sl_limit) if is_index_trade else (spot_pct_gain <= -0.0085))
@@ -2204,7 +2222,7 @@ class AlphaInstitutionalSwappedScreener:
                         exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
                     else:
                         exit_reason = 'STOP_LOSS_HIT'
-                    exit_price = sl_p
+                    exit_price = min(sl_p, cur_bid) if (quote_valid and cur_bid > 0.0) else sl_p
                 elif is_spot_sl_hit:
                     exit_reason = 'STOP_LOSS_HIT'
                     exit_price = cur_bid

@@ -302,8 +302,8 @@ def _resolve_yf_ticker_static(sym_clean: str) -> str:
         'NIFTY BANK': '^NSEBANK',
         'FINNIFTY': 'NIFTY_FIN_SERVICE.NS',
         'NIFTY_FIN_SERVICE': 'NIFTY_FIN_SERVICE.NS',
-        'MIDCPNIFTY': '^NSEMDCP50',
-        'NIFTY_MID_SELECT': '^NSEMDCP50',
+        'MIDCPNIFTY': 'NIFTY_MID_SELECT.NS',
+        'NIFTY_MID_SELECT': 'NIFTY_MID_SELECT.NS',
         'NIFTYNXT50': '^NSMIDCP'
     }
     return yf_map.get(sym_clean, f"{sym_clean}.NS")
@@ -536,6 +536,13 @@ class LiveMarketDataFeed:
         try:
             t = yf.Ticker(yf_sym)
             df_d = t.history(period='1mo', interval='1d', auto_adjust=False)
+            if df_d is None or len(df_d) < 5:
+                # Some index tickers (e.g. NIFTY_MID_SELECT.NS) return incomplete daily bars on yfinance; aggregate completed 15m sessions cleanly.
+                df_15m = t.history(period='1mo', interval='15m', auto_adjust=False)
+                if df_15m is not None and not df_15m.empty:
+                    df_15m.columns = [c.lower() for c in df_15m.columns]
+                    df_d = df_15m.groupby(df_15m.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'}).dropna()
+                    df_d.index = pd.to_datetime(df_d.index)
             if df_d is not None and len(df_d) >= 5:
                 df_d.columns = [c.lower() for c in df_d.columns]
                 last_d_date = str(df_d.index[-1].date()) if hasattr(df_d.index, 'date') else ''
@@ -902,6 +909,12 @@ class LiveMarketDataFeed:
         ambush_min_chg = 10000.0 if is_index else 300.0
         ambush_min_chg_shares = 250000.0 if is_index else (300.0 * meta_lot)
         strike_step = sorted_strikes[1] - sorted_strikes[0] if len(sorted_strikes) > 1 else 50.0
+        default_runway = (110.0 if 'BANK' in sym_clean else (50.0 if 'FIN' in sym_clean else (30.0 if 'MIDCP' in sym_clean else 45.0))) if is_index else max(15.0, ref_spot * 0.0135)
+        runway_dist = abs(float(target_price) - ref_spot) if (target_price is not None and abs(float(target_price) - ref_spot) > 0.0) else default_runway
+        wall_upper = [s for s in upper_4 if (s - ref_spot) <= (runway_dist + 0.5 * strike_step)] or upper_4[:1]
+        wall_lower = [s for s in lower_4 if (ref_spot - s) <= (runway_dist + 0.5 * strike_step)] or lower_4[-1:]
+        norm_static_ce = max(static_wall_oi, 1.80 * float(avg_ce_oi)) if float(avg_ce_oi) > 0.0 else static_wall_oi
+        norm_static_pe = max(static_wall_oi, 1.80 * float(avg_pe_oi)) if float(avg_pe_oi) > 0.0 else static_wall_oi
 
         if direction.upper() == 'CALL':
             # Check 1: Lower 4 Strikes Institutional Floor (-4 to -1)
@@ -916,21 +929,18 @@ class LiveMarketDataFeed:
             if not is_buying_squeeze and (tot_upper_ce_chg >= ambush_min_chg or tot_upper_ce_chg >= ambush_min_chg_shares) and tot_upper_ce_chg > 2.0 * max(50.0, tot_lower_pe_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_OTM_CALL_WRITING_AMBUSH'}
 
-            # Check 3: Active Call Resistance Wall (+1 to +4 strikes runway)
-            # Evaluates full +-4 strike runway to ensure institutional target is unblocked
+            # Check 3: Active & Runway-Scoped Call Resistance Wall (only strikes inside target_price runway, normalized by avg OI)
             call_wall_detected = False
             wall_strike_hit = None
-            for s in upper_4:
+            for s in wall_upper:
                 s_ce = strike_data[s]['ce_oi']
                 s_pe = strike_data[s]['pe_oi']
                 s_ce_chg = strike_data[s]['ce_chg_oi']
                 s_pe_chg = strike_data[s]['pe_chg_oi']
                 s_ce_vol = strike_data[s].get('ce_vol', 0)
                 
-                # Active OR Static Resistance Wall in the +1 to +4 runway:
-                # Blocks both fresh call writing walls AND massive pre-existing static walls even when chg_oi <= 0
                 is_massive_static_wall = (
-                    (s_ce >= static_wall_oi or s_ce >= static_wall_oi_shares)
+                    (s_ce >= norm_static_ce or s_ce >= static_wall_oi_shares)
                     and (s_ce > 1.50 * max(50.0, s_pe))
                     and (s_ce_chg > -0.05 * s_ce)
                     and (s_ce_vol < 2.0 * s_ce)
@@ -1043,21 +1053,18 @@ class LiveMarketDataFeed:
             if not is_buying_squeeze and (tot_lower_pe_chg >= ambush_min_chg or tot_lower_pe_chg >= ambush_min_chg_shares) and tot_lower_pe_chg > 2.0 * max(50.0, tot_upper_ce_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_OTM_PUT_WRITING_AMBUSH'}
 
-            # Check 3: Active Put Support Wall (-1 to -4 strikes runway)
-            # Evaluates full +-4 strike runway to ensure institutional target is unblocked
+            # Check 3: Active & Runway-Scoped Put Support Wall (only strikes inside target_price runway, normalized by avg OI)
             put_wall_detected = False
             wall_strike_hit = None
-            for s in lower_4:
+            for s in wall_lower:
                 s_pe = strike_data[s]['pe_oi']
                 s_ce = strike_data[s]['ce_oi']
                 s_pe_chg = strike_data[s]['pe_chg_oi']
                 s_ce_chg = strike_data[s]['ce_chg_oi']
                 s_pe_vol = strike_data[s].get('pe_vol', 0)
                 
-                # Active OR Static Support Wall in the -1 to -4 runway:
-                # Blocks both fresh put writing floors AND massive pre-existing static put walls even when chg_oi <= 0
                 is_massive_static_wall = (
-                    (s_pe >= static_wall_oi or s_pe >= static_wall_oi_shares)
+                    (s_pe >= norm_static_pe or s_pe >= static_wall_oi_shares)
                     and (s_pe > 1.50 * max(50.0, s_ce))
                     and (s_pe_chg > -0.05 * s_pe)
                     and (s_pe_vol < 2.0 * s_pe)
@@ -1267,6 +1274,7 @@ class LiveMarketDataFeed:
             'target_1': opt_t1,
             'target_2': opt_t2,
             'oi_score': float(oi_res.get('score', 12.0)),
+            'atm_info': atm_info,
             'is_liquid': True,
             'is_live_chain_verified': True
         }
@@ -1291,8 +1299,8 @@ class LiveMarketDataFeed:
                     side_dict = item.get(s)
                     if side_dict and side_dict.get('identifier') == c_str:
                         ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
-                        bid = float(side_dict.get('buyPrice1', 0.0) or ltp)
-                        ask = float(side_dict.get('sellPrice1', 0.0) or ltp)
+                        bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
+                        ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
                         vol = int(side_dict.get('totalTradedVolume', 0) or 0)
                         return {
                             'contract': side_dict.get('identifier', c_str),
@@ -1341,8 +1349,8 @@ class LiveMarketDataFeed:
 
             if match:
                 ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
-                bid = float(side_dict.get('buyPrice1', 0.0) or ltp)
-                ask = float(side_dict.get('sellPrice1', 0.0) or ltp)
+                bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
+                ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
                 vol = int(side_dict.get('totalTradedVolume', 0) or 0)
                 return {
                     'contract': side_dict.get('identifier', contract_identifier or f"{sym_clean}_{int(target_strike or 0)}_{target_side}"),
