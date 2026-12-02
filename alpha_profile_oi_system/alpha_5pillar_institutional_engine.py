@@ -466,10 +466,11 @@ def evaluate_5pillar_stock_engine(
     else:
         rvol_3bar = real_rvol
 
-    # Time-aware RVOL Gate: Pre-09:42 >= 3.0x; Midday >= 2.0x; Afternoon >= 1.75x; Post-13:55 late-slab velocity >= 2.75x
+    # Time-aware RVOL Gate: Pre-09:42 >= 3.0x; Midday >= 2.0x; Afternoon >= 1.75x; Final 15m before slab closure (10:35+ / 13:55+) >= 2.75x
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_rvol_req = 3.0 if eval_mins < 582 else (2.75 if eval_mins >= 835 else (1.75 if eval_mins >= 795 else 2.0))
+    is_late_slab_window = (635 <= eval_mins <= 650) or (eval_mins >= 835)
+    min_rvol_req = 3.0 if eval_mins < 582 else (2.75 if is_late_slab_window else (1.75 if eval_mins >= 795 else 2.0))
     min_rvol_3bar = 1.35 if eval_mins >= 795 else 1.50
     if real_rvol < min_rvol_req or rvol_3bar < min_rvol_3bar:
         return None
@@ -479,21 +480,23 @@ def evaluate_5pillar_stock_engine(
     if atr_pct < 1.80:
         return None
 
-    # Fail-Closed Direction Selection & Relative Alpha + Two-Tier RS Institutional Decoupling in Gate 1
+    # Fail-Closed Direction Selection & Relative Alpha + Three-Tier RS Institutional Decoupling in Gate 1
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
-    if eval_mins >= 835 and abs(rel_alpha_pct) < 2.50:
-        return None  # Late afternoon (13:55+) requires explosive relative alpha so trades finish before 14:15 close
+    if is_late_slab_window and abs(rel_alpha_pct) < 2.50:
+        return None  # Final 15m before slab end (10:35+ / 13:55+) requires explosive relative alpha to reach T1 before boundary close
 
     is_rs_leader_call = (
         (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75) or
-        (real_rvol >= 1.85 and rel_alpha_pct >= 4.00 and nifty_pct >= -0.50)
+        (real_rvol >= 1.85 and rel_alpha_pct >= 4.00 and nifty_pct >= -0.50) or
+        (real_rvol >= 3.00 and rel_alpha_pct >= 4.50 and pct_day_open >= 2.00 and nifty_pct >= -1.50)
     )
     is_rs_leader_put = (
         (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75) or
-        (real_rvol >= 1.85 and rel_alpha_pct <= -4.00 and nifty_pct <= 0.50)
+        (real_rvol >= 1.85 and rel_alpha_pct <= -4.00 and nifty_pct <= 0.50) or
+        (real_rvol >= 3.00 and rel_alpha_pct <= -4.50 and pct_day_open <= -2.00 and nifty_pct <= 1.50)
     )
 
     if target_direction:
@@ -1320,6 +1323,11 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_prof = compute_volume_profile(df_nifty, daily_atr=150.0, is_index=True)
                 n_cvd = compute_real_session_cvd(df_nifty, is_index=True)
                 n_close = float(df_nifty.iloc[-2]['close'])
+                nse_n = fetch_bulk_nse_snapshot(force_refresh=False).get('NIFTY', {})
+                if isinstance(nse_n, dict) and float(nse_n.get('live_spot', 0.0) or 0.0) > 0.0:
+                    n_close = float(nse_n['live_spot'])
+                    if float(nse_n.get('previous_close', 0.0) or 0.0) > 0.0:
+                        n_prior_c = float(nse_n['previous_close'])
                 n_vwap = float(n_prof.get('vwap', n_close))
                 return build_nifty_macro_regime(n_open, n_close, n_vwap, n_cvd, rng_15m, base_regime=base_regime, n_prior_close=n_prior_c)
             else:

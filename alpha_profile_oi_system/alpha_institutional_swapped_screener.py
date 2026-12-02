@@ -1108,11 +1108,13 @@ class ActiveOptionTrade:
         daily_theta_pct = 0.08 if self.is_idx else 0.035
         theta_per_min = (self.opt_entry_premium * daily_theta_pct) / 375.0
         theta_decay_pts = round(theta_per_min * holding_mins, 2)
+        spread_slip_pts = round(min(3.5, max(0.10, self.opt_entry_premium * (0.012 if self.is_idx else 0.020))), 2)
+        iv_crush_pts = round(min(2.0, self.opt_entry_premium * 0.015), 2) if "TIMEOUT" in (self.exit_reason or "") else 0.0
 
         if "SL_HIT" in (self.exit_reason or ""):
-            opt_pts = -self.opt_sl_pts
+            opt_pts = round(-(self.opt_sl_pts + (spread_slip_pts * 0.50)), 2)
         else:
-            opt_pts = round(gross_opt_pts - theta_decay_pts, 2)
+            opt_pts = round(gross_opt_pts - theta_decay_pts - spread_slip_pts - iv_crush_pts, 2)
 
         opt_exit_premium = max(0.50, round(self.opt_entry_premium + opt_pts, 2))
         gross_pnl = round(opt_pts * self.lot_size, 2)
