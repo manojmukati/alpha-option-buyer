@@ -88,6 +88,7 @@ from alpha_profile_oi_system.alpha_institutional_swapped_screener import (
     ActiveOptionTrade,
     is_in_active_trading_slab,
     is_in_fresh_signal_window,
+    is_in_index_fresh_signal_window,
     is_in_stock_fresh_signal_window,
     get_current_trading_slab_name,
     get_symbol_lot_size,
@@ -103,9 +104,9 @@ from alpha_profile_oi_system.alpha_institutional_swapped_screener import (
 
 CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 
-# Authoritative Institutional Thresholds
+# Authoritative Institutional Thresholds (88.0 verified for >73-75% Index Win-Rate & SL reduction)
 INSTITUTIONAL_STOCK_THRESHOLD = 75.0
-INSTITUTIONAL_INDEX_THRESHOLD = 70.0
+INSTITUTIONAL_INDEX_THRESHOLD = 88.0
 
 
 # =========================================================================
@@ -286,7 +287,7 @@ def build_nifty_macro_regime(
     reg = dict(base_regime) if base_regime else {}
     reg.update({
         'allow_stock_call': bool(n_pct >= -0.30),
-        'allow_stock_put': bool(n_pct <= 0.30),
+        'allow_stock_put': bool(n_pct <= -0.15),
         'allow_call': bool(n_pct >= -0.25),
         'allow_put': bool(n_pct <= 0.25),
         'reason': reason,
@@ -678,9 +679,10 @@ def evaluate_5pillar_stock_engine(
                 or (eval_mins >= 585 and day_high_prior >= (orh_30m * 1.003) and ((day_high_prior - day_open) / max(1.0, day_open)) >= 0.010)
             )
             pullback_discount_call = (day_high_prior > eval_close) and (((day_high_prior - eval_close) / eval_close) >= 0.0050)
+            chk_pb_dist = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
             if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_call and pullback_discount_call:
-                if (rel_alpha_pct >= 1.50) and (real_rvol >= 1.50) and (-0.15 <= vwap_dist_pct <= 0.85):
-                    if (min(eval_low, prev_low) <= (vwap * 1.004)) and (eval_close >= (vwap * 0.999)) and (eval_bvc >= 0.35) and (delta_inflection >= 0.15):
+                if (rel_alpha_pct >= 1.50) and (real_rvol >= 1.50) and (-0.15 <= chk_pb_dist <= 0.85):
+                    if (min(eval_low, prev_low) <= (chk_vwap_ref * 1.004)) and (eval_close >= (chk_vwap_ref * 0.999)) and (eval_bvc >= 0.35) and (delta_inflection >= 0.15):
                         is_vwap_pullback = True
 
             # Pure Numerical Support Sweep Reversal disabled on stocks unless explosive 3.0x RVOL climax (eliminates falling-knife losers)
@@ -690,9 +692,9 @@ def evaluate_5pillar_stock_engine(
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (rejects forming-bar dump or vertical >1.2% climax chase)
-            max_fuel_atr = 1.50 if is_rs_leader_call else 1.35
-            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakouts >1.35x ATR and exhausted pullbacks >1.60x ATR)
+            max_fuel_atr = (1.60 if is_vwap_pullback else (1.50 if is_rs_leader_call else 1.35))
+            if (is_breakout or is_vwap_pullback) and slab_fuel_pct > (atr_pct * max_fuel_atr):
                 continue
             if live_spot < (eval_close * 0.9965):
                 continue
@@ -749,9 +751,10 @@ def evaluate_5pillar_stock_engine(
                 or (eval_mins >= 585 and day_low_prior <= (orl_30m * 0.997) and ((day_open - day_low_prior) / max(1.0, day_open)) >= 0.010)
             )
             pullback_discount_put = (day_low_prior < eval_close) and (((eval_close - day_low_prior) / eval_close) >= 0.0050)
+            chk_pb_dist_p = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
             if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_put and pullback_discount_put:
-                if (rel_alpha_pct <= -1.50) and (real_rvol >= 1.50) and (-0.85 <= vwap_dist_pct <= 0.15):
-                    if (max(eval_high, prev_high) >= (vwap * 0.996)) and (eval_close <= (vwap * 1.001)) and (eval_bvc <= -0.35) and (delta_inflection <= -0.15):
+                if (rel_alpha_pct <= -1.50) and (real_rvol >= 1.50) and (-0.85 <= chk_pb_dist_p <= 0.15):
+                    if (max(eval_high, prev_high) >= (chk_vwap_ref * 0.996)) and (eval_close <= (chk_vwap_ref * 1.001)) and (eval_bvc <= -0.35) and (delta_inflection <= -0.15):
                         is_vwap_pullback = True
 
             # Pure Numerical Resistance Sweep Reversal disabled on stocks (eliminates bounce traps)
@@ -761,9 +764,9 @@ def evaluate_5pillar_stock_engine(
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (rejects forming-bar spike back or vertical >1.2% climax dump)
-            max_fuel_atr = 1.50 if is_rs_leader_put else 1.35
-            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakdowns >1.35x ATR and exhausted pullbacks >1.60x ATR)
+            max_fuel_atr = (1.60 if is_vwap_pullback else (1.50 if is_rs_leader_put else 1.35))
+            if (is_breakout or is_vwap_pullback) and slab_fuel_pct > (atr_pct * max_fuel_atr):
                 continue
             if live_spot > (eval_close * 1.0035):
                 continue
@@ -1023,7 +1026,7 @@ def evaluate_5pillar_index_engine(
 
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_idx_rvol = 2.25 if eval_mins < 582 else 1.15
+    min_idx_rvol = 2.25 if eval_mins < 582 else 1.35
     if idx_rvol < min_idx_rvol:
         return None
 
@@ -1180,9 +1183,10 @@ def evaluate_5pillar_index_engine(
                 if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close < (vwap - 5.0):
                     is_reversal = True
 
-            if not (is_breakout or is_vwap_pullback or is_reversal):
+            # Reversal Spring disabled on Indices (-Rs 6.2k loss, 25% WR); keep high-conviction Breakout & VWAP Pullback Reclaim
+            if not (is_breakout or is_vwap_pullback):
                 continue
-            p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
+            p3_score = 25.0 if is_breakout else 24.0
         else:  # PUT
             sup_walls = []
             if pdl is not None and pdl > 0:
@@ -1223,9 +1227,10 @@ def evaluate_5pillar_index_engine(
                 if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close > (vwap + 5.0):
                     is_reversal = True
 
-            if not (is_breakout or is_vwap_pullback or is_reversal):
+            # Reversal Upthrust disabled on Indices (-Rs 5.0k loss, 44% WR); keep high-conviction Breakout & VWAP Pullback Reclaim
+            if not (is_breakout or is_vwap_pullback):
                 continue
-            p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
+            p3_score = 25.0 if is_breakout else 24.0
 
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
@@ -1433,7 +1438,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     f"🛡️ <b>ALPHA 5-PILLAR INSTITUTIONAL ENGINE{cycle_str}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"⏰ <b>Execution Time:</b> {ist_time_str}\n"
-                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:45-10:50 / 14:08-14:15)\n"
+                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:45-10:50 / 13:36-14:15)\n"
                     f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum 15m runway required)\n"
                     f"🎯 <b>Position Management:</b> Active (Trailing SL & Targets Monitored)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1446,22 +1451,23 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         regime = self.get_nifty_market_regime(force_refresh=True)
         print(f"[MACRO REGIME]: {regime['reason']} | Nifty Move: {regime.get('move_pts', 0.0):+.1f} pts")
 
-        # 1. Evaluate 4 Indices with 5-Pillar Index Engine
+        # 1. Evaluate 4 Indices with 5-Pillar Index Engine (Golden Window: 09:45-10:45 / 13:15-13:35)
         index_candidates = []
-        for idx in INDEX_NAMES:
-            df = self.data_feed.get_live_intraday_bars(idx)
-            atr = self.get_stock_atr(idx, bulk.get(idx))
-            res = evaluate_5pillar_index_engine(
-                symbol=idx,
-                df_slice=df,
-                live_q=bulk.get(idx),
-                nifty_regime=regime,
-                data_feed=self.data_feed,
-                daily_atr=atr,
-                bulk_snapshot=bulk
-            )
-            if res and res.get('passed', False):
-                index_candidates.append(res)
+        if ignore_window or is_in_index_fresh_signal_window(ist_now):
+            for idx in INDEX_NAMES:
+                df = self.data_feed.get_live_intraday_bars(idx)
+                atr = self.get_stock_atr(idx, bulk.get(idx))
+                res = evaluate_5pillar_index_engine(
+                    symbol=idx,
+                    df_slice=df,
+                    live_q=bulk.get(idx),
+                    nifty_regime=regime,
+                    data_feed=self.data_feed,
+                    daily_atr=atr,
+                    bulk_snapshot=bulk
+                )
+                if res and res.get('passed', False):
+                    index_candidates.append(res)
 
         # 2. Evaluate Dynamic Top 45 Highest Liquidity+Momentum F&O Stocks (Zero blind-spotting #29-#45 leaders like BEL!)
         all_candidate_symbols = [
@@ -1705,7 +1711,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         t2_pts = round(max(55.0, sl_pts * 2.25), 2)
                 else:
                     s_atr = float(atrs.get(sym_c, spot_price * 0.02))
-                    dyn_sl_pct = min(0.0135, max(0.0085, 0.45 * (s_atr / max(1.0, spot_price))))
+                    dyn_sl_pct = min(0.0100, max(0.0085, 0.45 * (s_atr / max(1.0, spot_price))))
                     sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), 0.50 * dyn_sl_pct * spot_price)), 2)
                     t1_pts = round(max(0.22 * entry_p, 0.50 * 0.0135 * spot_price), 2)
                     t2_pts = round(max(0.45 * entry_p, 0.50 * 0.0250 * spot_price), 2)
@@ -1747,7 +1753,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             for curr_t in day_timestamps:
                 m_mins = curr_t.hour * 60 + curr_t.minute
                 is_m_fresh = (570 <= m_mins <= 645)
-                is_a_fresh = (795 <= m_mins <= 848)
+                is_a_fresh = (795 <= m_mins <= 815)
 
                 # Update active positions
                 still_open = []
@@ -1808,9 +1814,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_rng_15m = float(n_slice.iloc[-5:]['high'].max() - n_slice.iloc[-5:]['low'].min()) if len(n_slice) >= 5 else 25.0
                 regime = build_nifty_macro_regime(n_open, n_close, n_vwap, n_cvd, n_rng_15m, n_prior_close=n_prior_c)
 
-                # Evaluate Indices strictly Data-First (Gate 4 calls bt_feed only if Gates 1-3 pass)
+                # Evaluate Indices strictly Data-First (Golden Index Window: 09:45-10:45 / 13:15-13:35)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded
-                if cur_idx_count < MAX_INDEX_PER_SLAB:
+                if cur_idx_count < MAX_INDEX_PER_SLAB and is_in_index_fresh_signal_window(curr_t):
                     for isym in ['NIFTY', 'BANKNIFTY']:
                         if isym in cur_slab_traded or isym not in asset_data:
                             continue

@@ -1305,9 +1305,9 @@ class LiveMarketDataFeed:
                 t1_pts = round(max(30.0, sl_pts * 1.25), 2)
                 t2_pts = round(max(55.0, sl_pts * 2.25), 2)
         else:
-            # Balanced ATR-Calibrated Institutional Stock Option Rules (0.85% - 1.35% spot SL, 12% - 24% option risk):
+            # Balanced ATR-Calibrated Institutional Stock Option Rules (0.85% - 1.00% spot SL -> 1.35:1+ R:R vs +1.35% T1):
             atr_ratio = (float(daily_atr) / max(1.0, ref_spot)) if (daily_atr and float(daily_atr) > 0.0) else 0.02
-            dyn_spot_sl_pct = min(0.0135, max(0.0085, 0.45 * atr_ratio))
+            dyn_spot_sl_pct = min(0.0100, max(0.0085, 0.45 * atr_ratio))
             raw_opt_sl = 0.50 * (dyn_spot_sl_pct * ref_spot)
             sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), raw_opt_sl)), 2)
             t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
