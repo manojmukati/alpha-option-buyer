@@ -75,6 +75,7 @@ for p in [CURRENT_DIR, PROJECT_ROOT]:
 from modules.live_data_feed import (
     LiveMarketDataFeed,
     fetch_bulk_nse_snapshot,
+    fetch_batch_intraday_15m_turnover,
     get_ist_time,
     clean_num,
     calculate_wilder_atr
@@ -1049,8 +1050,11 @@ def evaluate_5pillar_index_engine(
                 heavy_put_allow = False
 
     is_bn = (sym_clean == 'BANKNIFTY')
-    allow_call = (nifty_regime.get('allow_call', False) or is_bn) and heavy_call_allow
-    allow_put = (nifty_regime.get('allow_put', False) or is_bn) and heavy_put_allow
+    nifty_pct_val = nifty_regime.get('nifty_pct')
+    bn_call_ok = is_bn and (nifty_pct_val is None or float(nifty_pct_val) >= -1.00) and heavy_call_allow
+    bn_put_ok = is_bn and (nifty_pct_val is None or float(nifty_pct_val) <= 1.00) and heavy_put_allow
+    allow_call = (nifty_regime.get('allow_call', False) or bn_call_ok) and heavy_call_allow
+    allow_put = (nifty_regime.get('allow_put', False) or bn_put_ok) and heavy_put_allow
     if not is_bn and (nifty_regime.get('allow_call') is None and nifty_regime.get('allow_put') is None):
         return None
 
@@ -1227,7 +1231,22 @@ def evaluate_5pillar_index_engine(
         if is_straddle_pinning_chop(opt.get('atm_info', {}), 2000.0):
             continue
 
-        p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
+        # Real Stock-Constituent Flow + Live NSE Index Futures (FUTIDX) Confluence (Live Guard)
+        fut_bonus = 0.0
+        if opt_override is None and (not getattr(data_feed, 'is_backtest', False)) and isinstance(data_feed, LiveMarketDataFeed):
+            const_3bar = float(df_slice['const_delta'].iloc[-4:-1].sum()) if ('const_delta' in df_slice.columns and len(df_slice) >= 4) else 0.0
+            fut_flow = data_feed.fetch_index_futures_flow(sym_clean)
+            if fut_flow:
+                f_chg = float(fut_flow.get('fut_pchange', 0.0) or 0.0)
+                f_oi_chg = float(fut_flow.get('fut_chg_oi', 0.0) or 0.0)
+                if direction == 'CALL' and f_chg <= -0.15 and f_oi_chg > 0.0 and const_3bar < 0.0:
+                    continue
+                if direction == 'PUT' and f_chg >= 0.15 and f_oi_chg > 0.0 and const_3bar > 0.0:
+                    continue
+                if (direction == 'CALL' and f_chg > 0.05 and const_3bar > 0.0) or (direction == 'PUT' and f_chg < -0.05 and const_3bar < 0.0):
+                    fut_bonus = 1.5
+
+        p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35 + fut_bonus)), 2)
 
         # ---------------------------------------------------------------------
         # GATE 5 (CANDLE STRICTLY LAST!): INDEX MOMENTUM IMPULSE & ADVERSE GUARD
@@ -1329,6 +1348,33 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             handler.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] [5PILLAR_ENGINE] %(message)s'))
             self.logger.addHandler(handler)
         self.logger.setLevel(logging.INFO)
+
+    def get_dynamic_top_liquid_stocks(self, all_raw_symbols: List[str], top_n: int = 45) -> List[str]:
+        """
+        Real Intraday Last-15m Cash Turnover + Live Intraday Momentum Ranking (replaces yf_1d daily fallback).
+        Falls back to base daily selection only pre-market when intraday 1m bars have not opened.
+        """
+        now = time.time()
+        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 180.0):
+            return self._dynamic_top_stocks[:top_n]
+        try:
+            t15_map, pct_map = fetch_batch_intraday_15m_turnover(all_raw_symbols)
+            if len(t15_map) >= min(20, max(5, top_n // 2)):
+                def _intraday_liq_key(s: str) -> float:
+                    su = s.upper().replace('.NS', '').replace('^', '').strip()
+                    t_val = float(t15_map.get(su, 0.0) or 0.0)
+                    move_mag = abs(float(pct_map.get(su, 0.0) or 0.0))
+                    return t_val * (1.0 + min(2.5, move_mag * 0.40))
+
+                sorted_syms = sorted(all_raw_symbols, key=_intraday_liq_key, reverse=True)
+                top_stocks = sorted_syms[:top_n]
+                self._dynamic_top_stocks = top_stocks
+                self._dynamic_top_stocks_ts = now
+                print(f"[INTRADAY 15M LIQUIDITY SELECTION]: Selected Top {len(top_stocks)} F&O stocks from real 1m turnover+momentum.")
+                return top_stocks
+        except Exception as e:
+            self.logger.warning(f"Intraday 15m liquidity selection fallback: {e}")
+        return super().get_dynamic_top_liquid_stocks(all_raw_symbols, top_n=top_n)
 
     def get_nifty_market_regime(self, force_refresh: bool = False) -> Dict[str, Any]:
         """

@@ -61,6 +61,14 @@ NSE_INDICES_URL = "https://www.nseindia.com/api/allIndices"
 NSE_MARKET_STATUS_URL = "https://www.nseindia.com/api/marketStatus"
 NSE_OC_INFO_URL = "https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol}"
 NSE_OC_DATA_URL = "https://www.nseindia.com/api/option-chain-v3?type={type}&symbol={symbol}&expiry={expiry}"
+NSE_FUT_DATA_URL = "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolDerivativesData&symbol={symbol}"
+
+_INDEX_CONSTITUENTS: Dict[str, List[str]] = {
+    'NIFTY': ['HDFCBANK', 'ICICIBANK', 'RELIANCE', 'INFY', 'TCS', 'BHARTIARTL', 'SBIN', 'LT'],
+    'BANKNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK'],
+    'FINNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'BAJFINANCE', 'AXISBANK', 'KOTAKBANK'],
+    'MIDCPNIFTY': ['COFORGE', 'PERSISTENT', 'INDHOTEL', 'CUMMINSIND', 'POLYCAB', 'FEDERALBNK'],
+}
 
 REALISTIC_USER_AGENTS = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
@@ -365,6 +373,59 @@ def fetch_batch_stock_turnover(all_raw_symbols: List[str]) -> Dict[str, float]:
     return t_map
 
 
+def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Computes REAL intraday last-15m Cash Turnover (sum(Close * Volume) over recent 15m 1m bars)
+    and intraday % move from open across F&O stocks in one batch call (Zero Akamai risk).
+    Returns (turnover_15m_map, intraday_pct_map).
+    """
+    yf_to_sym = {}
+    for s in all_raw_symbols:
+        su = str(s).strip().upper().replace('.NS', '').replace('^', '')
+        if not su or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
+            continue
+        yf_to_sym[f"{su}.NS"] = su
+    if not yf_to_sym:
+        return {}, {}
+
+    t15_map: Dict[str, float] = {}
+    pct_map: Dict[str, float] = {}
+    try:
+        df_1m = yf.download(list(yf_to_sym.keys()), period='1d', interval='1m', progress=False, threads=True)
+        if df_1m is None or df_1m.empty:
+            return {}, {}
+        closes = df_1m['Close'] if 'Close' in df_1m.columns else None
+        opens = df_1m['Open'] if 'Open' in df_1m.columns else None
+        vols = df_1m['Volume'] if 'Volume' in df_1m.columns else None
+        if closes is None or vols is None:
+            return {}, {}
+        if isinstance(closes, pd.Series):
+            closes = closes.to_frame(name=list(yf_to_sym.keys())[0])
+        if isinstance(vols, pd.Series):
+            vols = vols.to_frame(name=list(yf_to_sym.keys())[0])
+        if isinstance(opens, pd.Series):
+            opens = opens.to_frame(name=list(yf_to_sym.keys())[0])
+        for yf_t, clean_sym in yf_to_sym.items():
+            if yf_t not in closes.columns or yf_t not in vols.columns:
+                continue
+            c_s = closes[yf_t].dropna()
+            v_s = vols[yf_t].reindex(c_s.index).fillna(0.0)
+            if len(c_s) < 3:
+                continue
+            last15_c = c_s.tail(15)
+            last15_v = v_s.tail(15)
+            t15_val = float((last15_c * last15_v).sum())
+            if not np.isnan(t15_val) and t15_val > 0.0:
+                t15_map[clean_sym] = t15_val
+            if opens is not None and yf_t in opens.columns:
+                o_s = opens[yf_t].dropna()
+                if not o_s.empty and float(o_s.iloc[0]) > 0.0:
+                    pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - float(o_s.iloc[0])) / float(o_s.iloc[0])) * 100.0, 2)
+    except Exception as e:
+        logger.warning(f"[INTRADAY 15M TURNOVER WARNING]: {e}")
+    return t15_map, pct_map
+
+
 def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None:
     """Populates live_spot, previous_close, pct_change, and turnover cleanly via batch yf.download (Zero Akamai risk)."""
     missing_syms = [
@@ -528,6 +589,8 @@ class LiveMarketDataFeed:
         self._intraday_ts: Dict[str, float] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
         self._last_oc_fetch: Dict[str, float] = {}
+        self._fut_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_fut_fetch: Dict[str, float] = {}
         self._expiry_cache: Dict[str, List[str]] = {}
         self._atr_cache: Dict[str, float] = self._load_wilder_atr_cache()
         self._live_atr_cache: Dict[str, float] = {}
@@ -727,6 +790,12 @@ class LiveMarketDataFeed:
             df_today['bar_delta_ratio'] = clv_3m.round(4)
             if is_spot_index:
                 df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
+                # Populate real constituent stock volume & signed cash flow for spot indices (indices have 0 spot volume)
+                c_vols, c_deltas = self._compute_index_constituent_3m_flow(sym_clean, df_today.index)
+                if c_vols is not None and float(c_vols.sum()) > 0.0:
+                    df_today['volume'] = c_vols.values
+                    df_today['const_delta'] = c_deltas.values
+                    df_today['const_cvd'] = df_today['const_delta'].cumsum().round(2)
             else:
                 df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
@@ -788,6 +857,90 @@ class LiveMarketDataFeed:
         except Exception:
             return None
 
+    def _compute_index_constituent_3m_flow(self, sym_clean: str, target_index: pd.DatetimeIndex) -> Tuple[Optional[pd.Series], Optional[pd.Series]]:
+        """
+        Fetches real 1m bars for the underlying Index heavyweight constituent stocks
+        to supply genuine traded volume and rupee-weighted CLV delta aligned to 3m bars.
+        Zero Akamai impact (batch yfinance).
+        """
+        constituents = _INDEX_CONSTITUENTS.get(sym_clean)
+        if not constituents or target_index is None or len(target_index) == 0:
+            return None, None
+        try:
+            yf_syms = [f"{s}.NS" for s in constituents]
+            df_c = yf.download(yf_syms, period='1d', interval='1m', progress=False, threads=True)
+            if df_c is None or df_c.empty:
+                return None, None
+            if df_c.index.tz is not None:
+                df_c.index = df_c.index.tz_convert('Asia/Kolkata')
+            else:
+                ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+                df_c.index = df_c.index.tz_localize(ist_tz)
+            tot_v = pd.Series(0.0, index=target_index)
+            tot_d = pd.Series(0.0, index=target_index)
+            for ys in yf_syms:
+                try:
+                    hi = df_c['High'][ys] if 'High' in df_c.columns and ys in df_c['High'].columns else None
+                    lo = df_c['Low'][ys] if 'Low' in df_c.columns and ys in df_c['Low'].columns else None
+                    cl = df_c['Close'][ys] if 'Close' in df_c.columns and ys in df_c['Close'].columns else None
+                    vo = df_c['Volume'][ys] if 'Volume' in df_c.columns and ys in df_c['Volume'].columns else None
+                    if hi is None or lo is None or cl is None or vo is None:
+                        continue
+                    sub = pd.DataFrame({'high': hi, 'low': lo, 'close': cl, 'volume': vo}).dropna()
+                    if sub.empty:
+                        continue
+                    r_1 = np.maximum(0.01, sub['high'] - sub['low'])
+                    clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
+                    sub['delta'] = clv_1 * sub['close'] * sub['volume']
+                    s_3m = sub[['volume', 'delta']].resample('3min', label='left', closed='left').sum()
+                    tot_v = tot_v + s_3m['volume'].reindex(target_index).fillna(0.0)
+                    tot_d = tot_d + s_3m['delta'].reindex(target_index).fillna(0.0)
+                except Exception:
+                    continue
+            return tot_v.round(2), tot_d.round(2)
+        except Exception:
+            return None, None
+
+    def fetch_index_futures_flow(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """
+        Fetches real NSE Index Futures (FUTIDX) & Option contract volume/OI via NextApi
+        (rate-limited & 60s cached so zero Akamai flooding).
+        """
+        sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
+        now = time.time()
+        if (now - self._last_fut_fetch.get(sym_clean, 0.0) < 60.0) and (sym_clean in self._fut_cache):
+            return self._fut_cache[sym_clean]
+
+        url = NSE_FUT_DATA_URL.format(symbol=sym_clean)
+        resp = _safe_nse_fetch(url, origin_url=NSE_OC_PAGE_URL)
+        if not resp or not isinstance(resp.get('data'), list):
+            return None
+
+        futs = [r for r in resp['data'] if 'FUT' in str(r.get('instrumentType', '')).upper()]
+        opts = [r for r in resp['data'] if 'OPT' in str(r.get('instrumentType', '')).upper()]
+        if not futs:
+            return None
+
+        front = futs[0]
+        ce_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts if str(o.get('optionType', '')).upper() == 'CE')
+        pe_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts if str(o.get('optionType', '')).upper() == 'PE')
+        pkg = {
+            'symbol': sym_clean,
+            'expiry': front.get('expiryDate', ''),
+            'fut_price': clean_num(front.get('lastPrice', 0.0)),
+            'fut_pchange': clean_num(front.get('pchange', 0.0)),
+            'fut_oi': clean_num(front.get('openInterest', 0.0)),
+            'fut_chg_oi': clean_num(front.get('changeinOpenInterest', 0.0)),
+            'fut_vol': clean_num(front.get('totalTradedVolume', 0.0)),
+            'fut_turnover_cr': round(clean_num(front.get('totalTurnover', 0.0)) / 1e7, 2),
+            'opt_ce_vol': ce_vol,
+            'opt_pe_vol': pe_vol,
+            'timestamp': now,
+        }
+        self._fut_cache[sym_clean] = pkg
+        self._last_fut_fetch[sym_clean] = now
+        return pkg
+
     def fetch_live_option_chain_data(self, symbol: str) -> Optional[Dict[str, Any]]:
         """
         Fetches live NSE Option Chain with rate-limited v3 endpoints and in-memory caching.
@@ -841,6 +994,24 @@ class LiveMarketDataFeed:
 
         return None
 
+    def _eval_orderbook_pressure(self, atm_info: Dict[str, Any], direction: str) -> Dict[str, Any]:
+        """Evaluates real NSE L1/Total Order-Book depth (totalBuyQuantity vs totalSellQuantity, buyQuantity1 vs sellQuantity1)."""
+        p = 'ce_' if direction.upper() == 'CALL' else 'pe_'
+        bid_qty = float(atm_info.get(f'{p}bid_qty', 0.0) or 0.0)
+        ask_qty = float(atm_info.get(f'{p}ask_qty', 0.0) or 0.0)
+        tot_buy = float(atm_info.get(f'{p}tot_buy', 0.0) or 0.0)
+        tot_sell = float(atm_info.get(f'{p}tot_sell', 0.0) or 0.0)
+        ob_ratio = round(tot_buy / max(1.0, tot_sell), 2) if (tot_buy > 0.0 or tot_sell > 0.0) else 1.0
+        touch_ratio = round(bid_qty / max(1.0, ask_qty), 2) if (bid_qty > 0.0 or ask_qty > 0.0) else 1.0
+        sell_wall_blocked = (tot_buy > 0.0 and tot_sell > 0.0 and ob_ratio < 0.35 and ask_qty > 4.0 * max(1.0, bid_qty))
+        ob_bonus = 2.0 if (tot_buy > 0.0 and (ob_ratio >= 1.15 or touch_ratio >= 1.25)) else 0.0
+        return {
+            'bid_qty': bid_qty, 'ask_qty': ask_qty,
+            'tot_buy': tot_buy, 'tot_sell': tot_sell,
+            'ob_buy_ratio': ob_ratio, 'touch_ob_ratio': touch_ratio,
+            'sell_wall_blocked': sell_wall_blocked, 'ob_bonus': ob_bonus
+        }
+
     def get_live_dual_oi_confluence(self, symbol: str, cur_spot_or_strike: float, direction: str = 'CALL', target_price: Optional[float] = None, is_index: bool = False) -> Dict[str, Any]:
         """
         Pillar 4: Expiry-Filtered Symmetric -4 to +4 OI Engine.
@@ -888,6 +1059,10 @@ class LiveMarketDataFeed:
                         'ce_ltp': clean_num(ce.get('lastPrice', 0.0)),
                         'ce_bid': clean_num(ce.get('buyPrice1', ce.get('bidprice', 0.0))),
                         'ce_ask': clean_num(ce.get('sellPrice1', ce.get('askPrice', 0.0))),
+                        'ce_bid_qty': clean_num(ce.get('buyQuantity1', 0.0)),
+                        'ce_ask_qty': clean_num(ce.get('sellQuantity1', 0.0)),
+                        'ce_tot_buy': clean_num(ce.get('totalBuyQuantity', 0.0)),
+                        'ce_tot_sell': clean_num(ce.get('totalSellQuantity', 0.0)),
                         'ce_iv': clean_num(ce.get('impliedVolatility', 0.0)),
                         'pe_oi': clean_num(pe.get('openInterest', 0.0)),
                         'pe_chg_oi': clean_num(pe.get('changeinOpenInterest', 0.0)),
@@ -895,6 +1070,10 @@ class LiveMarketDataFeed:
                         'pe_ltp': clean_num(pe.get('lastPrice', 0.0)),
                         'pe_bid': clean_num(pe.get('buyPrice1', pe.get('bidprice', 0.0))),
                         'pe_ask': clean_num(pe.get('sellPrice1', pe.get('askPrice', 0.0))),
+                        'pe_bid_qty': clean_num(pe.get('buyQuantity1', 0.0)),
+                        'pe_ask_qty': clean_num(pe.get('sellQuantity1', 0.0)),
+                        'pe_tot_buy': clean_num(pe.get('totalBuyQuantity', 0.0)),
+                        'pe_tot_sell': clean_num(pe.get('totalSellQuantity', 0.0)),
                         'pe_iv': clean_num(pe.get('impliedVolatility', 0.0)),
                     }
 
@@ -1074,11 +1253,15 @@ class LiveMarketDataFeed:
             if not (has_support or is_monthly_trend_call or is_stock_buying_squeeze_call) or not net_call_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_OR_CALL_BUILDING_FAIL'}
 
-            # 7. Call Buyer Volume Presence
+            # 7. Call Buyer Volume Presence & Live Order-Book Pressure
             atm_ce_vol = atm_info.get('ce_vol', 0.0)
             min_vol_floor = 1000.0 if is_index else 50.0
             if atm_ce_vol < min_vol_floor and not is_gamma_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
+
+            ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL')
+            if ob_metrics['sell_wall_blocked']:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'HEAVY_ORDERBOOK_SELL_WALL_ABSORPTION'}
 
             score = 10.0
             if is_gamma_squeeze:
@@ -1088,6 +1271,7 @@ class LiveMarketDataFeed:
             score += 4.0
             if atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares:
                 score += 2.0
+            score += ob_metrics['ob_bonus']
             score = round(min(20.0, max(8.0, score)), 2)
 
             return {
@@ -1101,6 +1285,7 @@ class LiveMarketDataFeed:
                 'expiry_date': active_expiry,
                 'atm_info': atm_info,
                 'atm_ce_ltp': atm_info['ce_ltp'],
+                'ob_metrics': ob_metrics,
                 'live_chain_verified': True
             }
 
@@ -1215,11 +1400,15 @@ class LiveMarketDataFeed:
             if not (has_resistance or is_monthly_trend_put or is_stock_buying_squeeze_put) or not net_put_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_OR_PUT_BUILDING_FAIL'}
 
-            # 7. Put Buyer Volume Presence
+            # 7. Put Buyer Volume Presence & Live Order-Book Pressure
             atm_pe_vol = atm_info.get('pe_vol', 0.0)
             min_vol_floor = 1000.0 if is_index else 50.0
             if atm_pe_vol < min_vol_floor and not is_panic_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
+
+            ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT')
+            if ob_metrics['sell_wall_blocked']:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'HEAVY_ORDERBOOK_SELL_WALL_ABSORPTION'}
 
             score = 10.0
             if is_panic_squeeze:
@@ -1229,6 +1418,7 @@ class LiveMarketDataFeed:
             score += 4.0
             if atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares:
                 score += 2.0
+            score += ob_metrics['ob_bonus']
             score = round(min(20.0, max(8.0, score)), 2)
 
             return {
@@ -1242,6 +1432,7 @@ class LiveMarketDataFeed:
                 'expiry_date': active_expiry,
                 'atm_info': atm_info,
                 'atm_pe_ltp': atm_info['pe_ltp'],
+                'ob_metrics': ob_metrics,
                 'live_chain_verified': True
             }
 
@@ -1270,9 +1461,11 @@ class LiveMarketDataFeed:
         ask = float(atm_info.get('ce_ask' if opt_type == 'CE' else 'pe_ask', 0.0))
         vol = float(atm_info.get('ce_vol' if opt_type == 'CE' else 'pe_vol', 0.0))
         iv = float(atm_info.get('ce_iv' if opt_type == 'CE' else 'pe_iv', 0.0))
+        ob_m = oi_res.get('ob_metrics') or self._eval_orderbook_pressure(atm_info, direction)
 
         # Strict Fail-Closed real liquidity & pricing validation (Zero Synthetic Fallbacks)
-        if ltp < 1.0 or bid <= 0.0 or ask <= 0.0 or ask < bid:
+        has_ob_keys = ('ce_bid_qty' in atm_info or 'pe_bid_qty' in atm_info)
+        if ltp < 1.0 or bid <= 0.0 or ask <= 0.0 or ask < bid or (has_ob_keys and (ob_m['bid_qty'] <= 0.0 or ob_m['ask_qty'] <= 0.0)):
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
@@ -1355,6 +1548,11 @@ class LiveMarketDataFeed:
             'target_1': opt_t1,
             'target_2': opt_t2,
             'oi_score': float(oi_res.get('score', 12.0)),
+            'ob_buy_ratio': ob_m['ob_buy_ratio'],
+            'tot_buy_qty': ob_m['tot_buy'],
+            'tot_sell_qty': ob_m['tot_sell'],
+            'bid_qty': ob_m['bid_qty'],
+            'ask_qty': ob_m['ask_qty'],
             'atm_info': atm_info,
             'is_liquid': True,
             'is_live_chain_verified': True
