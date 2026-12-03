@@ -250,9 +250,6 @@ def verify_authoritative_bhavcopy_oi(
         tot_upper_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in upper_4) if upper_4 else 0.0
         tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0.0) for s in upper_4) if upper_4 else 0.0
 
-        if tot_lower_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg) and tot_lower_ce_chg >= ambush_min_chg:
-            return {'confluent': False, 'score': 0.0, 'reason': 'LOWER_STRIKE_CALL_WRITING_AMBUSH'}
-
         upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4) if upper_4 else 0.0
         atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
         atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
@@ -266,10 +263,7 @@ def verify_authoritative_bhavcopy_oi(
             and (tot_lower_pe_chg >= 100.0 or has_lower_call_unwind)
         )
 
-        is_buying_squeeze = (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_chg)) or is_stock_buying_squeeze_call
-        if not is_buying_squeeze and tot_upper_ce_chg >= ambush_min_chg and tot_upper_ce_chg > 2.0 * max(50.0, tot_lower_pe_chg):
-            return {'confluent': False, 'score': 0.0, 'reason': 'UPPER_OTM_CALL_WRITING_AMBUSH'}
-
+        # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4)
         immediate_upper = [s for s in upper_4 if (s - spot) <= immediate_target_dist]
         for s in immediate_upper:
             s_ce = strike_data[s]['ce_oi']
@@ -326,9 +320,6 @@ def verify_authoritative_bhavcopy_oi(
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4) if lower_4 else 0.0
         tot_lower_pe_vol = sum(strike_data[s].get('pe_vol', 0.0) for s in lower_4) if lower_4 else 0.0
 
-        if tot_upper_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg) and tot_upper_pe_chg >= ambush_min_chg:
-            return {'confluent': False, 'score': 0.0, 'reason': 'UPPER_STRIKE_PUT_WRITING_AMBUSH'}
-
         lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
         atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
         atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
@@ -342,10 +333,7 @@ def verify_authoritative_bhavcopy_oi(
             and (tot_upper_ce_chg >= 100.0 or has_upper_put_unwind)
         )
 
-        is_buying_squeeze = (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_chg)) or is_stock_buying_squeeze_put
-        if not is_buying_squeeze and tot_lower_pe_chg >= ambush_min_chg and tot_lower_pe_chg > 2.0 * max(50.0, tot_upper_ce_chg):
-            return {'confluent': False, 'score': 0.0, 'reason': 'LOWER_OTM_PUT_WRITING_AMBUSH'}
-
+        # Check 1 (OI Gate): Runway-Scoped Put Support Wall (-4 to -1)
         immediate_lower = [s for s in lower_4 if (spot - s) <= immediate_target_dist]
         for s in immediate_lower:
             s_pe = strike_data[s]['pe_oi']

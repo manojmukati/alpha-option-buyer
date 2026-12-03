@@ -318,6 +318,47 @@ def build_nifty_macro_regime(
 # =========================================================================
 # MODULE 1: DEDICATED 5-PILLAR INSTITUTIONAL STOCK ENGINE (216 F&O STOCKS)
 # =========================================================================
+def _passes_gate5_candle(
+    direction: str, eval_open: float, eval_high: float, eval_low: float, eval_close: float,
+    bar_rng: float, range_expansion: float, body_ratio: float,
+    is_breakout: bool, is_vwap_pullback: bool, min_impulse_rng: float,
+    collapse_mult: float, spike_mult: float
+) -> bool:
+    """Shared Gate 5 Candle-Last check: blocks adverse collapses and confirms solid bar impulse."""
+    if direction == 'CALL':
+        if (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * collapse_mult):
+            return False
+    else:
+        if (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * spike_mult):
+            return False
+    if is_breakout:
+        if (range_expansion < 1.25 and bar_rng < min_impulse_rng) or body_ratio < 0.50:
+            return False
+        return (eval_close > eval_open) if direction == 'CALL' else (eval_close < eval_open)
+    if is_vwap_pullback:
+        if direction == 'CALL':
+            return (eval_close >= (eval_high - 0.40 * bar_rng)) and (eval_close > eval_open)
+        return (eval_close <= (eval_low + 0.40 * bar_rng)) and (eval_close < eval_open)
+    return True
+
+
+def _is_rs_leader(direction: str, rvol: float, rel_alpha: float, pct_day_open: float, nifty_pct: float) -> bool:
+    """Clean institutional Relative-Strength leader decoupling check for Calls/Puts."""
+    if direction == 'CALL':
+        return (
+            (rvol >= 2.50 and rel_alpha >= 2.00 and nifty_pct >= -0.75) or
+            (rvol >= 1.85 and rel_alpha >= 4.00 and nifty_pct >= -0.50) or
+            (rvol >= 2.25 and rel_alpha >= 3.00 and pct_day_open >= 1.50 and nifty_pct >= -1.25) or
+            (rvol >= 3.00 and rel_alpha >= 4.50 and pct_day_open >= 2.00 and nifty_pct >= -1.50)
+        )
+    return (
+        (rvol >= 2.50 and rel_alpha <= -2.00 and nifty_pct <= 0.75) or
+        (rvol >= 1.85 and rel_alpha <= -4.00 and nifty_pct <= 0.50) or
+        (rvol >= 2.25 and rel_alpha <= -3.00 and pct_day_open <= -1.50 and nifty_pct <= 1.25) or
+        (rvol >= 3.00 and rel_alpha <= -4.50 and pct_day_open <= -2.00 and nifty_pct <= 1.50)
+    )
+
+
 def evaluate_5pillar_stock_engine(
     symbol: str,
     df_slice: pd.DataFrame,
@@ -480,15 +521,14 @@ def evaluate_5pillar_stock_engine(
     else:
         rvol_3bar = real_rvol
 
-    # Time-aware RVOL Gate: Pre-09:42 >= 3.0x; Midday >= 2.0x; Afternoon >= 1.75x; Final 15m before slab closure (10:35+ / 13:55+) >= 2.75x
-    # Pullback/Reversal setups contract volume before the trigger bar, so allow surge >= 1.50x on eval_bar to reach Gate 2/3.
+    # Time-aware RVOL Gate: Pre-09:42 >= 3.0x; Midday >= 2.0x; Afternoon >= 1.75x.
+    # Pullback setups contract volume before the trigger bar, so allow surge >= 1.50x on eval_bar to reach Gate 2/3.
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    is_late_slab_window = (635 <= eval_mins <= 650) or (eval_mins >= 835)
-    min_rvol_req = 3.0 if eval_mins < 582 else (2.75 if is_late_slab_window else (1.75 if eval_mins >= 795 else 2.0))
+    min_rvol_req = 3.0 if eval_mins < 582 else (1.75 if eval_mins >= 795 else 2.0)
     min_rvol_3bar = 1.35 if eval_mins >= 795 else 1.50
     breakout_vol_ok = (real_rvol >= min_rvol_req and rvol_3bar >= min_rvol_3bar)
-    pullback_vol_ok = (real_rvol >= 1.50 and rvol_3bar >= 0.65 and eval_mins >= 585 and not is_late_slab_window)
+    pullback_vol_ok = (real_rvol >= 1.50 and rvol_3bar >= 0.65 and eval_mins >= 585)
     if (not breakout_vol_ok) and (not pullback_vol_ok):
         return None
 
@@ -497,28 +537,16 @@ def evaluate_5pillar_stock_engine(
     if atr_pct < 2.20:
         return None
 
-    # Fail-Closed Direction Selection & Relative Alpha + Three-Tier RS Institutional Decoupling in Gate 1
+    # Fail-Closed Direction Selection & Relative Alpha + RS Leader Decoupling
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
-    if is_late_slab_window and abs(rel_alpha_pct) < 2.50:
-        return None  # Final 15m before slab end (10:35+ / 13:55+) requires explosive relative alpha to reach T1 before boundary close
     if eval_mins >= 795 and abs(rel_alpha_pct) < 2.50:
-        return None  # Afternoon stocks require strong decoupled relative alpha (>= 2.5%) to beat afternoon chop/theta
+        return None  # Afternoon requires strong decoupled relative alpha (>= 2.5%)
 
-    is_rs_leader_call = (
-        (real_rvol >= 2.50 and rel_alpha_pct >= 2.00 and nifty_pct >= -0.75) or
-        (real_rvol >= 1.85 and rel_alpha_pct >= 4.00 and nifty_pct >= -0.50) or
-        (real_rvol >= 2.25 and rel_alpha_pct >= 3.00 and pct_day_open >= 1.50 and nifty_pct >= -1.25) or
-        (real_rvol >= 3.00 and rel_alpha_pct >= 4.50 and pct_day_open >= 2.00 and nifty_pct >= -1.50)
-    )
-    is_rs_leader_put = (
-        (real_rvol >= 2.50 and rel_alpha_pct <= -2.00 and nifty_pct <= 0.75) or
-        (real_rvol >= 1.85 and rel_alpha_pct <= -4.00 and nifty_pct <= 0.50) or
-        (real_rvol >= 2.25 and rel_alpha_pct <= -3.00 and pct_day_open <= -1.50 and nifty_pct <= 1.25) or
-        (real_rvol >= 3.00 and rel_alpha_pct <= -4.50 and pct_day_open <= -2.00 and nifty_pct <= 1.50)
-    )
+    is_rs_leader_call = _is_rs_leader('CALL', real_rvol, rel_alpha_pct, pct_day_open, nifty_pct)
+    is_rs_leader_put = _is_rs_leader('PUT', real_rvol, rel_alpha_pct, pct_day_open, nifty_pct)
 
     if target_direction:
         directions_to_test = [target_direction]
@@ -831,35 +859,13 @@ def evaluate_5pillar_stock_engine(
         if direction == 'PUT' and is_absorption_bar and eval_close <= (day_low * 1.005):
             continue
 
-        # 3. Adverse Collapse Check (never buy a freefall dump or sell a vertical squeeze)
-        if direction == 'CALL':
-            is_dead_low_dump = (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * 0.995)
-            if is_dead_low_dump:
-                continue
-        else:
-            is_dead_high_spike = (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * 1.005)
-            if is_dead_high_spike:
-                continue
-
-        # 4. Candle-Last Momentum Impulse & Solid Direction Confirmation (NO TrueConsec trend blocker)
-        if is_breakout:
-            if range_expansion < 1.25 and bar_rng < (eval_close * 0.0035):
-                continue
-            if body_ratio < 0.50:
-                continue
-            if direction == 'CALL' and eval_close <= eval_open:
-                continue
-            if direction == 'PUT' and eval_close >= eval_open:
-                continue
-        elif is_reversal or is_vwap_pullback:
-            if direction == 'CALL':
-                closed_in_upper = (eval_close >= (eval_high - 0.40 * bar_rng)) and (eval_close > eval_open)
-                if not closed_in_upper:
-                    continue
-            else:
-                closed_in_lower = (eval_close <= (eval_low + 0.40 * bar_rng)) and (eval_close < eval_open)
-                if not closed_in_lower:
-                    continue
+        if not _passes_gate5_candle(
+            direction, eval_open, eval_high, eval_low, eval_close,
+            bar_rng, range_expansion, body_ratio,
+            is_breakout, is_vwap_pullback, (eval_close * 0.0035),
+            0.995, 1.005
+        ):
+            continue
 
         is_clean_impulse = (range_expansion >= 1.40 and body_ratio >= 0.65)
         p5_score = 5.0 if is_clean_impulse else (4.0 if body_ratio >= 0.60 else 3.0)
@@ -1167,22 +1173,6 @@ def evaluate_5pillar_index_engine(
                     if (eval_bvc >= 0.30) and (delta_inflection >= 0.10):
                         is_vwap_pullback = True
 
-            recent_15_low = float(comp_bars['low'].tail(15).min()) if len(comp_bars) >= 15 else day_low
-            low_swept = (
-                (comp_bars['low'].tail(3).min() <= comp_bars['low'].min() + idx_buffer) or
-                (comp_bars['low'].tail(3).min() <= day_low + 50.0) or
-                (eval_low <= day_low + 50.0) or
-                (eval_low <= val + idx_buffer) or
-                (comp_bars['low'].tail(3).min() <= recent_15_low + idx_buffer)
-            )
-            support_reclaimed_level = (eval_close >= (val * 0.998))
-            buying_absorption = (eval_bvc >= 0.25) and (delta_inflection >= 0.10 or bvc_cum_ratio >= 0.10)
-            pts_to_vwap = (vwap - eval_close) if vwap > eval_close else 0.0
-            if (not is_breakout) and (not is_vwap_pullback) and low_swept and support_reclaimed_level and buying_absorption and eval_close <= (vwap * 1.010):
-                if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close < (vwap - 5.0):
-                    is_reversal = True
-
-            # Reversal Spring disabled on Indices (-Rs 6.2k loss, 25% WR); keep high-conviction Breakout & VWAP Pullback Reclaim
             if not (is_breakout or is_vwap_pullback):
                 continue
             p3_score = 25.0 if is_breakout else 24.0
@@ -1211,22 +1201,6 @@ def evaluate_5pillar_index_engine(
                     if (eval_bvc <= -0.30) and (delta_inflection <= -0.10):
                         is_vwap_pullback = True
 
-            recent_15_high = float(comp_bars['high'].tail(15).max()) if len(comp_bars) >= 15 else day_high
-            high_swept = (
-                (comp_bars['high'].tail(3).max() >= comp_bars['high'].max() - idx_buffer) or
-                (comp_bars['high'].tail(3).max() >= day_high - 50.0) or
-                (eval_high >= day_high - 50.0) or
-                (eval_high >= vah - idx_buffer) or
-                (comp_bars['high'].tail(3).max() >= recent_15_high - idx_buffer)
-            )
-            resistance_rejected_level = (eval_close <= (vah * 1.002))
-            selling_absorption = (eval_bvc <= -0.25) and (delta_inflection <= -0.10 or bvc_cum_ratio <= -0.10)
-            pts_to_vwap = (eval_close - vwap) if eval_close > vwap else 0.0
-            if (not is_breakout) and (not is_vwap_pullback) and high_swept and resistance_rejected_level and selling_absorption and eval_close >= (vwap * 0.990):
-                if pts_to_vwap >= (min_idx_runway * 0.70) or eval_close > (vwap + 5.0):
-                    is_reversal = True
-
-            # Reversal Upthrust disabled on Indices (-Rs 5.0k loss, 44% WR); keep high-conviction Breakout & VWAP Pullback Reclaim
             if not (is_breakout or is_vwap_pullback):
                 continue
             p3_score = 25.0 if is_breakout else 24.0
@@ -1287,36 +1261,14 @@ def evaluate_5pillar_index_engine(
         idx_body_rng = abs(eval_close - eval_open)
         idx_body_ratio = round(idx_body_rng / max(0.5, bar_rng), 2)
 
-        # 1. Adverse collapse check
-        if direction == 'CALL':
-            is_dead_low_dump = (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * 0.997)
-            if is_dead_low_dump:
-                continue
-        else:
-            is_dead_high_spike = (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * 1.003)
-            if is_dead_high_spike:
-                continue
-
-        # 2. Index Momentum Impulse & Solid Candle Body Verification (NO TrueConsec trend blocker)
         min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
-        if is_breakout:
-            if idx_range_expansion < 1.25 and bar_rng < min_impulse_pts:
-                continue
-            if idx_body_ratio < 0.50:
-                continue
-            if direction == 'CALL' and eval_close <= eval_open:
-                continue
-            if direction == 'PUT' and eval_close >= eval_open:
-                continue
-        elif is_reversal or is_vwap_pullback:
-            if direction == 'CALL':
-                closed_in_upper = (eval_close >= (eval_high - 0.40 * bar_rng)) and (eval_close > eval_open)
-                if not closed_in_upper:
-                    continue
-            else:
-                closed_in_lower = (eval_close <= (eval_low + 0.40 * bar_rng)) and (eval_close < eval_open)
-                if not closed_in_lower:
-                    continue
+        if not _passes_gate5_candle(
+            direction, eval_open, eval_high, eval_low, eval_close,
+            bar_rng, idx_range_expansion, idx_body_ratio,
+            is_breakout, is_vwap_pullback, min_impulse_pts,
+            0.997, 1.003
+        ):
+            continue
 
         is_clean_idx_impulse = (idx_range_expansion >= 1.35 and idx_body_ratio >= 0.65)
         p5_score = 5.0 if is_clean_idx_impulse else (4.0 if idx_body_ratio >= 0.60 else 3.0)

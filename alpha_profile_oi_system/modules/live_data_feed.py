@@ -1160,19 +1160,9 @@ class LiveMarketDataFeed:
         norm_static_pe = max(static_wall_oi, 1.80 * float(avg_pe_oi)) if float(avg_pe_oi) > 0.0 else static_wall_oi
 
         if direction.upper() == 'CALL':
-            # Check 1: Lower 4 Strikes Institutional Floor (-4 to -1)
-            # Put writers MUST establish a floor; call writing below spot is forbidden
-            if len(lower_4) >= 2:
-                if tot_lower_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg) and (tot_lower_ce_chg >= ambush_min_chg or tot_lower_ce_chg >= ambush_min_chg_shares):
-                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_STRIKE_CALL_WRITING_AMBUSH'}
-
-            # Check 2: Upper OTM Call Ambush (+1 to +4)
             tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0) for s in upper_4)
-            is_buying_squeeze = (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_chg))
-            if not is_buying_squeeze and (tot_upper_ce_chg >= ambush_min_chg or tot_upper_ce_chg >= ambush_min_chg_shares) and tot_upper_ce_chg > 2.0 * max(50.0, tot_lower_pe_chg):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_OTM_CALL_WRITING_AMBUSH'}
 
-            # Check 3: Active & Runway-Scoped Call Resistance Wall (only strikes inside target_price runway, normalized by avg OI)
+            # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4 inside target runway)
             call_wall_detected = False
             wall_strike_hit = None
             for s in wall_upper:
@@ -1307,19 +1297,9 @@ class LiveMarketDataFeed:
             }
 
         else:  # PUT
-            # Check 1: Upper 4 Strikes Institutional Ceiling (+1 to +4)
-            # Call writers MUST establish a ceiling; put writing above spot is forbidden
-            if len(upper_4) >= 2:
-                if tot_upper_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg) and (tot_upper_pe_chg >= ambush_min_chg or tot_upper_pe_chg >= ambush_min_chg_shares):
-                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_STRIKE_PUT_WRITING_AMBUSH'}
-
-            # Check 2: Lower OTM Put Ambush (-1 to -4)
             tot_lower_pe_vol = sum(strike_data[s].get('pe_vol', 0) for s in lower_4)
-            is_buying_squeeze = (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_chg))
-            if not is_buying_squeeze and (tot_lower_pe_chg >= ambush_min_chg or tot_lower_pe_chg >= ambush_min_chg_shares) and tot_lower_pe_chg > 2.0 * max(50.0, tot_upper_ce_chg):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_OTM_PUT_WRITING_AMBUSH'}
 
-            # Check 3: Active & Runway-Scoped Put Support Wall (only strikes inside target_price runway, normalized by avg OI)
+            # Check 1 (OI Gate): Runway-Scoped Put Support Wall (-4 to -1 inside target runway)
             put_wall_detected = False
             wall_strike_hit = None
             for s in wall_lower:
