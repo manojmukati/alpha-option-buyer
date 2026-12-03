@@ -76,6 +76,7 @@ from modules.live_data_feed import (
     LiveMarketDataFeed,
     fetch_bulk_nse_snapshot,
     fetch_batch_intraday_15m_turnover,
+    get_akamai_status,
     get_ist_time,
     clean_num,
     calculate_wilder_atr
@@ -762,7 +763,7 @@ def evaluate_5pillar_stock_engine(
         if opt_override is not None:
             opt = opt_override
         elif skip_gate4:
-            opt = {'is_live_chain_verified': False, 'is_liquid': True, 'oi_score': 16.0, 'atm_info': {}}
+            opt = {'is_live_chain_verified': False, 'is_liquid': True, 'oi_score': 0.0, 'atm_info': {}, 'phase1_only': True}
         else:
             if not getattr(data_feed, 'is_backtest', False):
                 time.sleep(1.0)
@@ -791,7 +792,7 @@ def evaluate_5pillar_stock_engine(
         if is_straddle_pinning_chop(opt.get('atm_info', {}), 500.0):
             continue  # Market maker equilibrium chop trap veto
 
-        p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
+        p4_score = 0.0 if skip_gate4 else round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
 
         # ---------------------------------------------------------------------
         # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION & ADVERSE-CRASH GUARD
@@ -854,8 +855,9 @@ def evaluate_5pillar_stock_engine(
         # TOTAL 5-PILLAR INSTITUTIONAL SCORE CALCULATION
         # =====================================================================
         total_score = round(p1_score + p2_score + p3_score + p4_score + p5_score, 2)
+        min_req_score = (INSTITUTIONAL_STOCK_THRESHOLD - 21.6) if skip_gate4 else INSTITUTIONAL_STOCK_THRESHOLD
 
-        if total_score >= INSTITUTIONAL_STOCK_THRESHOLD:
+        if total_score >= min_req_score:
             setup_lbl = ("VWAP_PULLBACK_RECLAIM" if is_vwap_pullback else ("REVERSAL_SPRING" if (direction == 'CALL' and is_reversal) else ("REVERSAL_UPTHRUST" if is_reversal else "BASE_BREAKOUT")))
             return {
                 'symbol': sym_clean,
@@ -972,7 +974,7 @@ def evaluate_5pillar_index_engine(
         day_high_prior = float(df_slice.iloc[:-2]['high'].max()) if len(df_slice) > 2 else day_high
         day_low_prior = float(df_slice.iloc[:-2]['low'].min()) if len(df_slice) > 2 else day_low
 
-    pct_change = round(((live_spot - day_open) / max(1.0, day_open)) * 100.0, 2)
+    pct_change = round(((eval_close - day_open) / max(1.0, day_open)) * 100.0, 2)
 
     # Multi-Session Cash Chart Key Levels (PDH, PDL, 3-Day Swing High/Low)
     pdh = df_slice.attrs.get('pdh', None) if hasattr(df_slice, 'attrs') else None
@@ -994,19 +996,20 @@ def evaluate_5pillar_index_engine(
     # =========================================================================
     # GATE 1 (100% DATA): INDEX RANGE RVOL (TIME-AWARE) & POINT RANGE FLOOR
     # =========================================================================
-    min_idx_rng = 35.0 if sym_clean == 'BANKNIFTY' else 15.0
+    min_idx_rng = 35.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
     if bar_rng < min_idx_rng:
         return None
 
-    # Range RVOL (excluding 09:15 outlier bar)
-    comp_clean = df_slice.iloc[1:-2].tail(8) if len(df_slice) > 3 else df_slice.iloc[:-2]
+    # Range RVOL (excluding 09:15 outlier bar; 20-bar window prevents opening-spike baseline poisoning)
+    comp_clean = df_slice.iloc[1:-2].tail(20) if len(df_slice) > 3 else df_slice.iloc[:-2]
     comp_rngs = comp_clean['high'] - comp_clean['low']
-    median_rng = float(comp_rngs.median()) if len(comp_rngs) > 0 else (45.0 if sym_clean == 'BANKNIFTY' else 15.0)
-    idx_rvol = round(bar_rng / max(15.0 if sym_clean == 'BANKNIFTY' else 8.0, median_rng), 2)
+    median_rng = float(comp_rngs.median()) if len(comp_rngs) > 0 else (45.0 if sym_clean == 'BANKNIFTY' else (10.0 if sym_clean == 'MIDCPNIFTY' else 15.0))
+    idx_rvol_floor = 15.0 if sym_clean == 'BANKNIFTY' else (5.0 if sym_clean == 'MIDCPNIFTY' else 8.0)
+    idx_rvol = round(bar_rng / max(idx_rvol_floor, median_rng), 2)
 
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_idx_rvol = 2.25 if eval_mins < 582 else 1.35
+    min_idx_rvol = 2.25 if eval_mins < 582 else 1.25
     if idx_rvol < min_idx_rvol:
         return None
 
@@ -1282,7 +1285,7 @@ def evaluate_5pillar_index_engine(
                 continue
 
         # 2. Index Momentum Impulse & Solid Candle Body Verification (NO TrueConsec trend blocker)
-        min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else 15.0
+        min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
         if is_breakout:
             if idx_range_expansion < 1.25 and bar_rng < min_impulse_pts:
                 continue
@@ -1404,12 +1407,13 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_prior_c = df_nifty.attrs.get('prior_close', None)
                 closed_5 = df_nifty.iloc[:-1].tail(5) if len(df_nifty) >= 6 else df_nifty.tail(5)
                 rng_15m = float(closed_5['high'].max() - closed_5['low'].min())
-                n_prof = compute_volume_profile(df_nifty, daily_atr=150.0, is_index=True)
+                nifty_atr = self.get_stock_atr('NIFTY') or 150.0
+                n_prof = compute_volume_profile(df_nifty, daily_atr=nifty_atr, is_index=True)
                 n_cvd = compute_real_session_cvd(df_nifty, is_index=True)
+                # Use strictly closed eval bar for Live vs Backtest parity; only enrich missing prior_close from bulk snapshot
                 n_close = float(df_nifty.iloc[-2]['close'])
                 nse_n = fetch_bulk_nse_snapshot(force_refresh=False).get('NIFTY', {})
-                if isinstance(nse_n, dict) and float(nse_n.get('live_spot', 0.0) or 0.0) > 0.0:
-                    n_close = float(nse_n['live_spot'])
+                if (not n_prior_c or float(n_prior_c) <= 0.0) and isinstance(nse_n, dict):
                     if float(nse_n.get('previous_close', 0.0) or 0.0) > 0.0:
                         n_prior_c = float(nse_n['previous_close'])
                 n_vwap = float(n_prof.get('vwap', n_close))
@@ -1547,6 +1551,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 return None
 
         stock_candidates = []
+        phase1_hits = []
         if allow_stock_runway and symbols_to_scan:
             with concurrent.futures.ThreadPoolExecutor(max_workers=14) as executor:
                 phase1_hits = [r for r in executor.map(scan_stock_phase1, symbols_to_scan) if r is not None]
@@ -1614,7 +1619,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             total_slab_dispatched += 1
 
         if not verified_super_trades:
-            print("[5-PILLAR DISCOVERY]: No setups passed all 5 strict institutional data gates. Capital 100% Protected.")
+            ak_stat = get_akamai_status()
+            diag_str = f"Akamai Cooldown ({ak_stat['remaining_secs']}s remaining — NSE OC fail-closed!)" if ak_stat.get('blocked') else f"Phase-1 hits: {len(phase1_hits)} | Zero G4/Pillar confluence"
+            print(f"[5-PILLAR DISCOVERY]: No setups passed all 5 strict institutional data gates ({diag_str}). Capital 100% Protected.")
             if send_heartbeat:
                 cycle_str = f" (Cycle #{cycle_num})" if cycle_num else ""
                 heartbeat_msg = (
@@ -1623,6 +1630,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     f"⏰ <b>Execution Time:</b> {ist_time_str}\n"
                     f"📊 <b>Regime:</b> {regime['reason']} ({regime.get('move_pts', 0.0):+.1f} pts)\n"
                     f"🔍 <b>Scanned:</b> {len(INDEX_NAMES)} Indices & {len(symbols_to_scan)} Liquid Stocks\n"
+                    f"🧪 <b>Diagnostics:</b> {diag_str}\n"
                     f"🛡️ <b>Status:</b> Zero False Signals (Pillars 1-4 Gate Protected)\n"
                     f"🔒 <b>Capital:</b> 100% Protected (No FOMO / No Top Chasing)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"

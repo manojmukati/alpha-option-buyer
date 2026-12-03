@@ -64,11 +64,16 @@ NSE_OC_DATA_URL = "https://www.nseindia.com/api/option-chain-v3?type={type}&symb
 NSE_FUT_DATA_URL = "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolDerivativesData&symbol={symbol}"
 
 _INDEX_CONSTITUENTS: Dict[str, List[str]] = {
-    'NIFTY': ['HDFCBANK', 'ICICIBANK', 'RELIANCE', 'INFY', 'TCS', 'BHARTIARTL', 'SBIN', 'LT'],
-    'BANKNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK'],
-    'FINNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'BAJFINANCE', 'AXISBANK', 'KOTAKBANK'],
-    'MIDCPNIFTY': ['COFORGE', 'PERSISTENT', 'INDHOTEL', 'CUMMINSIND', 'POLYCAB', 'FEDERALBNK'],
+    'NIFTY': ['HDFCBANK', 'ICICIBANK', 'RELIANCE', 'INFY', 'TCS', 'BHARTIARTL', 'SBIN', 'LT', 'AXISBANK', 'KOTAKBANK', 'ITC', 'BAJFINANCE'],
+    'BANKNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'FEDERALBNK', 'BANKBARODA', 'PNB', 'AUBANK'],
+    'FINNIFTY': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'BAJFINANCE', 'AXISBANK', 'KOTAKBANK', 'BAJAJFINSV', 'SBILIFE', 'HDFCLIFE', 'SHRIRAMFIN'],
+    'MIDCPNIFTY': ['COFORGE', 'PERSISTENT', 'INDHOTEL', 'CUMMINSIND', 'POLYCAB', 'FEDERALBNK', 'MAXHEALTH', 'AUROPHARMA', 'MPHASIS', 'VOLTAS'],
 }
+
+def get_akamai_status() -> Dict[str, Any]:
+    """Returns live Akamai circuit-breaker cooldown status without hiding silent fail-closed blocks."""
+    rem = max(0.0, float(_AKAMAI_BACKOFF_UNTIL) - time.time())
+    return {'blocked': rem > 0.0, 'remaining_secs': round(rem, 1)}
 
 REALISTIC_USER_AGENTS = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
@@ -717,7 +722,7 @@ class LiveMarketDataFeed:
         for attempt in range(2):
             try:
                 t = yf.Ticker(ticker)
-                df_1m = t.history(period='5d', interval='1m', auto_adjust=False)
+                df_1m = t.history(period='7d', interval='1m', auto_adjust=False)
                 if df_1m is not None and not df_1m.empty and len(df_1m) >= 10:
                     break
             except Exception:
