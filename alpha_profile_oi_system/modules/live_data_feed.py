@@ -966,15 +966,20 @@ class LiveMarketDataFeed:
             if (time.time() - self._last_oc_fetch.get(sym_clean, 0.0) < 60.0) and (sym_clean in self._oc_cache):
                 return self._oc_cache[sym_clean]
 
-            # 1. Retrieve or reuse active expiry
+            # 1. Retrieve or reuse active expiry (Equities share NSE monthly expiry calendar -> saves 1 NSE call per stock)
             active_expiry = None
             expiry_dates = self._expiry_cache.get(sym_clean)
+            if (not is_idx) and (not expiry_dates) and getattr(self, '_shared_equity_expiries', None):
+                expiry_dates = self._shared_equity_expiries
+                self._expiry_cache[sym_clean] = expiry_dates
             if not expiry_dates:
                 info_url = NSE_OC_INFO_URL.format(symbol=sym_clean)
                 info_data = _safe_nse_fetch(info_url, origin_url=NSE_OC_PAGE_URL)
                 if info_data and info_data.get('expiryDates'):
                     expiry_dates = info_data['expiryDates']
                     self._expiry_cache[sym_clean] = expiry_dates
+                    if not is_idx:
+                        self._shared_equity_expiries = expiry_dates
 
             if expiry_dates:
                 active_expiry = expiry_dates[0]
@@ -1000,6 +1005,9 @@ class LiveMarketDataFeed:
                     self._oc_cache[sym_clean] = package
                     self._last_oc_fetch[sym_clean] = time.time()
                     return package
+            elif not is_idx:
+                self._expiry_cache.pop(sym_clean, None)
+                self._shared_equity_expiries = None
 
         return None
 

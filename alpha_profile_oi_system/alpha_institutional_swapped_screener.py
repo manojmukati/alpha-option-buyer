@@ -117,11 +117,11 @@ def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
 
 def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Morning-Only Stock Fresh Signal Window (09:30 AM to 10:25 AM IST, 570 to 625 mins):
-    Preserves Morning Stock Alpha (+Rs 36.9k) while cutting Afternoon Stock bleed (-Rs 18.1k).
+    Morning Institutional Stock Fresh Signal Window (09:30 AM to 10:35 AM IST, 570 to 635 mins):
+    Captures 10:25-10:35 follow-through winners (+Rs 7.4k, 53.2% WR in 60d Top-45) while leaving >=15m runway before 10:50 close.
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (570 <= tot_m <= 625)
+    return (570 <= tot_m <= 635)
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
@@ -210,16 +210,21 @@ def verify_authoritative_bhavcopy_oi(
         oi = float(row['OpnIntrst']) / lot_size
         chg_oi = float(row['ChngInOpnIntrst']) / lot_size
         vol = float(row['TtlTradgVol'])
+        cls_p = float(row.get('ClsPric', row.get('SttlmPric', 0.0)) or 0.0) if ('ClsPric' in exp_df.columns or 'SttlmPric' in exp_df.columns) else 0.0
         if stk not in strike_data:
-            strike_data[stk] = {'ce_oi': 0.0, 'ce_chg_oi': 0.0, 'ce_vol': 0.0, 'pe_oi': 0.0, 'pe_chg_oi': 0.0, 'pe_vol': 0.0}
+            strike_data[stk] = {'ce_oi': 0.0, 'ce_chg_oi': 0.0, 'ce_vol': 0.0, 'ce_ltp': 0.0, 'pe_oi': 0.0, 'pe_chg_oi': 0.0, 'pe_vol': 0.0, 'pe_ltp': 0.0}
         if opt_tp == 'CE':
             strike_data[stk]['ce_oi'] += oi
             strike_data[stk]['ce_chg_oi'] += chg_oi
             strike_data[stk]['ce_vol'] += vol
+            if cls_p > 0.0:
+                strike_data[stk]['ce_ltp'] = cls_p
         elif opt_tp == 'PE':
             strike_data[stk]['pe_oi'] += oi
             strike_data[stk]['pe_chg_oi'] += chg_oi
             strike_data[stk]['pe_vol'] += vol
+            if cls_p > 0.0:
+                strike_data[stk]['pe_ltp'] = cls_p
 
     sorted_strikes = sorted([s for s in strike_data.keys() if pd.notna(s) and s > 0])
     if len(sorted_strikes) < 5:
@@ -311,6 +316,7 @@ def verify_authoritative_bhavcopy_oi(
             'is_gamma_squeeze': is_gamma_squeeze,
             'atm_strike': atm_strike,
             'atm_info': atm_info,
+            'atm_ltp': float(atm_info.get('ce_ltp', 0.0) or 0.0),
             'expiry_date': cur_exp
         }
 
@@ -386,6 +392,7 @@ def verify_authoritative_bhavcopy_oi(
             'is_panic_squeeze': is_panic_squeeze,
             'atm_strike': atm_strike,
             'atm_info': atm_info,
+            'atm_ltp': float(atm_info.get('pe_ltp', 0.0) or 0.0),
             'expiry_date': cur_exp
         }
 

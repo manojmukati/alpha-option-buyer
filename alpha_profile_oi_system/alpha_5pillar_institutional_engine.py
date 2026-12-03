@@ -670,9 +670,9 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Two Institutional Breakout Paths (tighter chase cap + strict sustained volume; PDH-cleared RS release against Pincer Trap)
+            # Two Institutional Breakout Paths + Strict Early CALL VWAP Pullback Reclaim (fixes Late-Momentum Paradox)
             pincer_call_release = pdh_clear and is_rs_leader_call and (abs(pct_day_open) <= 3.50)
-            max_vwap_ext = min(2.60 if pincer_call_release else 2.40, max(1.75 if pincer_call_release else 1.65, round((0.75 if pincer_call_release else 0.70) * atr_pct, 2))) if is_rs_leader_call else min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
+            max_vwap_ext = min(2.00 if pincer_call_release else 1.85, max(1.75 if pincer_call_release else 1.65, round((0.75 if pincer_call_release else 0.70) * atr_pct, 2))) if is_rs_leader_call else min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
             min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
             orh_recovery_clear = (day_open < pdh_f * 0.992) and (eval_mins >= 585) and (eval_close >= (orh_30m * 1.0005)) and (((pdh_f - eval_close) / eval_close) >= min_gap_runway)
             aft_req_prev_c = (vwap_aft * 0.998) if (vwap_aft is not None and is_rs_leader_call) else ((vah_aft * 0.999) if vah_aft is not None else 0.0)
@@ -686,8 +686,21 @@ def evaluate_5pillar_stock_engine(
             if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
                 is_breakout = True
 
-            # CALL VWAP_PULLBACK_RECLAIM disabled (-Rs 6,460, 42.9% WR in 60d Top-45); Stock longs enter strictly on BASE_BREAKOUT
-            if not is_breakout:
+            wave1_proven_call = (
+                pdh_clear
+                or (day_high_prior >= pdh_f * 0.995)
+                or (eval_mins >= 585 and day_high_prior >= (orh_30m * 1.003) and ((day_high_prior - day_open) / max(1.0, day_open)) >= 0.008)
+            )
+            pullback_discount_call = (day_high_prior > eval_close) and (((day_high_prior - eval_close) / eval_close) >= 0.0035)
+            chk_pb_dist_c = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
+            vwap_prev_val = float(df_slice.iloc[-4]['vwap']) if ('vwap' in df_slice.columns and len(df_slice) >= 4 and pd.notna(df_slice.iloc[-4]['vwap'])) else vwap
+            vwap_rising = (vwap >= vwap_prev_val)
+            if (not is_breakout) and (585 <= eval_mins <= 635) and wave1_proven_call and pullback_discount_call and vwap_rising:
+                if (0.75 <= rel_alpha_pct <= 3.00) and (real_rvol >= 1.80) and (-0.15 <= chk_pb_dist_c <= 0.75):
+                    if (min(eval_low, prev_low) <= (chk_vwap_ref * 1.004)) and (eval_close >= (chk_vwap_ref * 0.999)) and (eval_bvc >= 0.40) and (delta_inflection >= 0.15) and (session_cvd > 0.0):
+                        is_vwap_pullback = True
+
+            if not (is_breakout or is_vwap_pullback):
                 continue
 
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
@@ -1757,7 +1770,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if not oi_res.get('confluent', False):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
                 sym_c = symbol.upper().strip()
-                entry_p = max(12.0, round(spot_price * 0.018, 2))
+                bhav_ltp = float(oi_res.get('atm_ltp', 0.0) or 0.0)
+                s_atr_bt = float(atrs.get(sym_c, spot_price * (0.015 if is_index else 0.022)))
+                bsm_est = round(0.40 * spot_price * (s_atr_bt / max(1.0, spot_price)) * math.sqrt(7.0), 2)
+                entry_p = round(max(12.0, bhav_ltp if bhav_ltp > 2.0 else bsm_est), 2)
                 if is_index:
                     if 'BANK' in sym_c:
                         sl_pts = round(min(95.0, max(40.0, 0.16 * entry_p)), 2)
