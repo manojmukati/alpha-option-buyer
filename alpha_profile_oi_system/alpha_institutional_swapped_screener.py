@@ -813,7 +813,20 @@ def verify_authoritative_bhavcopy_oi(
         if tot_lower_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg) and tot_lower_ce_chg >= ambush_min_chg:
             return {'confluent': False, 'score': 0.0, 'reason': 'LOWER_STRIKE_CALL_WRITING_AMBUSH'}
 
-        is_buying_squeeze = (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_chg))
+        upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4) if upper_4 else 0.0
+        atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
+        atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
+        has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
+        is_stock_buying_squeeze_call = (
+            (not is_index)
+            and (
+                (atm_ce_vol_chk >= 2.5 * max(1.0, atm_ce_oi_chk))
+                or (tot_upper_ce_vol >= 2.0 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 500.0)
+            )
+            and (tot_lower_pe_chg >= 100.0 or has_lower_call_unwind)
+        )
+
+        is_buying_squeeze = (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_chg)) or is_stock_buying_squeeze_call
         if not is_buying_squeeze and tot_upper_ce_chg >= ambush_min_chg and tot_upper_ce_chg > 2.0 * max(50.0, tot_lower_pe_chg):
             return {'confluent': False, 'score': 0.0, 'reason': 'UPPER_OTM_CALL_WRITING_AMBUSH'}
 
@@ -837,7 +850,6 @@ def verify_authoritative_bhavcopy_oi(
                 is_gamma_squeeze = True
                 break
 
-        upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4) if upper_4 else 0.0
         upper_prev_ce = max(1.0, upper_ce_oi - tot_upper_ce_chg)
         atm_prev_ce = max(1.0, float(atm_info['ce_oi']) - float(atm_info['ce_chg_oi']))
         upper_unwind_pct = (-tot_upper_ce_chg / upper_prev_ce) if tot_upper_ce_chg < 0 else 0.0
@@ -845,9 +857,9 @@ def verify_authoritative_bhavcopy_oi(
         has_unwind = ((tot_upper_ce_chg <= -min_unwind) and upper_unwind_pct >= 0.05) or ((atm_info['ce_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_gamma_squeeze
         has_support = (tot_lower_pe_chg >= min_write) or (atm_info['pe_chg_oi'] >= 0.50 * min_write)
 
-        if not has_unwind and not is_gamma_squeeze:
+        if not (has_unwind or is_gamma_squeeze or is_stock_buying_squeeze_call):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING'}
-        if not has_support:
+        if not (has_support or is_stock_buying_squeeze_call):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_WRITING'}
 
         score = 12.0
@@ -876,7 +888,20 @@ def verify_authoritative_bhavcopy_oi(
         if tot_upper_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg) and tot_upper_pe_chg >= ambush_min_chg:
             return {'confluent': False, 'score': 0.0, 'reason': 'UPPER_STRIKE_PUT_WRITING_AMBUSH'}
 
-        is_buying_squeeze = (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_chg))
+        lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
+        atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
+        atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
+        has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or float(atm_info.get('pe_chg_oi', 0.0)) < 0.0)
+        is_stock_buying_squeeze_put = (
+            (not is_index)
+            and (
+                (atm_pe_vol_chk >= 2.5 * max(1.0, atm_pe_oi_chk))
+                or (tot_lower_pe_vol >= 2.0 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 500.0)
+            )
+            and (tot_upper_ce_chg >= 100.0 or has_upper_put_unwind)
+        )
+
+        is_buying_squeeze = (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_chg)) or is_stock_buying_squeeze_put
         if not is_buying_squeeze and tot_lower_pe_chg >= ambush_min_chg and tot_lower_pe_chg > 2.0 * max(50.0, tot_upper_ce_chg):
             return {'confluent': False, 'score': 0.0, 'reason': 'LOWER_OTM_PUT_WRITING_AMBUSH'}
 
@@ -900,7 +925,6 @@ def verify_authoritative_bhavcopy_oi(
                 is_panic_squeeze = True
                 break
 
-        lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
         lower_prev_pe = max(1.0, lower_pe_oi - tot_lower_pe_chg)
         atm_prev_pe = max(1.0, float(atm_info['pe_oi']) - float(atm_info['pe_chg_oi']))
         lower_unwind_pct = (-tot_lower_pe_chg / lower_prev_pe) if tot_lower_pe_chg < 0 else 0.0
@@ -908,9 +932,9 @@ def verify_authoritative_bhavcopy_oi(
         has_unwind = ((tot_lower_pe_chg <= -min_unwind) and lower_unwind_pct >= 0.05) or ((atm_info['pe_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_panic_squeeze
         has_support = (tot_upper_ce_chg >= min_write) or (atm_info['ce_chg_oi'] >= 0.50 * min_write)
 
-        if not has_unwind and not is_panic_squeeze:
+        if not (has_unwind or is_panic_squeeze or is_stock_buying_squeeze_put):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING'}
-        if not has_support:
+        if not (has_support or is_stock_buying_squeeze_put):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_WRITING'}
 
         score = 12.0

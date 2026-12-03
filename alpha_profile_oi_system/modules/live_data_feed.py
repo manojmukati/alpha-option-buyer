@@ -788,22 +788,26 @@ class LiveMarketDataFeed:
             rng_3m = np.maximum(0.01, df_today['high'] - df_today['low'])
             clv_3m = (2.0 * df_today['close'] - (df_today['high'] + df_today['low'])) / rng_3m
             df_today['bar_delta_ratio'] = clv_3m.round(4)
+            has_real_idx_vol = False
             if is_spot_index:
-                df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
                 # Populate real constituent stock volume & signed cash flow for spot indices (indices have 0 spot volume)
                 c_vols, c_deltas = self._compute_index_constituent_3m_flow(sym_clean, df_today.index)
                 if c_vols is not None and float(c_vols.sum()) > 0.0:
+                    has_real_idx_vol = True
                     df_today['volume'] = c_vols.values
                     df_today['const_delta'] = c_deltas.values
                     df_today['const_cvd'] = df_today['const_delta'].cumsum().round(2)
+                    df_today['bvc_est_delta'] = (df_today['volume'].astype(float) * clv_3m).round(2)
+                else:
+                    df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
             else:
                 df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
             # Intraday Market Profile (VWAP, Developing Histogram POC, 70% VAH/VAL)
-            # Stocks weight by cash volume; Indices weight uniformly by True Range so live and backtest match 100%.
+            # Stocks weight by cash volume; Indices weight by real constituent volume when available, else True Range fallback.
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
-            prof_w = df_today['volume'].astype(float) if not is_spot_index else np.maximum(0.5, df_today['high'] - df_today['low'])
+            prof_w = df_today['volume'].astype(float) if (not is_spot_index or has_real_idx_vol) else np.maximum(0.5, df_today['high'] - df_today['low'])
             cum_w = prof_w.cumsum()
             cum_pw = (tp * prof_w).cumsum()
             vwap = cum_pw / np.maximum(1.0, cum_w)
@@ -824,7 +828,7 @@ class LiveMarketDataFeed:
             max_vol = -1.0
             curr_poc = avg_p
             for p_bin, vol in zip(binned, df_today['volume']):
-                v_weight = vol if not is_spot_index else 1.0
+                v_weight = float(vol) if (not is_spot_index or has_real_idx_vol) else 1.0
                 vol_bins[p_bin] = vol_bins.get(p_bin, 0.0) + v_weight
                 if vol_bins[p_bin] > max_vol:
                     max_vol = vol_bins[p_bin]
@@ -1484,6 +1488,17 @@ class LiveMarketDataFeed:
             }
         if spread_pct > 4.5:
             return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 4.5%)'}
+
+        # ATM IV Ceiling / Crush Guard: block extreme IV blowoffs or elevated IV lacking buyer OB dominance
+        if iv > 0.0:
+            max_iv_hard = 35.0 if is_index else 70.0
+            warn_iv = 26.0 if is_index else 55.0
+            if (iv > max_iv_hard) or (has_ob_keys and iv > warn_iv and float(ob_m.get('ob_buy_ratio', 1.0)) < 1.0):
+                return {
+                    'is_live_chain_verified': False,
+                    'is_liquid': False,
+                    'rejected_reason': f'HIGH_IV_CRUSH_RISK_FAIL_CLOSED (IV {iv:.1f}%)'
+                }
 
         exp_str = str(oi_res.get('expiry_date', ''))
         try:

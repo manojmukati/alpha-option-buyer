@@ -149,13 +149,20 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
     rng = np.maximum(1e-6, hi - lo)
     clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
 
-    if not is_index and 'volume' in sess_df.columns:
+    has_real_vol = ('volume' in sess_df.columns and float(np.sum(np.maximum(0.0, sess_df['volume'].astype(float).values))) > 0.0)
+    if has_real_vol:
         weights = np.maximum(0.0, sess_df['volume'].astype(float).values)
     else:
         weights = rng
 
-    # Use precomputed volume-weighted bvc_est_delta if available and valid
-    if 'bvc_est_delta' in sess_df.columns and sess_df['bvc_est_delta'].notna().all():
+    # Use precomputed volume-weighted bvc_est_delta if valid and aligned with current volume weights
+    use_precomp_bvc = ('bvc_est_delta' in sess_df.columns and sess_df['bvc_est_delta'].notna().all())
+    if use_precomp_bvc and has_real_vol and is_index:
+        # Guard against cached index frames whose bvc_est_delta was filled with range-only values while volume has constituent shares
+        bvc_raw_chk = sess_df['bvc_est_delta'].astype(float).values
+        if float(np.max(np.abs(bvc_raw_chk))) <= float(np.max(rng)) * 1.05 and float(np.max(weights)) > float(np.max(rng)) * 5.0:
+            use_precomp_bvc = False
+    if use_precomp_bvc:
         bar_deltas = sess_df['bvc_est_delta'].astype(float).values
         # Normalized flow in [-1, +1] for threshold uniformity
         norm_flow = np.where(weights > 0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), clv)
@@ -163,7 +170,7 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
         bar_deltas = clv * weights
         norm_flow = clv
 
-    if 'cvd' in sess_df.columns and sess_df['cvd'].notna().all() and not is_index:
+    if 'cvd' in sess_df.columns and sess_df['cvd'].notna().all() and (not is_index or use_precomp_bvc):
         # Anchor session CVD to start of today's session so prior-day cumulative offset doesn't bias sign
         cvd_raw = sess_df['cvd'].astype(float).values
         cvd_series = cvd_raw - cvd_raw[0] + bar_deltas[0]
@@ -232,8 +239,9 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float, is_index: b
     """
     prof_df = df_slice.iloc[:-1] if len(df_slice) >= 2 else df_slice
     tp_all = (prof_df['high'] + prof_df['low'] + prof_df['close']) / 3.0
-    if 'volume' in prof_df.columns and not is_index:
-        weights = prof_df['volume'].astype(float)
+    has_prof_vol = ('volume' in prof_df.columns and float(np.sum(np.maximum(0.0, prof_df['volume'].astype(float).values))) > 0.0)
+    if has_prof_vol:
+        weights = np.maximum(1.0, prof_df['volume'].astype(float))
     else:
         weights = np.maximum(0.5, (prof_df['high'] - prof_df['low']).astype(float))
     tot_w = float(weights.sum())
@@ -403,8 +411,8 @@ def evaluate_5pillar_stock_engine(
     prior_close_attr = df_slice.attrs.get('prior_close', None) if hasattr(df_slice, 'attrs') else None
     live_q_prev = float(live_q.get('previous_close', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
     ref_close_base = float(prior_close_attr) if (prior_close_attr is not None and float(prior_close_attr) > 0.0) else (live_q_prev if live_q_prev > 0.0 else day_open)
-    pct_day_open = round(((live_spot - day_open) / max(1.0, day_open)) * 100.0, 2)
-    pct_change = float(pct_change_override) if pct_change_override is not None else round(((live_spot - ref_close_base) / max(1.0, ref_close_base)) * 100.0, 2)
+    pct_day_open = round(((eval_close - day_open) / max(1.0, day_open)) * 100.0, 2)
+    pct_change = float(pct_change_override) if pct_change_override is not None else round(((eval_close - ref_close_base) / max(1.0, ref_close_base)) * 100.0, 2)
 
     # Opening Range High/Low (first 10 3m bars = 09:15-09:45) for Gap-Down/Inside-Day breakouts
     if hasattr(df_slice.index, 'date') and len(today_bars) >= 10:
@@ -585,7 +593,8 @@ def evaluate_5pillar_stock_engine(
         pullback_rev_flow_only = False
         pb_cvd_bypass_only = False
         if direction == 'CALL':
-            fade_open_block = (pct_change_override is None and pct_day_open < 0.20 and is_rs_leader_call is False and eval_close <= day_open)
+            pdh_reclaimed = (pdh is not None and float(pdh) > 0.0 and eval_close >= (float(pdh) * 0.9995))
+            fade_open_block = (pct_day_open < 0.20 and is_rs_leader_call is False and eval_close <= day_open and not pdh_reclaimed)
             pb_reclaim_surge_call = pullback_vol_ok and (session_cvd > 0.0) and (eval_bvc >= 0.40) and (delta_inflection >= 0.25)
             if eval_bvc < 0.15 or eval_bvc <= 0.0 or (cvd_slope3 <= 0.0 and not pb_reclaim_surge_call):
                 continue
@@ -605,7 +614,8 @@ def evaluate_5pillar_stock_engine(
                     pb_cvd_bypass_only = True
             p2_score = round(min(25.0, 6.0 + (eval_bvc * 14.0) + (max(0.0, delta_inflection) * 6.0) + (max(0.0, bvc_cum_ratio) * 10.0)), 2)
         else:  # PUT
-            bounce_open_block = (pct_change_override is None and pct_day_open > -0.20 and is_rs_leader_put is False and eval_close >= day_open)
+            pdl_reclaimed = (pdl is not None and float(pdl) > 0.0 and eval_close <= (float(pdl) * 1.0005))
+            bounce_open_block = (pct_day_open > -0.20 and is_rs_leader_put is False and eval_close >= day_open and not pdl_reclaimed)
             pb_reclaim_surge_put = pullback_vol_ok and (session_cvd < 0.0) and (eval_bvc <= -0.40) and (delta_inflection <= -0.25)
             if eval_bvc > -0.15 or eval_bvc >= 0.0 or (cvd_slope3 >= 0.0 and not pb_reclaim_surge_put):
                 continue
@@ -1542,8 +1552,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 phase1_hits = [r for r in executor.map(scan_stock_phase1, symbols_to_scan) if r is not None]
             phase1_hits.sort(key=lambda item: float(item[0].get('score', 0.0)), reverse=True)
             target_cap = rem_stk_slots if not ignore_window else MAX_STOCKS_PER_SLAB
-            for sig_p1, df_s, lq_s, atr_s in phase1_hits[:5]:
+            phase2_t0 = time.time()
+            for sig_p1, df_s, lq_s, atr_s in phase1_hits[:10]:
                 if len(stock_candidates) >= max(1, target_cap):
+                    break
+                if (time.time() - phase2_t0) > 95.0:
+                    print("[5-PILLAR PHASE-2 BUDGET]: 95s wall-clock cap reached; stopping Gate-4 scan cleanly.")
                     break
                 verified_sig = evaluate_5pillar_stock_engine(
                     symbol=sig_p1['symbol'],
