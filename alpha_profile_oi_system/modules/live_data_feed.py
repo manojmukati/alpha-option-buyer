@@ -868,7 +868,8 @@ class LiveMarketDataFeed:
             if expiry_dates and chain_items:
                 active_expiry = expiry_dates[0]
                 for item in chain_items:
-                    if item.get('expiryDate') and item.get('expiryDate') != active_expiry:
+                    item_exp = item.get('expiryDate') or item.get('expiryDates')
+                    if item_exp and item_exp != active_expiry:
                         continue
                     stk = clean_num(item.get('strikePrice', 0.0))
                     if stk <= 0:
@@ -1005,11 +1006,20 @@ class LiveMarketDataFeed:
             if call_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'CALL_RESISTANCE_WALL_AT_{int(wall_strike_hit)}'}
 
-            # Check 4: ATM Call Writer Dominance (Active call writing > put writing at ATM, unless high-volume Call trend demand + Put Floor)
+            # Check 4: ATM Call Writer Dominance (Active call writing > put writing at ATM, unless high-volume Call trend demand / stock buying squeeze + Put Floor)
             atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
             atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
             atm_call_floor = max(250.0, 0.02 * atm_ce_oi_chk) if is_index else max(150.0, 0.15 * atm_ce_oi_chk)
-            is_atm_call_demand = (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk)) and (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))
+            has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
+            is_stock_buying_squeeze_call = (
+                (not is_index)
+                and (
+                    (atm_ce_vol_chk >= 2.5 * max(1.0, atm_ce_oi_chk))
+                    or (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 500.0)
+                )
+                and (tot_lower_pe_chg >= 100.0 or has_lower_call_unwind)
+            )
+            is_atm_call_demand = ((atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk)) and (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))) or is_stock_buying_squeeze_call
             if (not is_atm_call_demand) and atm_info['ce_chg_oi'] > 1.2 * max(atm_call_floor, atm_info['pe_chg_oi']) and atm_info['ce_chg_oi'] > atm_call_floor:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'ATM_CALL_WRITER_DOMINANCE'}
 
@@ -1026,8 +1036,8 @@ class LiveMarketDataFeed:
                         is_gamma_squeeze = True
                         break
 
-            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Put-Floor Accumulation)
-            if tot_upper_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg):
+            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Put-Floor Accumulation / Stock Buying Squeeze)
+            if (not is_stock_buying_squeeze_call) and tot_upper_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
 
             # Require >= min_unwind & >= 5% unwind, OR active Monthly/Trend Accumulation (Strong Put Floor >= 1.15x Upper CE + High CE Demand Volume >= 1.5x OI)
@@ -1058,10 +1068,10 @@ class LiveMarketDataFeed:
                 or (atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares)
             )
 
-            if not (has_unwind or is_monthly_trend_call):
+            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
-            net_call_unwinding_ok = (tot_upper_ce_chg <= 0) or (net_call_oi_chg <= -min_unwind and tot_upper_ce_chg <= 0.25 * max(0.0, tot_lower_pe_chg)) or is_monthly_trend_call
-            if not (has_support or is_monthly_trend_call) or not net_call_unwinding_ok:
+            net_call_unwinding_ok = (tot_upper_ce_chg <= 0) or (net_call_oi_chg <= -min_unwind and tot_upper_ce_chg <= 0.25 * max(0.0, tot_lower_pe_chg)) or is_monthly_trend_call or is_stock_buying_squeeze_call
+            if not (has_support or is_monthly_trend_call or is_stock_buying_squeeze_call) or not net_call_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_OR_CALL_BUILDING_FAIL'}
 
             # 7. Call Buyer Volume Presence
@@ -1137,11 +1147,20 @@ class LiveMarketDataFeed:
             if put_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'PUT_SUPPORT_WALL_AT_{int(wall_strike_hit)}'}
 
-            # Check 4: ATM Put Writer Dominance (Active put writing > call writing at ATM, unless high-volume Put trend demand + Call Ceiling)
+            # Check 4: ATM Put Writer Dominance (Active put writing > call writing at ATM, unless high-volume Put trend demand / stock buying squeeze + Call Ceiling)
             atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
             atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
             atm_put_floor = max(250.0, 0.02 * atm_pe_oi_chk) if is_index else max(150.0, 0.15 * atm_pe_oi_chk)
-            is_atm_put_demand = (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk)) and (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))
+            has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or float(atm_info.get('pe_chg_oi', 0.0)) < 0.0)
+            is_stock_buying_squeeze_put = (
+                (not is_index)
+                and (
+                    (atm_pe_vol_chk >= 2.5 * max(1.0, atm_pe_oi_chk))
+                    or (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 500.0)
+                )
+                and (tot_upper_ce_chg >= 100.0 or has_upper_put_unwind)
+            )
+            is_atm_put_demand = ((atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk)) and (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))) or is_stock_buying_squeeze_put
             if (not is_atm_put_demand) and atm_info['pe_chg_oi'] > 1.2 * max(atm_put_floor, atm_info['ce_chg_oi']) and atm_info['pe_chg_oi'] > atm_put_floor:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'ATM_PUT_WRITER_DOMINANCE'}
 
@@ -1158,8 +1177,8 @@ class LiveMarketDataFeed:
                         is_panic_squeeze = True
                         break
 
-            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Call-Ceiling Accumulation)
-            if tot_lower_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg):
+            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Call-Ceiling Accumulation / Stock Buying Squeeze)
+            if (not is_stock_buying_squeeze_put) and tot_lower_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
 
             # Require >= min_unwind & >= 5% unwind, OR active Monthly/Trend Accumulation (Strong Call Ceiling >= 1.25x Lower PE + High PE Demand Volume >= 1.5x OI)
@@ -1190,10 +1209,10 @@ class LiveMarketDataFeed:
                 or (atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares)
             )
 
-            if not (has_unwind or is_monthly_trend_put):
+            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
-            net_put_unwinding_ok = (tot_lower_pe_chg <= 0) or (net_put_oi_chg <= -min_unwind and tot_lower_pe_chg <= 0.25 * max(0.0, tot_upper_ce_chg)) or is_monthly_trend_put
-            if not (has_resistance or is_monthly_trend_put) or not net_put_unwinding_ok:
+            net_put_unwinding_ok = (tot_lower_pe_chg <= 0) or (net_put_oi_chg <= -min_unwind and tot_lower_pe_chg <= 0.25 * max(0.0, tot_upper_ce_chg)) or is_monthly_trend_put or is_stock_buying_squeeze_put
+            if not (has_resistance or is_monthly_trend_put or is_stock_buying_squeeze_put) or not net_put_unwinding_ok:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_OR_PUT_BUILDING_FAIL'}
 
             # 7. Put Buyer Volume Presence

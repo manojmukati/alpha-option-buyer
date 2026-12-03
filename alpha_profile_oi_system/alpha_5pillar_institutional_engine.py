@@ -318,7 +318,8 @@ def evaluate_5pillar_stock_engine(
     live_spot_override: Optional[float] = None,
     pct_change_override: Optional[float] = None,
     opt_override: Optional[Dict[str, Any]] = None,
-    target_direction: Optional[str] = None
+    target_direction: Optional[str] = None,
+    skip_gate4: bool = False
 ) -> Optional[Dict[str, Any]]:
     """
     ========================================================================================
@@ -657,8 +658,9 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Two Institutional Breakout Paths (tighter chase cap + strict sustained volume)
-            max_vwap_ext = min(2.40, max(1.65, round(0.70 * atr_pct, 2))) if is_rs_leader_call else min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
+            # Two Institutional Breakout Paths (tighter chase cap + strict sustained volume; PDH-cleared RS release against Pincer Trap)
+            pincer_call_release = pdh_clear and is_rs_leader_call and (abs(pct_day_open) <= 3.50)
+            max_vwap_ext = min(2.60 if pincer_call_release else 2.40, max(1.75 if pincer_call_release else 1.65, round((0.75 if pincer_call_release else 0.70) * atr_pct, 2))) if is_rs_leader_call else min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
             min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
             orh_recovery_clear = (day_open < pdh_f * 0.992) and (eval_mins >= 585) and (eval_close >= (orh_30m * 1.0005)) and (((pdh_f - eval_close) / eval_close) >= min_gap_runway)
             aft_req_prev_c = (vwap_aft * 0.998) if (vwap_aft is not None and is_rs_leader_call) else ((vah_aft * 0.999) if vah_aft is not None else 0.0)
@@ -672,29 +674,16 @@ def evaluate_5pillar_stock_engine(
             if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
                 is_breakout = True
 
-            # Institutional Anti-Chase Fair-Value Pullback Reclaim (Morning/Afternoon Wave-2 VWAP Dip, including Gap-Down ORH breakouts)
-            wave1_proven_call = (
-                pdh_clear
-                or (day_high_prior >= pdh_f * 0.995)
-                or (eval_mins >= 585 and day_high_prior >= (orh_30m * 1.003) and ((day_high_prior - day_open) / max(1.0, day_open)) >= 0.010)
-            )
-            pullback_discount_call = (day_high_prior > eval_close) and (((day_high_prior - eval_close) / eval_close) >= 0.0050)
-            chk_pb_dist = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
-            if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_call and pullback_discount_call:
-                if (rel_alpha_pct >= 1.50) and (real_rvol >= 1.50) and (-0.15 <= chk_pb_dist <= 0.85):
-                    if (min(eval_low, prev_low) <= (chk_vwap_ref * 1.004)) and (eval_close >= (chk_vwap_ref * 0.999)) and (eval_bvc >= 0.35) and (delta_inflection >= 0.15):
-                        is_vwap_pullback = True
-
-            # Pure Numerical Support Sweep Reversal disabled on stocks unless explosive 3.0x RVOL climax (eliminates falling-knife losers)
-            if not (is_breakout or is_vwap_pullback):
+            # CALL VWAP_PULLBACK_RECLAIM disabled (-Rs 6,460, 42.9% WR in 60d Top-45); Stock longs enter strictly on BASE_BREAKOUT
+            if not is_breakout:
                 continue
 
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakouts >1.35x ATR and exhausted pullbacks >1.60x ATR)
-            max_fuel_atr = (1.60 if is_vwap_pullback else (1.50 if is_rs_leader_call else 1.35))
-            if (is_breakout or is_vwap_pullback) and slab_fuel_pct > (atr_pct * max_fuel_atr):
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakouts >1.35x ATR; permits 1.55x only on PDH-cleared RS leaders)
+            max_fuel_atr = (1.55 if pincer_call_release else (1.50 if is_rs_leader_call else 1.35))
+            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
                 continue
             if live_spot < (eval_close * 0.9965):
                 continue
@@ -729,22 +718,7 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Two Institutional Breakdown Paths (tighter chase cap + strict sustained volume)
-            min_vwap_ext = -min(2.40, max(1.65, round(0.70 * atr_pct, 2))) if is_rs_leader_put else -min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
-            min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
-            orl_breakdown_clear = (day_open > pdl_f * 1.008) and (eval_mins >= 585) and (eval_close <= (orl_30m * 0.9995)) and (((eval_close - pdl_f) / eval_close) >= min_gap_runway)
-            aft_req_prev_p = (vwap_aft * 1.002) if (vwap_aft is not None and is_rs_leader_put) else ((val_aft * 1.001) if val_aft is not None else 0.0)
-            aft_put_breakdown_ok = (
-                vwap_aft_dist_pct is not None and val_aft is not None and
-                real_rvol >= 2.00 and (-1.80 <= vwap_aft_dist_pct <= -0.25) and
-                (eval_close <= val_aft) and (prev_close <= aft_req_prev_p)
-            )
-            val_accepted = (eval_close < vwap) if eval_mins < 582 else (((eval_close <= (val * 1.001)) and (prev_close <= (val * 1.001))) or aft_put_breakdown_ok)
-            vwap_band_ok = (min_vwap_ext <= vwap_dist_pct <= -0.25) or aft_put_breakdown_ok
-            if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and val_accepted and eval_close <= (poc * 1.002) and (pdl_clear or orl_breakdown_clear):
-                is_breakout = True
-
-            # Institutional Anti-Chase Fair-Value Pullback Reject (Wave-2 VWAP Rally Reject, including Gap-Up ORL breakdowns)
+            # PUT BASE_BREAKOUT disabled on stocks (31.6% WR, -Rs 31,818 in 60d Top-45); Stock shorts enter strictly via VWAP_PULLBACK_RECLAIM (83.3% WR)
             wave1_proven_put = (
                 pdl_clear
                 or (day_low_prior <= pdl_f * 1.005)
@@ -752,28 +726,21 @@ def evaluate_5pillar_stock_engine(
             )
             pullback_discount_put = (day_low_prior < eval_close) and (((eval_close - day_low_prior) / eval_close) >= 0.0050)
             chk_pb_dist_p = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
-            if (not is_breakout) and (585 <= eval_mins < 835) and wave1_proven_put and pullback_discount_put:
+            if (585 <= eval_mins < 835) and wave1_proven_put and pullback_discount_put:
                 if (rel_alpha_pct <= -1.50) and (real_rvol >= 1.50) and (-0.85 <= chk_pb_dist_p <= 0.15):
                     if (max(eval_high, prev_high) >= (chk_vwap_ref * 0.996)) and (eval_close <= (chk_vwap_ref * 1.001)) and (eval_bvc <= -0.35) and (delta_inflection <= -0.15):
                         is_vwap_pullback = True
 
-            # Pure Numerical Resistance Sweep Reversal disabled on stocks (eliminates bounce traps)
-            if not (is_breakout or is_vwap_pullback):
+            if not is_vwap_pullback:
                 continue
 
-            if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
-                continue
-
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakdowns >1.35x ATR and exhausted pullbacks >1.60x ATR)
-            max_fuel_atr = (1.60 if is_vwap_pullback else (1.50 if is_rs_leader_put else 1.35))
-            if (is_breakout or is_vwap_pullback) and slab_fuel_pct > (atr_pct * max_fuel_atr):
+            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted pullbacks >1.60x ATR)
+            if slab_fuel_pct > (atr_pct * 1.60):
                 continue
             if live_spot > (eval_close * 1.0035):
                 continue
-            if is_breakout and (((eval_close - live_spot) / max(1.0, eval_close) > 0.0120) or (live_vwap_pct < min(min_vwap_ext - 0.50, -2.25))):
-                continue
 
-            p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
+            p3_score = 24.0
 
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
@@ -783,6 +750,8 @@ def evaluate_5pillar_stock_engine(
 
         if opt_override is not None:
             opt = opt_override
+        elif skip_gate4:
+            opt = {'is_live_chain_verified': False, 'is_liquid': True, 'oi_score': 16.0, 'atm_info': {}}
         else:
             if not getattr(data_feed, 'is_backtest', False):
                 time.sleep(1.0)
@@ -1451,16 +1420,30 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         regime = self.get_nifty_market_regime(force_refresh=True)
         print(f"[MACRO REGIME]: {regime['reason']} | Nifty Move: {regime.get('move_pts', 0.0):+.1f} pts")
 
+        def _sync_live_q_from_1m(raw_q, df_bars):
+            if isinstance(raw_q, dict) and raw_q.get('quote_source') == 'yf_1d' and df_bars is not None and not df_bars.empty:
+                c_1m = float(df_bars['close'].iloc[-1])
+                p_c = float(df_bars.attrs.get('prior_close') or raw_q.get('previous_close', 0.0) or float(df_bars['open'].iloc[0]))
+                synced_q = dict(raw_q)
+                synced_q['live_spot'] = round(c_1m, 2)
+                if p_c > 0.0:
+                    synced_q['previous_close'] = round(p_c, 2)
+                    synced_q['pct_change'] = round(((c_1m - p_c) / p_c) * 100.0, 2)
+                return synced_q
+            return raw_q
+
         # 1. Evaluate 4 Indices with 5-Pillar Index Engine (Golden Window: 09:45-10:45 / 13:15-13:35)
         index_candidates = []
         if ignore_window or is_in_index_fresh_signal_window(ist_now):
             for idx in INDEX_NAMES:
+                if (not ignore_window) and self.is_already_dispatched(idx, ist_now):
+                    continue
                 df = self.data_feed.get_live_intraday_bars(idx)
                 atr = self.get_stock_atr(idx, bulk.get(idx))
                 res = evaluate_5pillar_index_engine(
                     symbol=idx,
                     df_slice=df,
-                    live_q=bulk.get(idx),
+                    live_q=_sync_live_q_from_1m(bulk.get(idx), df),
                     nifty_regime=regime,
                     data_feed=self.data_feed,
                     daily_atr=atr,
@@ -1469,7 +1452,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if res and res.get('passed', False):
                     index_candidates.append(res)
 
-        # 2. Evaluate Dynamic Top 45 Highest Liquidity+Momentum F&O Stocks (Zero blind-spotting #29-#45 leaders like BEL!)
+        # 2. Two-Phase Dynamic Top-45 Stock Scan (Phase 1 fast parallel Gates 1-3+5 -> Phase 2 serialized top-N NSE Gate 4; zero 14-thread lock contention!)
         all_candidate_symbols = [
             sym for sym in [
                 item['symbol'] if isinstance(item, dict) else item
@@ -1477,44 +1460,59 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             ]
             if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
         ]
-        allow_stock_runway = ignore_window or is_in_stock_fresh_signal_window(ist_now)
-        symbols_to_scan = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45) if allow_stock_runway else []
+        rem_stk_slots = max(0, MAX_STOCKS_PER_SLAB - self.get_slab_stock_dispatched_count(ist_now))
+        allow_stock_runway = (ignore_window or is_in_stock_fresh_signal_window(ist_now)) and (rem_stk_slots > 0 or ignore_window)
+        symbols_to_scan = [
+            s for s in self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45)
+            if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
+        ] if allow_stock_runway else []
 
-        def scan_stock_worker(sym):
+        def scan_stock_phase1(sym):
             try:
                 sym_clean = sym.upper().replace('.NS', '').replace('^', '').strip()
                 df = self.data_feed.get_live_intraday_bars(sym_clean)
                 if df is None or len(df) < 5:
                     return None
                 atr = self.get_stock_atr(sym_clean, bulk.get(sym_clean))
-                live_q = bulk.get(sym_clean)
-                if isinstance(live_q, dict) and live_q.get('quote_source') == 'yf_1d' and not df.empty:
-                    c_1m = float(df['close'].iloc[-1])
-                    p_c = float(df.attrs.get('prior_close') or live_q.get('previous_close', 0.0) or float(df['open'].iloc[0]))
-                    synced_q = dict(live_q)
-                    synced_q['live_spot'] = round(c_1m, 2)
-                    if p_c > 0.0:
-                        synced_q['previous_close'] = round(p_c, 2)
-                        synced_q['pct_change'] = round(((c_1m - p_c) / p_c) * 100.0, 2)
-                    live_q = synced_q
-                return evaluate_5pillar_stock_engine(
+                live_q = _sync_live_q_from_1m(bulk.get(sym_clean), df)
+                sig = evaluate_5pillar_stock_engine(
                     symbol=sym_clean,
                     df_slice=df,
                     live_q=live_q,
                     nifty_regime=regime,
                     data_feed=self.data_feed,
-                    daily_atr=atr
+                    daily_atr=atr,
+                    skip_gate4=True
                 )
-            except Exception as e:
+                if sig and sig.get('passed', False):
+                    return (sig, df, live_q, atr)
+                return None
+            except Exception:
                 return None
 
-        if allow_stock_runway:
+        stock_candidates = []
+        if allow_stock_runway and symbols_to_scan:
             with concurrent.futures.ThreadPoolExecutor(max_workers=14) as executor:
-                stock_results = list(executor.map(scan_stock_worker, symbols_to_scan))
-            stock_candidates = [r for r in stock_results if r and r.get('passed', False)]
+                phase1_hits = [r for r in executor.map(scan_stock_phase1, symbols_to_scan) if r is not None]
+            phase1_hits.sort(key=lambda item: float(item[0].get('score', 0.0)), reverse=True)
+            target_cap = rem_stk_slots if not ignore_window else MAX_STOCKS_PER_SLAB
+            for sig_p1, df_s, lq_s, atr_s in phase1_hits[:5]:
+                if len(stock_candidates) >= max(1, target_cap):
+                    break
+                verified_sig = evaluate_5pillar_stock_engine(
+                    symbol=sig_p1['symbol'],
+                    df_slice=df_s,
+                    live_q=lq_s,
+                    nifty_regime=regime,
+                    data_feed=self.data_feed,
+                    daily_atr=atr_s,
+                    target_direction=sig_p1['direction'],
+                    skip_gate4=False
+                )
+                if verified_sig and verified_sig.get('passed', False):
+                    stock_candidates.append(verified_sig)
         else:
             symbols_to_scan = []
-            stock_candidates = []
 
         print(f"[5-PILLAR SCAN COMPLETE]: Scanned {len(INDEX_NAMES)} Indices & {len(symbols_to_scan)} Stocks.")
         print(f"[5-PILLAR DISCOVERY]: {len(index_candidates)} Index candidate(s), {len(stock_candidates)} Stock candidate(s).")
