@@ -18,5 +18,7 @@
     "dispatched_2026-12-04_morning_HCLTECH_contract": "HCLTECH26DEC1440CE",
     "HCLTECH": 1796359725.2171588,
     "HCLTECH_contract": "HCLTECH26DEC1440CE"
-  }
+  },
+  "eod_journal_dispatched": true,
+  "eod_dispatched_time": "03:35:42 PM IST"
 }
