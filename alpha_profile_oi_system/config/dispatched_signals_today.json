@@ -1,6 +1,22 @@
 {
-  "date": "2026-12-03",
-  "dispatched": {},
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:40 PM IST"
+  "date": "2026-12-04",
+  "dispatched": {
+    "dispatched_2026-12-04_morning_DIXON": 1796359359.0339146,
+    "dispatched_2026-12-04_morning_DIXON_contract": "DIXON26DEC12750PE",
+    "DIXON": 1796359359.033917,
+    "DIXON_contract": "DIXON26DEC12750PE",
+    "slab_stocks_2026-12-04_morning": [
+      "DIXON",
+      "DLF",
+      "HCLTECH"
+    ],
+    "dispatched_2026-12-04_morning_DLF": 1796359360.1953533,
+    "dispatched_2026-12-04_morning_DLF_contract": "DLF26DEC780PE",
+    "DLF": 1796359360.1953561,
+    "DLF_contract": "DLF26DEC780PE",
+    "dispatched_2026-12-04_morning_HCLTECH": 1796359725.2171562,
+    "dispatched_2026-12-04_morning_HCLTECH_contract": "HCLTECH26DEC1440CE",
+    "HCLTECH": 1796359725.2171588,
+    "HCLTECH_contract": "HCLTECH26DEC1440CE"
+  }
 }
