@@ -3,11 +3,12 @@ name: Alpha Option Buyer - Cloud Cron Automation
 on:
   schedule:
     # =========================================================================
-    # SLAB 1 (MORNING): Pre-Warm at 09:27 AM IST (03:57 UTC), Active 09:30-10:50 AM IST
-    # Runs every 5 mins fallback: 09:27, 09:30..10:15 AM IST (Mon-Fri)
+    # SLAB 1 (MORNING): Pre-Warm at 09:27 AM IST (03:57 UTC), Active 09:30-10:45 AM IST
+    # Runs every 5 mins fallback: 09:27, 09:30..10:45 AM IST (Mon-Fri)
     # =========================================================================
     - cron: '57 3 * * 1-5'
-    - cron: '0,5,10,15,20,25,30,35,40,45 4 * * 1-5'
+    - cron: '0,5,10,15,20,25,30,35,40,45,50,55 4 * * 1-5'
+    - cron: '0,5,10,15 5 * * 1-5'
 
     # =========================================================================
     # SLAB 2 (AFTERNOON): Pre-Warm at 01:12 PM IST (07:42 UTC), Active 01:15-02:15 PM IST
