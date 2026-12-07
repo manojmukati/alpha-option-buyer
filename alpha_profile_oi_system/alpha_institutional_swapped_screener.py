@@ -440,17 +440,19 @@ class ActiveOptionTrade:
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 22.5, 22.5, 40.0
         else:
             # ATR-Calibrated Institutional Stock Option Geometry:
-            # SL adapts cleanly (0.85% to 1.35%) from daily ATR so high-ATR leaders aren't wicked out;
-            # BE Lock (+0.35% spot after +0.80% move) clears spread + theta + brokerage net-green.
+            # SL adapts cleanly (0.85% to 1.00%) from daily ATR so high-ATR leaders aren't wicked out;
+            # Safe BE Lock (+0.55% spot after +1.05% move) clears spread + theta + brokerage net-green;
+            # Dynamic ATR T2 (1.90% - 2.50%) scales with symbol volatility when winners ride to EOD.
             atr_ratio = (self.atr / max(1.0, self.spot_entry)) if self.atr > 0.0 else 0.02
             dyn_sl_pct = round(min(0.0100, max(0.0085, 0.45 * atr_ratio)), 4)
-            self.spot_be = round(self.spot_entry * 0.0080, 2)
-            self.spot_be_lock = round(self.spot_entry * 0.0035, 2)
-            self.spot_lock_trig = round(self.spot_entry * 0.0110, 2)
-            self.spot_lock_floor = round(self.spot_entry * 0.0060, 2)
+            dyn_t2_pct = round(min(0.0250, max(0.0190, 0.75 * atr_ratio)), 4)
+            self.spot_be = round(self.spot_entry * 0.0105, 2)
+            self.spot_be_lock = round(self.spot_entry * 0.0055, 2)
+            self.spot_lock_trig = round(self.spot_entry * 0.0125, 2)
+            self.spot_lock_floor = round(self.spot_entry * 0.0070, 2)
             self.spot_sl = round(self.spot_entry * dyn_sl_pct, 2)
             self.spot_t1 = round(self.spot_entry * 0.0135, 2)
-            self.spot_t2 = round(self.spot_entry * 0.0250, 2)
+            self.spot_t2 = round(self.spot_entry * dyn_t2_pct, 2)
             self.opt_sl_pts = round(max(2.0, self.spot_sl * 0.50), 2)
             self.opt_t1_pts = round(max(4.0, self.spot_t1 * 0.50), 2)
             self.opt_t2_pts = round(max(8.0, self.spot_t2 * 0.50), 2)
@@ -554,9 +556,9 @@ class ActiveOptionTrade:
             self.breakeven_armed = True
         elif fav_move >= self.spot_be:
             self.breakeven_armed = True
-        elif (645 <= tot_m < 650) or (850 <= tot_m < 855) or (tot_m >= 915):
-            # End-of-Slab Early Profit Lock: protect green gains (+0.35% spot) 5m before slab closure
-            if cur_gain >= (self.spot_entry * 0.0035):
+        elif (self.is_idx and ((645 <= tot_m < 650) or (850 <= tot_m < 855))) or (tot_m >= 910):
+            # End-of-Slab Early Profit Lock: protect green gains before actual exit boundary (15:10+ EOD for stocks)
+            if cur_gain >= (self.spot_entry * 0.0065):
                 self.breakeven_armed = True
 
         if fav_move > self.max_fav_pts:
@@ -573,15 +575,18 @@ class ActiveOptionTrade:
 
     def close_eod(self, final_close: float, ts: datetime.datetime):
         if not self.is_closed:
+            final_gain = (final_close - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - final_close)
             if self.t1_hit:
-                lock_pts = round(max(self.spot_t1 * 0.70, self.max_fav_pts * 0.70), 2)
+                lock_pts = round(max(self.spot_t1 * 0.70, self.max_fav_pts * 0.70, final_gain), 2)
                 self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
             elif self.profit_locked:
-                self.spot_exit = (self.spot_entry + self.spot_lock_floor) if self.direction == 'CALL' else (self.spot_entry - self.spot_lock_floor)
+                lock_pts = round(max(self.spot_lock_floor, final_gain), 2)
+                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "PROFIT_LOCKED_SHIELD_EXIT"
             elif self.breakeven_armed:
-                self.spot_exit = (self.spot_entry + self.spot_be_lock) if self.direction == 'CALL' else (self.spot_entry - self.spot_be_lock)
+                lock_pts = round(max(self.spot_be_lock, final_gain), 2)
+                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "BREAKEVEN_SHIELD_EXIT"
             else:
                 self.spot_exit = final_close
@@ -1228,41 +1233,41 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                was_be_armed_prior = (sl_p >= round(buy_p * 1.03, 2))
+                was_be_armed_prior = (sl_p >= round(buy_p * (1.03 if is_index_trade else 1.05), 2))
                 was_profit_locked_prior = (sl_p >= round(buy_p * 1.12, 2))
                 spot_t1_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else (30.0 if sym == 'MIDCPNIFTY' else 45.0)))
 
-                # Balanced % Milestone Trailing (Stocks) & Spread+Theta-Safe Index BE Shield:
+                # Balanced % Milestone Trailing (Stocks Safe BE 1.05/0.55) & Spread+Theta-Safe Index BE Shield:
                 if is_index_trade:
                     m1_spot = 80.0 if sym == 'BANKNIFTY' else (34.0 if sym == 'FINNIFTY' else (22.0 if sym == 'MIDCPNIFTY' else 32.0))
                     m2_spot = 95.0 if sym == 'BANKNIFTY' else (42.0 if sym == 'FINNIFTY' else (26.0 if sym == 'MIDCPNIFTY' else 38.0))
                     m1_hit = (spot_pts_gain >= m1_spot) or (opt_pct_gain >= 0.14)
                     m2_hit = (spot_pts_gain >= m2_spot) or (opt_pct_gain >= 0.24)
                 else:
-                    m1_hit = (spot_pct_gain >= 0.0080) or (opt_pct_gain >= 0.15)
-                    m2_hit = (spot_pct_gain >= 0.0110) or (opt_pct_gain >= 0.25)
+                    m1_hit = (spot_pct_gain >= 0.0105) or (opt_pct_gain >= 0.20)
+                    m2_hit = (spot_pct_gain >= 0.0125) or (opt_pct_gain >= 0.26)
 
                 # Never arm SL >= current live bid on the same cycle (prevents instant self-exit at ask/spread jitter)
                 if m1_hit and quote_valid:
-                    be_guard = round(buy_p * 1.06, 2)
+                    be_guard = round(buy_p * (1.06 if is_index_trade else 1.10), 2)
                     if sl_p < be_guard and cur_bid > round(be_guard * 1.01, 2):
                         df.at[idx, 'Trailing_SL_INR'] = be_guard
                         sl_p = be_guard
                         print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Net-Green Shield Rs {be_guard:.2f}!")
 
                 if m2_hit and quote_valid:
-                    profit_sl = round(buy_p * 1.14, 2)
+                    profit_sl = round(buy_p * (1.14 if is_index_trade else 1.16), 2)
                     if sl_p < profit_sl and cur_bid > round(profit_sl * 1.02, 2):
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         sl_p = profit_sl
-                        print(f"[MILESTONE 2 - PROFIT LOCK +14%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
+                        print(f"[MILESTONE 2 - PROFIT LOCK +{14 if is_index_trade else 16}%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
 
-                # End-of-Slab Early Profit Lock (10:45-10:50 AM / 14:10-14:15 PM / 15:15+ EOD): lock +4% only if live bid already exceeds +5.5%
+                # End-of-Slab Early Profit Lock: only pre-lock at 10:45/14:10 for indices, or at 15:10+ true EOD for all
                 now_m = now_ist.hour * 60 + now_ist.minute
-                if (645 <= now_m <= 650) or (850 <= now_m <= 855) or (now_m >= 915):
-                    if quote_valid and (spot_pct_gain >= 0.0045 or opt_pct_gain >= 0.08):
-                        slab_guard = round(buy_p * 1.04, 2)
-                        if sl_p < slab_guard and cur_bid > round(buy_p * 1.055, 2):
+                if (is_index_trade and ((645 <= now_m <= 650) or (850 <= now_m <= 855))) or (now_m >= 910):
+                    if quote_valid and (spot_pct_gain >= 0.0065 or opt_pct_gain >= 0.12):
+                        slab_guard = round(buy_p * 1.05, 2)
+                        if sl_p < slab_guard and cur_bid > round(buy_p * 1.07, 2):
                             df.at[idx, 'Trailing_SL_INR'] = slab_guard
                             sl_p = slab_guard
                             print(f"[END-OF-SLAB EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
@@ -1362,18 +1367,26 @@ class AlphaInstitutionalSwappedScreener:
                             exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL (EST_DELTA_NO_BID_QUOTE)'
                         else:
                             exit_price = cur_bid
-                # 5. Force EOD / Slab Close (Guarantees zero trades are ever carried overnight)
+                # 5. Force EOD / Slab Close: hold proven green stock winners (>= +0.65% / BE armed) past 10:50/14:15 toward 15:15 EOD
                 if (not exit_reason) and force_slab_close:
-                    exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
-                    if quote_valid and cur_bid > 0.0:
-                        exit_price = cur_bid
-                    elif quote and float(quote.get('ltp', 0.0) or 0.0) > 0.0:
-                        exit_price = float(quote.get('ltp'))
-                    elif spot_entry > 0.0 and cur_spot > 0.0:
-                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                        exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF (EST_DELTA_NO_BID_QUOTE)'
+                    is_green_stock_runner = (
+                        (not is_index_trade)
+                        and (now_m < 912)
+                        and (was_be_armed_prior or was_profit_locked_prior or spot_pct_gain >= 0.0065 or opt_pct_gain >= 0.12)
+                    )
+                    if is_green_stock_runner:
+                        print(f"[SLAB HOLD WINNER -> 15:15 EOD]: {contract} +{spot_pct_gain*100:.2f}% spot held past slab close.")
                     else:
-                        exit_price = cur_bid
+                        exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
+                        if quote_valid and cur_bid > 0.0:
+                            exit_price = cur_bid
+                        elif quote and float(quote.get('ltp', 0.0) or 0.0) > 0.0:
+                            exit_price = float(quote.get('ltp'))
+                        elif spot_entry > 0.0 and cur_spot > 0.0:
+                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
+                            exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF (EST_DELTA_NO_BID_QUOTE)'
+                        else:
+                            exit_price = cur_bid
 
                 if exit_reason:
                     qty = int(row.get('Quantity', 25))
