@@ -1535,7 +1535,11 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             ]
             if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
         ]
-        rem_stk_slots = max(0, MAX_STOCKS_PER_SLAB - self.get_slab_stock_dispatched_count(ist_now))
+        cur_idx_slab = self.get_slab_index_dispatched_count(ist_now)
+        cur_stk_slab = self.get_slab_stock_dispatched_count(ist_now)
+        rem_total_slab = max(0, MAX_SLAB_TRADES - (cur_idx_slab + cur_stk_slab))
+        rem_after_idx = max(0, rem_total_slab - min(len(index_candidates), max(0, MAX_INDEX_PER_SLAB - cur_idx_slab)))
+        rem_stk_slots = min(rem_after_idx, max(0, MAX_STOCKS_PER_SLAB - cur_stk_slab))
         allow_stock_runway = (ignore_window or is_in_stock_fresh_signal_window(ist_now)) and (rem_stk_slots > 0 or ignore_window)
         symbols_to_scan = [
             s for s in self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45)
@@ -1658,19 +1662,42 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             self._dispatch_super_trade(super_trade, ist_now)
 
     def _load_fresh_live_3m_backtest_data(self) -> Tuple[Dict[str, pd.DataFrame], List[str]]:
-        """Fetches fresh 7-day 1m bars resampled to 3m + latest Bhavcopy files for current-week zero-bias backtest."""
+        """
+        Fetches fresh 7-day 1m bars resampled to 3m for the broad liquid F&O pool (~95 stocks + 4 Indices + constituents)
+        plus latest Bhavcopy files, so backtest dynamically selects per-bar Top-45 WITHOUT Day-0 lookahead bias!
+        """
         asset_data: Dict[str, pd.DataFrame] = {}
-        try:
-            all_stk_syms = [
+        all_stk_syms = [
+            sym for sym in [
                 (item['symbol'] if isinstance(item, dict) else item)
                 for item in self.universe
-                if (item['symbol'] if isinstance(item, dict) else item) not in INDEX_NAMES
             ]
-            top_stocks = self.get_dynamic_top_liquid_stocks(all_stk_syms, top_n=45)
+            if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
+        ]
+        # Pre-select broad liquid pool (~95 stocks) across recent 1mo daily turnover so per-day historical Top-45 has zero Day-0 blindspot
+        pool_stocks = all_stk_syms[:95]
+        try:
+            tk_u = {_resolve_yf_ticker_static(s): s for s in all_stk_syms}
+            df_d1m = yf.download(list(tk_u.keys()), period='1mo', interval='1d', progress=False, threads=True, auto_adjust=False)
+            if df_d1m is not None and not df_d1m.empty and 'Close' in df_d1m.columns and 'Volume' in df_d1m.columns:
+                scored = []
+                for tk_s, sym_u in tk_u.items():
+                    try:
+                        c_s = df_d1m['Close'][tk_s].dropna()
+                        v_s = df_d1m['Volume'][tk_s].reindex(c_s.index).fillna(0.0)
+                        if not c_s.empty:
+                            avg_turn = float((c_s * v_s).tail(10).mean())
+                            scored.append((sym_u, avg_turn))
+                    except Exception:
+                        pass
+                if len(scored) >= 45:
+                    scored.sort(key=lambda x: x[1], reverse=True)
+                    pool_stocks = [x[0] for x in scored[:95]]
         except Exception:
-            top_stocks = []
+            pass
+
         fetch_syms = list(dict.fromkeys(
-            list(INDEX_NAMES) + list(top_stocks)
+            list(INDEX_NAMES) + list(pool_stocks)
             + [c for isym in INDEX_NAMES for c in _INDEX_CONSTITUENTS.get(isym, [])]
         ))
 
@@ -1693,7 +1720,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             except Exception:
                 return sym, None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=14) as ex:
             for sym, df3 in ex.map(_fetch_one, fetch_syms):
                 if df3 is not None and not df3.empty:
                     asset_data[sym] = df3
@@ -1720,7 +1747,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         except Exception:
             pass
 
-        stock_syms = [s for s in top_stocks if s in asset_data] if top_stocks else [s for s in asset_data if s not in INDEX_NAMES]
+        stock_syms = [s for s in pool_stocks if s in asset_data] if pool_stocks else [s for s in asset_data if s not in INDEX_NAMES]
         return asset_data, stock_syms
 
     def run_authoritative_5day_backtest(self, force_cached: bool = False):
@@ -1859,6 +1886,22 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             vw_std = np.sqrt(vw_var)
             df_e['vah'] = df_e['vwap'] + 1.28 * vw_std
             df_e['val'] = df_e['vwap'] - 1.28 * vw_std
+            # Live-parity Developing Histogram POC per trading day
+            poc_vals = []
+            for _, g_df in df_e.groupby(df_e.index.date):
+                g_tp = (g_df['high'].astype(float) + g_df['low'].astype(float) + g_df['close'].astype(float)) / 3.0
+                g_avg = float(g_df['close'].astype(float).mean())
+                g_bin_sz = max(0.10, round(g_avg * 0.001, 2))
+                g_binned = (g_tp / g_bin_sz).round() * g_bin_sz
+                g_vols = g_df['volume'].astype(float) if (not is_idx and 'volume' in g_df.columns) else pd.Series(1.0, index=g_df.index)
+                vb = {}; mv = -1.0; cp = g_avg
+                for pb, pv in zip(g_binned, g_vols):
+                    vw_p = float(pv) if not is_idx else 1.0
+                    vb[pb] = vb.get(pb, 0.0) + vw_p
+                    if vb[pb] > mv:
+                        mv = vb[pb]; cp = pb
+                    poc_vals.append(cp)
+            df_e['poc'] = poc_vals
             df_e.drop(columns=['_tp_w', '_tp2_w', '_w'], inplace=True)
             enriched_data[sym] = df_e
 
@@ -1900,6 +1943,20 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 vstd = np.sqrt(np.maximum(0.0, (ct2w / cw) - (idf['vwap'] ** 2)))
                 idf['vah'] = idf['vwap'] + 1.28 * vstd
                 idf['val'] = idf['vwap'] - 1.28 * vstd
+                poc_i = []
+                for _, gi in idf.groupby(idf.index.date):
+                    gtp = (gi['high'].astype(float) + gi['low'].astype(float) + gi['close'].astype(float)) / 3.0
+                    gavg = float(gi['close'].astype(float).mean())
+                    gbin = max(0.10, round(gavg * 0.001, 2))
+                    gb = (gtp / gbin).round() * gbin
+                    gv = gi['const_volume'].astype(float)
+                    vbi = {}; mvi = -1.0; cpi = gavg
+                    for pbi, pvi in zip(gb, gv):
+                        vbi[pbi] = vbi.get(pbi, 0.0) + float(pvi)
+                        if vbi[pbi] > mvi:
+                            mvi = vbi[pbi]; cpi = pbi
+                        poc_i.append(cpi)
+                idf['poc'] = poc_i
                 idf.drop(columns=['_tp_wi', '_tp2_wi', '_wi'], inplace=True)
                 idf['_slot'] = idf.index.strftime('%H:%M'); idf['_date'] = idf.index.date
                 ds_i = sorted(list(set(idf['_date'])))
@@ -1983,6 +2040,21 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
             bt_feed = _BacktestDataFeedProxy(d)
             day_timestamps = sorted(list(nifty_day.index))
+            # Precompute rolling 15m turnover * momentum score per stock on closed bars for Zero-Lookahead per-bar Top-45 (exact Live parity!)
+            day_liq_scores: Dict[str, pd.Series] = {}
+            for ssym in stock_syms:
+                sdf_f = asset_data.get(ssym)
+                if sdf_f is None:
+                    continue
+                sdf_d = sdf_f[sdf_f.index.date == d]
+                if sdf_d.empty:
+                    continue
+                prior_c_d = float(sym_day_levels.get(ssym, {}).get(d, {}).get('prior_close') or sdf_d['open'].iloc[0])
+                bar_turn = (sdf_d['close'].astype(float) * sdf_d['volume'].astype(float)) / 1e7
+                roll15 = bar_turn.rolling(5, min_periods=1).sum()
+                pct_m = ((sdf_d['close'].astype(float) - prior_c_d) / max(1.0, prior_c_d)).abs() * 100.0
+                # Shift by 1 bar so score at curr_t uses strictly closed bars (< curr_t, zero lookahead!)
+                day_liq_scores[ssym] = (roll15 * (1.0 + np.minimum(2.5, pct_m * 0.40))).shift(1).fillna(0.0)
             m_slab_traded = set()
             a_slab_traded = set()
             m_idx_count = 0
@@ -2062,9 +2134,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
                 # Evaluate Indices strictly Data-First (Golden Index Window: 09:45-10:45 / 13:15-13:35)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded
-                if cur_idx_count < MAX_INDEX_PER_SLAB and is_in_index_fresh_signal_window(curr_t):
+                if cur_idx_count < MAX_INDEX_PER_SLAB and (cur_idx_count + cur_stk_count) < MAX_SLAB_TRADES and is_in_index_fresh_signal_window(curr_t):
                     for isym in INDEX_NAMES:
-                        if cur_idx_count >= MAX_INDEX_PER_SLAB:
+                        if cur_idx_count >= MAX_INDEX_PER_SLAB or (cur_idx_count + cur_stk_count) >= MAX_SLAB_TRADES:
                             break
                         if isym in cur_slab_traded or isym not in asset_data:
                             continue
@@ -2094,10 +2166,19 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                                 a_idx_count += 1
                             cur_idx_count += 1
 
-                # Evaluate Stocks strictly Data-First (Score-ranked, Zero Lookahead)
-                if cur_stk_count < MAX_STOCKS_PER_SLAB and is_in_stock_fresh_signal_window(curr_t):
+                # Evaluate Stocks strictly Data-First using Per-Bar Historical Top-45 Liquidity (Zero Day-0 Bias, Zero Lookahead)
+                if cur_stk_count < MAX_STOCKS_PER_SLAB and (cur_idx_count + cur_stk_count) < MAX_SLAB_TRADES and is_in_stock_fresh_signal_window(curr_t):
+                    if len(day_liq_scores) > 45:
+                        bar_top45 = [
+                            k for k, _ in sorted(
+                                ((k, float(ser.get(curr_t, 0.0) or 0.0)) for k, ser in day_liq_scores.items()),
+                                key=lambda x: x[1], reverse=True
+                            )[:45]
+                        ]
+                    else:
+                        bar_top45 = stock_syms
                     bar_stk_candidates = []
-                    for ssym in stock_syms:
+                    for ssym in bar_top45:
                         if ssym in cur_slab_traded or ssym not in asset_data:
                             continue
                         sdf = asset_data[ssym]
@@ -2120,7 +2201,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             bar_stk_candidates.append((ssym, sig))
                     bar_stk_candidates.sort(key=lambda item: float(item[1].get('score', 0.0)), reverse=True)
                     for ssym, sig in bar_stk_candidates:
-                        if cur_stk_count >= MAX_STOCKS_PER_SLAB:
+                        if cur_stk_count >= MAX_STOCKS_PER_SLAB or (cur_idx_count + cur_stk_count) >= MAX_SLAB_TRADES:
                             break
                         tr = ActiveOptionTrade(sig, curr_t, lot_map)
                         active_positions.append(tr)

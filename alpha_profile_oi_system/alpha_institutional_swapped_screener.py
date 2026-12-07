@@ -1293,9 +1293,11 @@ class AlphaInstitutionalSwappedScreener:
                 if quote_valid and cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
                     exit_price = t2_p
-                # 2. Target 1 Hit -> Lock +65% of T1 gain (leaves 35% breathing room to ride T1 -> T2 Jackpot without spread shakeout)
+                # 2. Target 1 Hit -> Lock +65% of T1 gain initially, escalating cleanly to 72% of peak gain as runner climbs toward T2
                 elif quote_valid and cur_bid >= t1_p:
-                    new_sl = round(buy_p + 0.65 * (t1_p - buy_p), 2)
+                    base_t1_sl = round(buy_p + 0.65 * (t1_p - buy_p), 2)
+                    prog_sl = round(buy_p + 0.72 * (cur_bid - buy_p), 2) if cur_bid > round(buy_p + 1.15 * (t1_p - buy_p), 2) else base_t1_sl
+                    new_sl = max(base_t1_sl, prog_sl)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
                         sl_p = new_sl
