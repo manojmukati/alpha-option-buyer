@@ -1383,7 +1383,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         Falls back to base daily selection only pre-market when intraday 1m bars have not opened.
         """
         now = time.time()
-        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 180.0):
+        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 60.0):
             return self._dynamic_top_stocks[:top_n]
         try:
             t15_map, pct_map = fetch_batch_intraday_15m_turnover(all_raw_symbols)
@@ -2114,5 +2114,10 @@ if __name__ == '__main__':
     elif '--eod-audit' in sys.argv or '--send-journal' in sys.argv:
         engine.run_eod_analysis_and_dispatch()
     else:
-        ignore_win = ('--ignore-window' in sys.argv)
-        engine.run_screener(ignore_window=ignore_win)
+        ist_now = get_ist_time()
+        tot_m = ist_now.hour * 60 + ist_now.minute
+        if is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
+            engine.run_live_slab_session(interval_seconds=180)
+        else:
+            ignore_win = ('--ignore-window' in sys.argv)
+            engine.run_screener(ignore_window=ignore_win)

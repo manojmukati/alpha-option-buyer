@@ -39,7 +39,8 @@ if __name__ == '__main__':
         if not check_github_actions_concurrency_guard():
             sys.exit(0)
         ist_now = get_ist_time()
-        if is_in_active_trading_slab(ist_now):
+        tot_m = ist_now.hour * 60 + ist_now.minute
+        if is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
             screener.run_live_slab_session(interval_seconds=180)
         else:
             screener.run_screener(ignore_window=('--ignore-window' in sys.argv))

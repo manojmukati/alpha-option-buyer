@@ -63,8 +63,8 @@ INDEX_SCORE_THRESHOLD = 60.0
 STOCK_SCORE_THRESHOLD = 80.0
 
 MAX_SLAB_TRADES = 4
-MAX_INDEX_PER_SLAB = 2
-MAX_STOCKS_PER_SLAB = 3
+MAX_INDEX_PER_SLAB = 4
+MAX_STOCKS_PER_SLAB = 4
 
 
 def get_symbol_lot_size(sym_clean: str) -> float:
@@ -696,8 +696,8 @@ class AlphaInstitutionalSwappedScreener:
         Caches results for 15 minutes to guarantee lightning-fast 15s execution cycles.
         """
         now = time.time()
-        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 300.0):
-            return self._dynamic_top_stocks
+        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 60.0):
+            return self._dynamic_top_stocks[:top_n]
 
         try:
             t_map = fetch_batch_stock_turnover(all_raw_symbols)
@@ -1435,14 +1435,29 @@ class AlphaInstitutionalSwappedScreener:
         print(f"=======================================================")
 
         tot_m = ist_start.hour * 60 + ist_start.minute
-        if 565 <= tot_m < 570:
-            wait_s = (570 - tot_m) * 60
-            print(f"[PRE-SLAB WARMUP]: Waiting {wait_s}s until 09:30 AM IST...")
-            time.sleep(wait_s)
-        elif 790 <= tot_m < 795:
-            wait_s = (795 - tot_m) * 60
-            print(f"[PRE-SLAB WARMUP]: Waiting {wait_s}s until 01:15 PM IST...")
-            time.sleep(wait_s)
+        if (565 <= tot_m < 570) or (790 <= tot_m < 795):
+            target_m = 570 if tot_m < 570 else 795
+            lbl_s = "09:30 AM" if target_m == 570 else "01:15 PM"
+            print(f"[PRE-SLAB WARMUP]: Active pre-warm for {lbl_s} IST (fetching bulk snapshot, regime & Top-45 before bell)...")
+            try:
+                fetch_bulk_nse_snapshot(force_refresh=True)
+                if hasattr(self, 'get_nifty_market_regime'):
+                    self.get_nifty_market_regime(force_refresh=True)
+                all_cand = [
+                    (item['symbol'] if isinstance(item, dict) else item)
+                    for item in self.universe
+                    if (item['symbol'] if isinstance(item, dict) else item) not in INDEX_NAMES
+                ]
+                if all_cand:
+                    self.get_dynamic_top_liquid_stocks(all_cand, top_n=45)
+            except Exception as e:
+                print(f"[PRE-SLAB WARMUP WARNING]: {e}")
+            ist_after = get_ist_time()
+            cur_sec = (ist_after.hour * 3600) + (ist_after.minute * 60) + ist_after.second
+            wait_s = max(0, (target_m * 60 + 4) - cur_sec)
+            if wait_s > 0:
+                print(f"[PRE-SLAB WARMUP]: Data pre-warmed. Sleeping {wait_s}s until {lbl_s}:04 IST...")
+                time.sleep(wait_s)
 
         cycle = 1
         max_duration_seconds = 85 * 60
@@ -1462,6 +1477,8 @@ class AlphaInstitutionalSwappedScreener:
                 print(f"\n[SESSION TIMEOUT]: Max duration of 85m reached. Exiting cleanly.")
                 break
 
+            cycle_start_ts = int(time.time())
+            cycle_start_bucket = cycle_start_ts // 180
             print(f"\n>>> [SLAB CYCLE #{cycle}] Active Scan & Position Management at {ist_now.strftime('%I:%M:%S %p IST')}...")
             try:
                 self.update_open_paper_trades()
@@ -1470,18 +1487,27 @@ class AlphaInstitutionalSwappedScreener:
                 print(f"[SLAB ERROR in Cycle #{cycle}]: {e}")
 
             cycle += 1
-            ist_next = get_ist_time()
-            next_m = (ist_next.hour * 60 + ist_next.minute) + (interval_seconds // 60)
+            cur_ts = int(time.time())
+            cur_bucket = cur_ts // 180
+            rem_s = 180 - (cur_ts % 180)
+            if (cur_bucket > cycle_start_bucket) and (rem_s >= 150):
+                # Cycle finished right after a new 3m candle close (within 30s): scan immediately instead of sleeping 150-180s
+                sleep_s = max(0, 4 - (cur_ts % 180))
+            else:
+                sleep_s = (rem_s + 4) if rem_s >= 3 else (180 + rem_s + 4)
+
+            ist_next = get_ist_time() + datetime.timedelta(seconds=sleep_s)
+            next_m = ist_next.hour * 60 + ist_next.minute
             if not ((570 <= next_m <= 650) or (795 <= next_m <= 856)):
                 print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles.")
                 break
 
             # 3-Minute Candle-Clock Sync Sleep (Always aligns to next 3m candle close without skipping bars!)
-            cur_ts = int(time.time())
-            rem_s = 180 - (cur_ts % 180)
-            sleep_s = (rem_s + 4) if rem_s >= 3 else (180 + rem_s + 4)
-            print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
-            time.sleep(sleep_s)
+            if sleep_s > 0:
+                print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
+                time.sleep(sleep_s)
+            else:
+                print(f">>> [ZERO-SKIP SYNC]: Cycle crossed 3m boundary cleanly (rem_s={rem_s}s); running next bar immediately!")
 
         try:
             self.update_open_paper_trades(force_slab_close=True)
@@ -1532,7 +1558,8 @@ if __name__ == '__main__':
         if not check_github_actions_concurrency_guard():
             sys.exit(0)
         ist_now = get_ist_time()
-        if is_in_active_trading_slab(ist_now):
+        tot_m = ist_now.hour * 60 + ist_now.minute
+        if is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
             screener.run_live_slab_session(interval_seconds=180)
         else:
             ignore_win = ('--ignore-window' in sys.argv)
