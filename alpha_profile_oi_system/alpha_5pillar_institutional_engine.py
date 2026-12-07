@@ -1671,8 +1671,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             top_stocks = []
         fetch_syms = list(dict.fromkeys(
             list(INDEX_NAMES) + list(top_stocks)
-            + _INDEX_CONSTITUENTS.get('NIFTY', [])
-            + _INDEX_CONSTITUENTS.get('BANKNIFTY', [])
+            + [c for isym in INDEX_NAMES for c in _INDEX_CONSTITUENTS.get(isym, [])]
         ))
 
         def _fetch_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
@@ -1752,6 +1751,33 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             print("ERROR: NIFTY 3-minute data missing. Aborting backtest.")
             return pd.DataFrame()
 
+        # Pre-fetch real 2-month completed daily bars for past-only 14-day Wilder ATR (Zero synthetic spot*0.022 ATR)
+        daily_2m_map: Dict[str, pd.DataFrame] = {}
+        try:
+            tk_map = {_resolve_yf_ticker_static(s): s for s in asset_data.keys()}
+            if tk_map:
+                df_2m = yf.download(list(tk_map.keys()), period='2mo', interval='1d', progress=False, threads=True, auto_adjust=False)
+                if df_2m is not None and not df_2m.empty:
+                    if df_2m.index.tz is not None:
+                        df_2m.index = df_2m.index.tz_convert('Asia/Kolkata')
+                    for tk_s, sym_u in tk_map.items():
+                        try:
+                            if len(tk_map) == 1:
+                                sub_d = df_2m[['High', 'Low', 'Close']].dropna()
+                            else:
+                                sub_d = pd.DataFrame({
+                                    'High': df_2m['High'][tk_s],
+                                    'Low': df_2m['Low'][tk_s],
+                                    'Close': df_2m['Close'][tk_s],
+                                }).dropna()
+                            if not sub_d.empty:
+                                sub_d.columns = ['high', 'low', 'close']
+                                daily_2m_map[sym_u] = sub_d
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
         # Enrich cached 3-min bars with multi-day context (PDH/PDL, hist_slot_vol, CLV delta & intraday CVD)
         sym_day_levels: Dict[str, Dict[Any, Dict[str, float]]] = {}
         enriched_data: Dict[str, pd.DataFrame] = {}
@@ -1761,9 +1787,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             is_idx = sym in INDEX_NAMES
             dates_list = sorted(list(set(df_e.index.date)))
 
-            # Prior day & 3-day high/low and per-day past-only Wilder ATR (zero future leakage)
+            # Prior day & 3-day high/low and per-day past-only 14-day Wilder ATR (zero future leakage)
             lvl_map = {}
             daily_ohlc = df_e.groupby(df_e.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
+            hist_daily = daily_2m_map.get(sym)
             for idx_d, dt_d in enumerate(dates_list):
                 prior_dates = dates_list[max(0, idx_d - 3):idx_d]
                 if prior_dates:
@@ -1778,10 +1805,16 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     }
                 else:
                     lvl_map[dt_d] = {'pdh': None, 'pdl': None, 'prior_close': None, 'prior_3d_high': None, 'prior_3d_low': None}
-                if idx_d >= 3:
-                    day_atrs[(sym, dt_d)] = round(calculate_wilder_atr(daily_ohlc.iloc[:idx_d].tail(25), period=14), 2)
-                else:
-                    day_atrs[(sym, dt_d)] = round(float(df_e['close'].iloc[0]) * (0.015 if is_idx else 0.022), 2)
+
+                real_atr = 0.0
+                if hist_daily is not None and not hist_daily.empty:
+                    past_d = hist_daily[hist_daily.index.date < dt_d]
+                    if len(past_d) >= 5:
+                        real_atr = round(calculate_wilder_atr(past_d.tail(25), period=14), 2)
+                if real_atr <= 0.0 and idx_d >= 3:
+                    real_atr = round(calculate_wilder_atr(daily_ohlc.iloc[:idx_d].tail(25), period=14), 2)
+                if real_atr > 0.0:
+                    day_atrs[(sym, dt_d)] = real_atr
             sym_day_levels[sym] = lvl_map
 
             # Historical slot average volume (prior 5 sessions matching HH:MM)
@@ -1829,28 +1862,45 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             df_e.drop(columns=['_tp_w', '_tp2_w', '_w'], inplace=True)
             enriched_data[sym] = df_e
 
-        # Populate Constituent-Weighted Volume, Delta & CVD on Indices (100% parity with Live feed)
-        for isym in ('NIFTY', 'BANKNIFTY'):
+        # Populate Constituent-Weighted Volume, Rupee Cash Delta, CVD, VWAP/VAH/VAL & Slot Medians across ALL 4 Indices (100% parity with Live feed)
+        for isym in INDEX_NAMES:
             if isym not in enriched_data:
                 continue
             idf = enriched_data[isym]
             wt_sum = pd.Series(0.0, index=idf.index)
-            delta_sum = pd.Series(0.0, index=idf.index)
+            rupee_delta_sum = pd.Series(0.0, index=idf.index)
+            rupee_turn_sum = pd.Series(0.0, index=idf.index)
             for c_s in _INDEX_CONSTITUENTS.get(isym, []):
                 if c_s in enriched_data:
                     cdf = enriched_data[c_s]
-                    if 'volume' in cdf.columns:
-                        wt_sum = wt_sum + cdf['volume'].reindex(idf.index).fillna(0.0)
-                    if 'bvc_est_delta' in cdf.columns:
-                        delta_sum = delta_sum + cdf['bvc_est_delta'].reindex(idf.index).fillna(0.0)
+                    if 'volume' in cdf.columns and 'close' in cdf.columns and 'bvc_est_delta' in cdf.columns:
+                        cv = cdf['volume'].reindex(idf.index).fillna(0.0)
+                        cc = cdf['close'].reindex(idf.index).fillna(0.0)
+                        cd = cdf['bvc_est_delta'].reindex(idf.index).fillna(0.0)
+                        wt_sum = wt_sum + cv
+                        rupee_delta_sum = rupee_delta_sum + (cd * cc)
+                        rupee_turn_sum = rupee_turn_sum + (cv * cc)
             if float(wt_sum.sum()) > 0.0:
                 idf['const_volume'] = wt_sum
-                idf['const_delta'] = delta_sum
+                idf['const_delta'] = rupee_delta_sum
                 idf['volume'] = wt_sum
-                hi_i = idf['high'].astype(float).values; lo_i = idf['low'].astype(float).values; cl_i = idf['close'].astype(float).values
-                clv_i = np.clip((2.0 * cl_i - hi_i - lo_i) / np.maximum(1e-6, hi_i - lo_i), -1.0, 1.0)
-                idf['bvc_est_delta'] = wt_sum.values * clv_i
+                const_flow_ratio = np.clip(rupee_delta_sum.values / np.maximum(1.0, rupee_turn_sum.values), -1.0, 1.0)
+                idf['bvc_est_delta'] = (wt_sum.values * const_flow_ratio)
                 idf['cvd'] = idf.groupby(idf.index.date)['bvc_est_delta'].cumsum()
+                # Re-weight Index VWAP/VAH/VAL by genuine constituent share volume (parity with Live)
+                tp_i = (idf['high'].astype(float) + idf['low'].astype(float) + idf['close'].astype(float)) / 3.0
+                pw_i = np.maximum(0.0, wt_sum.astype(float))
+                idf['_tp_wi'] = tp_i * pw_i
+                idf['_tp2_wi'] = (tp_i ** 2) * pw_i
+                idf['_wi'] = pw_i
+                ctw = idf.groupby(idf.index.date)['_tp_wi'].cumsum()
+                ct2w = idf.groupby(idf.index.date)['_tp2_wi'].cumsum()
+                cw = np.maximum(1.0, idf.groupby(idf.index.date)['_wi'].cumsum())
+                idf['vwap'] = ctw / cw
+                vstd = np.sqrt(np.maximum(0.0, (ct2w / cw) - (idf['vwap'] ** 2)))
+                idf['vah'] = idf['vwap'] + 1.28 * vstd
+                idf['val'] = idf['vwap'] - 1.28 * vstd
+                idf.drop(columns=['_tp_wi', '_tp2_wi', '_wi'], inplace=True)
                 idf['_slot'] = idf.index.strftime('%H:%M'); idf['_date'] = idf.index.date
                 ds_i = sorted(list(set(idf['_date'])))
                 hmap_i = {dd: (idf[np.isin(idf['_date'], ds_i[max(0, ii - 5):ii])].groupby('_slot')['const_volume'].median().to_dict() if ii > 0 else {}) for ii, dd in enumerate(ds_i)}
@@ -1877,9 +1927,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
                 sym_c = symbol.upper().strip()
                 bhav_ltp = float(oi_res.get('atm_ltp', 0.0) or 0.0)
-                s_atr_bt = float(daily_atr or day_atrs.get((sym_c, self.trade_date), spot_price * (0.015 if is_index else 0.022)))
-                bsm_est = round(0.40 * spot_price * (s_atr_bt / max(1.0, spot_price)) * math.sqrt(7.0), 2)
-                entry_p = round(max(12.0, bhav_ltp if bhav_ltp > 2.0 else bsm_est), 2)
+                if bhav_ltp <= 0.50:
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_BHAV_LTP'}
+                s_atr_bt = float(daily_atr or day_atrs.get((sym_c, self.trade_date), 0.0))
+                if s_atr_bt <= 0.0:
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_REAL_ATR'}
+                entry_p = round(bhav_ltp, 2)
                 if is_index:
                     if 'BANK' in sym_c:
                         sl_pts = round(min(95.0, max(40.0, 0.16 * entry_p)), 2)
@@ -2022,7 +2075,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[isym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        idx_atr = day_atrs.get((isym, d), round(spot_eval * 0.015, 2))
+                        idx_atr = day_atrs.get((isym, d), 0.0)
+                        if idx_atr <= 0.0:
+                            continue
                         sig = evaluate_5pillar_index_engine(
                             isym, today_bars, live_q=None, nifty_regime=regime,
                             data_feed=bt_feed, daily_atr=idx_atr,
@@ -2052,7 +2107,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[ssym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        stock_atr = day_atrs.get((ssym, d), round(spot_eval * 0.022, 2))
+                        stock_atr = day_atrs.get((ssym, d), 0.0)
+                        if stock_atr <= 0.0:
+                            continue
                         sig = evaluate_5pillar_stock_engine(
                             ssym, today_bars, live_q=None, nifty_regime=regime,
                             data_feed=bt_feed, daily_atr=stock_atr,

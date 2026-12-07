@@ -424,8 +424,10 @@ def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[
                 t15_map[clean_sym] = t15_val
             if opens is not None and yf_t in opens.columns:
                 o_s = opens[yf_t].dropna()
-                if not o_s.empty and float(o_s.iloc[0]) > 0.0:
-                    pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - float(o_s.iloc[0])) / float(o_s.iloc[0])) * 100.0, 2)
+                prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
+                ref_p = prev_c_bulk if prev_c_bulk > 0.0 else (float(o_s.iloc[0]) if not o_s.empty else 0.0)
+                if ref_p > 0.0:
+                    pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - ref_p) / ref_p) * 100.0, 2)
     except Exception as e:
         logger.warning(f"[INTRADAY 15M TURNOVER WARNING]: {e}")
     return t15_map, pct_map
@@ -600,6 +602,7 @@ class LiveMarketDataFeed:
         self._atr_cache: Dict[str, float] = self._load_wilder_atr_cache()
         self._live_atr_cache: Dict[str, float] = {}
         self._live_atr_date: str = ""
+        self._const_cache: Dict[str, Tuple[pd.DataFrame, float]] = {}
 
     def _load_wilder_atr_cache(self) -> Dict[str, float]:
         """Loads cached 14-day Wilder daily ATR values from JSON (offline backup only)."""
@@ -769,6 +772,16 @@ class LiveMarketDataFeed:
                 return None
 
             df_all_3m = pd.concat(resampled_days).sort_index()
+            has_real_idx_vol = False
+            if is_spot_index:
+                # Populate 5-day real constituent stock volume & rupee-weighted signed cash flow across all prior sessions (for exact live hist_slot_vol + constituent CVD parity)
+                c_vols, c_deltas, c_turns = self._compute_index_constituent_3m_flow(sym_clean, df_all_3m.index)
+                if c_vols is not None and float(c_vols.sum()) > 0.0:
+                    has_real_idx_vol = True
+                    df_all_3m['volume'] = c_vols.values
+                    df_all_3m['const_delta'] = c_deltas.values
+                    df_all_3m['const_turnover'] = c_turns.values
+
             latest_date = df_all_3m.index[-1].date()
             prior_days_df = df_all_3m[df_all_3m.index.date < latest_date]
 
@@ -793,16 +806,12 @@ class LiveMarketDataFeed:
             rng_3m = np.maximum(0.01, df_today['high'] - df_today['low'])
             clv_3m = (2.0 * df_today['close'] - (df_today['high'] + df_today['low'])) / rng_3m
             df_today['bar_delta_ratio'] = clv_3m.round(4)
-            has_real_idx_vol = False
             if is_spot_index:
-                # Populate real constituent stock volume & signed cash flow for spot indices (indices have 0 spot volume)
-                c_vols, c_deltas = self._compute_index_constituent_3m_flow(sym_clean, df_today.index)
-                if c_vols is not None and float(c_vols.sum()) > 0.0:
-                    has_real_idx_vol = True
-                    df_today['volume'] = c_vols.values
-                    df_today['const_delta'] = c_deltas.values
+                if has_real_idx_vol and ('const_delta' in df_today.columns) and ('const_turnover' in df_today.columns):
                     df_today['const_cvd'] = df_today['const_delta'].cumsum().round(2)
-                    df_today['bvc_est_delta'] = (df_today['volume'].astype(float) * clv_3m).round(2)
+                    c_turn_arr = np.maximum(1.0, df_today['const_turnover'].astype(float).values)
+                    const_flow_ratio = np.clip(df_today['const_delta'].astype(float).values / c_turn_arr, -1.0, 1.0)
+                    df_today['bvc_est_delta'] = (df_today['volume'].astype(float).values * const_flow_ratio).round(2)
                 else:
                     df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
             else:
@@ -866,49 +875,65 @@ class LiveMarketDataFeed:
         except Exception:
             return None
 
-    def _compute_index_constituent_3m_flow(self, sym_clean: str, target_index: pd.DatetimeIndex) -> Tuple[Optional[pd.Series], Optional[pd.Series]]:
+    def _compute_index_constituent_3m_flow(self, sym_clean: str, target_index: pd.DatetimeIndex) -> Tuple[Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]:
         """
-        Fetches real 1m bars for the underlying Index heavyweight constituent stocks
-        to supply genuine traded volume and rupee-weighted CLV delta aligned to 3m bars.
-        Zero Akamai impact (batch yfinance).
+        Fetches real 5-day 1m bars for the underlying Index heavyweight constituent stocks
+        to supply genuine traded volume, rupee turnover, and rupee-weighted CLV delta aligned to 3m bars
+        (gives exact prior-day slot medians for live hist_slot_vol and genuine constituent CVD).
+        Zero Akamai impact (batch yfinance, 45s cached).
         """
         constituents = _INDEX_CONSTITUENTS.get(sym_clean)
         if not constituents or target_index is None or len(target_index) == 0:
-            return None, None
+            return None, None, None
         try:
-            yf_syms = [f"{s}.NS" for s in constituents]
-            df_c = yf.download(yf_syms, period='1d', interval='1m', progress=False, threads=True)
-            if df_c is None or df_c.empty:
-                return None, None
-            if df_c.index.tz is not None:
-                df_c.index = df_c.index.tz_convert('Asia/Kolkata')
+            now_ts = time.time()
+            cached = self._const_cache.get(sym_clean)
+            if cached is not None and (now_ts - cached[1] < 45.0):
+                df_agg = cached[0]
             else:
-                ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-                df_c.index = df_c.index.tz_localize(ist_tz)
-            tot_v = pd.Series(0.0, index=target_index)
-            tot_d = pd.Series(0.0, index=target_index)
-            for ys in yf_syms:
-                try:
-                    hi = df_c['High'][ys] if 'High' in df_c.columns and ys in df_c['High'].columns else None
-                    lo = df_c['Low'][ys] if 'Low' in df_c.columns and ys in df_c['Low'].columns else None
-                    cl = df_c['Close'][ys] if 'Close' in df_c.columns and ys in df_c['Close'].columns else None
-                    vo = df_c['Volume'][ys] if 'Volume' in df_c.columns and ys in df_c['Volume'].columns else None
-                    if hi is None or lo is None or cl is None or vo is None:
+                yf_syms = [f"{s}.NS" for s in constituents]
+                df_c = yf.download(yf_syms, period='5d', interval='1m', progress=False, threads=True)
+                if df_c is None or df_c.empty:
+                    return None, None, None
+                if df_c.index.tz is not None:
+                    df_c.index = df_c.index.tz_convert('Asia/Kolkata')
+                else:
+                    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+                    df_c.index = df_c.index.tz_localize(ist_tz)
+                parts = []
+                for ys in yf_syms:
+                    try:
+                        hi = df_c['High'][ys] if 'High' in df_c.columns and ys in df_c['High'].columns else None
+                        lo = df_c['Low'][ys] if 'Low' in df_c.columns and ys in df_c['Low'].columns else None
+                        cl = df_c['Close'][ys] if 'Close' in df_c.columns and ys in df_c['Close'].columns else None
+                        vo = df_c['Volume'][ys] if 'Volume' in df_c.columns and ys in df_c['Volume'].columns else None
+                        if hi is None or lo is None or cl is None or vo is None:
+                            continue
+                        sub = pd.DataFrame({'high': hi, 'low': lo, 'close': cl, 'volume': vo}).dropna()
+                        if sub.empty:
+                            continue
+                        r_1 = np.maximum(0.01, sub['high'] - sub['low'])
+                        clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
+                        sub['turn'] = sub['close'] * sub['volume']
+                        sub['delta'] = clv_1 * sub['turn']
+                        day_res = []
+                        for _, s_day in sub.groupby(sub.index.date):
+                            day_res.append(s_day[['volume', 'delta', 'turn']].resample('3min', label='left', closed='left').sum())
+                        if day_res:
+                            parts.append(pd.concat(day_res))
+                    except Exception:
                         continue
-                    sub = pd.DataFrame({'high': hi, 'low': lo, 'close': cl, 'volume': vo}).dropna()
-                    if sub.empty:
-                        continue
-                    r_1 = np.maximum(0.01, sub['high'] - sub['low'])
-                    clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
-                    sub['delta'] = clv_1 * sub['close'] * sub['volume']
-                    s_3m = sub[['volume', 'delta']].resample('3min', label='left', closed='left').sum()
-                    tot_v = tot_v + s_3m['volume'].reindex(target_index).fillna(0.0)
-                    tot_d = tot_d + s_3m['delta'].reindex(target_index).fillna(0.0)
-                except Exception:
-                    continue
-            return tot_v.round(2), tot_d.round(2)
+                if not parts:
+                    return None, None, None
+                df_agg = pd.concat(parts).groupby(level=0).sum().sort_index()
+                self._const_cache[sym_clean] = (df_agg, now_ts)
+
+            tot_v = df_agg['volume'].reindex(target_index).fillna(0.0)
+            tot_d = df_agg['delta'].reindex(target_index).fillna(0.0)
+            tot_t = df_agg['turn'].reindex(target_index).fillna(0.0)
+            return tot_v.round(2), tot_d.round(2), tot_t.round(2)
         except Exception:
-            return None, None
+            return None, None, None
 
     def fetch_index_futures_flow(self, symbol: str) -> Optional[Dict[str, Any]]:
         """
