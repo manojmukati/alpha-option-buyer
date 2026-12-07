@@ -492,7 +492,7 @@ class ActiveOptionTrade:
                 self.max_fav_pts = max(self.max_fav_pts, fav_move)
                 return
 
-            lock_pts = round(max(self.spot_t1 * 0.85, prev_max_fav * 0.75), 2)
+            lock_pts = round(max(self.spot_t1 * 0.65, prev_max_fav * 0.72), 2)
             if cur_gain <= lock_pts:
                 self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
@@ -1288,9 +1288,9 @@ class AlphaInstitutionalSwappedScreener:
                 if quote_valid and cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
                     exit_price = t2_p
-                # 2. Target 1 Hit -> Lock +85% of T1 gain and exit cleanly if bid/momentum stalls at T1
+                # 2. Target 1 Hit -> Lock +65% of T1 gain (leaves 35% breathing room to ride T1 -> T2 Jackpot without spread shakeout)
                 elif quote_valid and cur_bid >= t1_p:
-                    new_sl = round(buy_p + 0.85 * (t1_p - buy_p), 2)
+                    new_sl = round(buy_p + 0.65 * (t1_p - buy_p), 2)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
                         sl_p = new_sl
@@ -1315,7 +1315,7 @@ class AlphaInstitutionalSwappedScreener:
                         exit_price = cur_bid
                 # 3. Spot-Anchored Dual Stop Loss / Trailing Shield Hit (zero same-cycle self-liquidation)
                 elif quote_valid and cur_bid <= sl_p and shield_ready_for_exit and (sl_p >= buy_p or spot_adverse_confirm):
-                    if sl_p >= round(buy_p + 0.75 * (t1_p - buy_p), 2):
+                    if sl_p >= round(buy_p + 0.60 * (t1_p - buy_p), 2):
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
                     elif sl_p >= round(buy_p * 1.12, 2):
                         exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'

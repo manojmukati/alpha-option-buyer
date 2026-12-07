@@ -675,9 +675,11 @@ def evaluate_5pillar_stock_engine(
         is_reversal = False
 
         if direction == 'CALL':
-            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Decoupled RS Leaders bypass mild Nifty dips)
-            nifty_call_sync = (nifty_regime.get('nifty_above_vwap', False) and nifty_regime.get('nifty_cvd_pos', False))
-            if not (nifty_call_sync or is_rs_leader_call):
+            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Strict Nifty VWAP Side Sync; extreme >=3.2% / 8x RVOL institutional shocks may decouple)
+            nifty_vwap_call_ok = nifty_regime.get('nifty_above_vwap', False)
+            nifty_call_sync = (nifty_vwap_call_ok and nifty_regime.get('nifty_cvd_pos', False))
+            extreme_shock_call = (pct_day_open >= 3.20 and real_rvol >= 8.0 and rel_alpha_pct >= 3.00)
+            if not (nifty_call_sync or (nifty_vwap_call_ok and is_rs_leader_call) or extreme_shock_call):
                 continue
             if rel_alpha_pct < 1.00:
                 continue
@@ -748,9 +750,11 @@ def evaluate_5pillar_stock_engine(
             p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
 
         else:  # PUT
-            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Decoupled RS Leaders bypass mild Nifty bounces)
-            nifty_put_sync = (nifty_regime.get('nifty_below_vwap', False) and nifty_regime.get('nifty_cvd_neg', False))
-            if not (nifty_put_sync or is_rs_leader_put):
+            # Fail-Closed Nifty Macro VWAP + CVD Alignment (Strict Nifty VWAP Side Sync; extreme <=-3.2% / 8x RVOL institutional shocks may decouple)
+            nifty_vwap_put_ok = nifty_regime.get('nifty_below_vwap', False)
+            nifty_put_sync = (nifty_vwap_put_ok and nifty_regime.get('nifty_cvd_neg', False))
+            extreme_shock_put = (pct_day_open <= -3.20 and real_rvol >= 8.0 and rel_alpha_pct <= -3.00)
+            if not (nifty_put_sync or (nifty_vwap_put_ok and is_rs_leader_put) or extreme_shock_put):
                 continue
             if rel_alpha_pct > -1.00:
                 continue
