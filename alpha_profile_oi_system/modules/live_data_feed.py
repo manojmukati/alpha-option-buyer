@@ -1192,24 +1192,20 @@ class LiveMarketDataFeed:
             if call_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'CALL_RESISTANCE_WALL_AT_{int(wall_strike_hit)}'}
 
-            # Check 4: ATM Call Writer Dominance (Active call writing > put writing at ATM, unless high-volume Call trend demand / stock buying squeeze + Put Floor)
+            # Check 2 (OI Gate): Directional Unwind, Gamma Squeeze, Buyer Volume Squeeze or Put-Support Floor
             atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
             atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
-            atm_call_floor = max(250.0, 0.02 * atm_ce_oi_chk) if is_index else max(150.0, 0.15 * atm_ce_oi_chk)
             has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
             is_stock_buying_squeeze_call = (
                 (not is_index)
                 and (
-                    (atm_ce_vol_chk >= 2.5 * max(1.0, atm_ce_oi_chk))
-                    or (tot_upper_ce_vol >= 2.0 * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 500.0)
+                    (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
+                    or (tot_upper_ce_vol >= 1.5 * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 250.0)
                 )
-                and (tot_lower_pe_chg >= 100.0 or has_lower_call_unwind)
+                and (tot_lower_pe_chg >= 50.0 or has_lower_call_unwind or atm_ce_vol_chk >= 200.0)
             )
-            is_atm_call_demand = ((atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk)) and (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))) or is_stock_buying_squeeze_call
-            if (not is_atm_call_demand) and atm_info['ce_chg_oi'] > 1.2 * max(atm_call_floor, atm_info['pe_chg_oi']) and atm_info['ce_chg_oi'] > atm_call_floor:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'ATM_CALL_WRITER_DOMINANCE'}
 
-            # 5. Institutional Gamma Squeeze Detection (Traded Volume >= 2.0x Strike OI + Short Covering across ATM and +1 to +4 strikes)
+            # Institutional Gamma Squeeze Detection (Traded Volume >= 2.0x Strike OI + Short Covering across ATM and +1 to +4 strikes)
             is_gamma_squeeze = False
             for s in [atm_strike] + upper_4:
                 s_ce = strike_data[s]['ce_oi']
@@ -1222,11 +1218,6 @@ class LiveMarketDataFeed:
                         is_gamma_squeeze = True
                         break
 
-            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Put-Floor Accumulation / Stock Buying Squeeze)
-            if (not is_stock_buying_squeeze_call) and tot_upper_ce_chg > 1.5 * max(50.0, tot_lower_pe_chg):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
-
-            # Require >= min_unwind & >= 5% unwind, OR active Monthly/Trend Accumulation (Strong Put Floor >= 1.15x Upper CE + High CE Demand Volume >= 1.5x OI)
             atm_ce_oi = float(atm_info.get('ce_oi', 0.0))
             atm_ce_chg = float(atm_info.get('ce_chg_oi', 0.0))
             upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4)
@@ -1245,26 +1236,31 @@ class LiveMarketDataFeed:
             )
             atm_ce_vol_flow = float(atm_info.get('ce_vol', 0.0) or 0.0)
             is_monthly_trend_call = (
-                (tot_lower_pe_chg >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write)
-                and (tot_lower_pe_chg >= 1.15 * max(50.0, tot_upper_ce_chg))
-                and (atm_ce_vol_flow >= max(1.5 * max(1.0, atm_ce_oi), (1500.0 if is_index else 300.0)))
+                (tot_lower_pe_chg > 0 or atm_info.get('pe_chg_oi', 0.0) > 0)
+                and (tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
+                and (atm_ce_vol_flow >= max(1.25 * max(1.0, atm_ce_oi), (1000.0 if is_index else 150.0)))
             )
             has_support = (
-                ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= 1.2 * max(50.0, tot_upper_ce_chg))
+                ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
                 or (atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares)
             )
+            hostile_call_writing = (
+                (tot_upper_ce_chg > 1.75 * max(50.0, tot_lower_pe_chg))
+                and (not is_gamma_squeeze)
+                and (not is_stock_buying_squeeze_call)
+                and (atm_ce_vol_flow < 1.5 * max(1.0, atm_ce_oi))
+            )
+            if hostile_call_writing:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
 
-            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
-            net_call_unwinding_ok = (tot_upper_ce_chg <= 0) or (net_call_oi_chg <= -min_unwind and tot_upper_ce_chg <= 0.25 * max(0.0, tot_lower_pe_chg)) or is_monthly_trend_call or is_stock_buying_squeeze_call
-            if not (has_support or is_monthly_trend_call or is_stock_buying_squeeze_call) or not net_call_unwinding_ok:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_OR_CALL_BUILDING_FAIL'}
-
-            # 7. Call Buyer Volume Presence & Live Order-Book Pressure
+            # Check 3: Liquidity & Order-Book Pressure (Bid/Ask Spread & IV Crush checked in compute_option_pricing)
             atm_ce_vol = atm_info.get('ce_vol', 0.0)
             min_vol_floor = 1000.0 if is_index else 50.0
             if atm_ce_vol < min_vol_floor and not is_gamma_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
+
+            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call or has_support or (tot_lower_pe_chg > max(0.0, tot_upper_ce_chg) and atm_ce_vol >= min_vol_floor)):
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL')
             if ob_metrics['sell_wall_blocked']:
@@ -1329,24 +1325,20 @@ class LiveMarketDataFeed:
             if put_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'PUT_SUPPORT_WALL_AT_{int(wall_strike_hit)}'}
 
-            # Check 4: ATM Put Writer Dominance (Active put writing > call writing at ATM, unless high-volume Put trend demand / stock buying squeeze + Call Ceiling)
+            # Check 2 (OI Gate): Directional Unwind, Panic Squeeze, Buyer Volume Squeeze or Call-Ceiling Wall
             atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
             atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
-            atm_put_floor = max(250.0, 0.02 * atm_pe_oi_chk) if is_index else max(150.0, 0.15 * atm_pe_oi_chk)
             has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or float(atm_info.get('pe_chg_oi', 0.0)) < 0.0)
             is_stock_buying_squeeze_put = (
                 (not is_index)
                 and (
-                    (atm_pe_vol_chk >= 2.5 * max(1.0, atm_pe_oi_chk))
-                    or (tot_lower_pe_vol >= 2.0 * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 500.0)
+                    (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
+                    or (tot_lower_pe_vol >= 1.5 * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 250.0)
                 )
-                and (tot_upper_ce_chg >= 100.0 or has_upper_put_unwind)
+                and (tot_upper_ce_chg >= 50.0 or has_upper_put_unwind or atm_pe_vol_chk >= 200.0)
             )
-            is_atm_put_demand = ((atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk)) and (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))) or is_stock_buying_squeeze_put
-            if (not is_atm_put_demand) and atm_info['pe_chg_oi'] > 1.2 * max(atm_put_floor, atm_info['ce_chg_oi']) and atm_info['pe_chg_oi'] > atm_put_floor:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'ATM_PUT_WRITER_DOMINANCE'}
 
-            # 5. Institutional Panic Squeeze Detection (Traded Volume >= 2.0x Strike OI + Long Liquidation across ATM and -1 to -4 strikes)
+            # Institutional Panic Squeeze Detection (Traded Volume >= 2.0x Strike OI + Long Liquidation across ATM and -1 to -4 strikes)
             is_panic_squeeze = False
             for s in [atm_strike] + lower_4:
                 s_pe = strike_data[s]['pe_oi']
@@ -1359,11 +1351,6 @@ class LiveMarketDataFeed:
                         is_panic_squeeze = True
                         break
 
-            # 6. Strict Institutional Flow Confluence (Dual-Path: Unwinding/Squeeze OR Monthly Trend Call-Ceiling Accumulation / Stock Buying Squeeze)
-            if (not is_stock_buying_squeeze_put) and tot_lower_pe_chg > 1.5 * max(50.0, tot_upper_ce_chg):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
-
-            # Require >= min_unwind & >= 5% unwind, OR active Monthly/Trend Accumulation (Strong Call Ceiling >= 1.25x Lower PE + High PE Demand Volume >= 1.5x OI)
             atm_pe_oi = float(atm_info.get('pe_oi', 0.0))
             atm_pe_chg = float(atm_info.get('pe_chg_oi', 0.0))
             lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4)
@@ -1382,26 +1369,31 @@ class LiveMarketDataFeed:
             )
             atm_pe_vol_flow = float(atm_info.get('pe_vol', 0.0) or 0.0)
             is_monthly_trend_put = (
-                (tot_upper_ce_chg >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write)
-                and (tot_upper_ce_chg >= 1.25 * max(50.0, tot_lower_pe_chg))
-                and (atm_pe_vol_flow >= max(1.5 * max(1.0, atm_pe_oi), (1500.0 if is_index else 300.0)))
+                (tot_upper_ce_chg > 0 or atm_info.get('ce_chg_oi', 0.0) > 0)
+                and (tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))
+                and (atm_pe_vol_flow >= max(1.25 * max(1.0, atm_pe_oi), (1000.0 if is_index else 150.0)))
             )
             has_resistance = (
-                ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= 1.2 * max(50.0, tot_lower_pe_chg))
+                ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))
                 or (atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares)
             )
+            hostile_put_writing = (
+                (tot_lower_pe_chg > 1.75 * max(50.0, tot_upper_ce_chg))
+                and (not is_panic_squeeze)
+                and (not is_stock_buying_squeeze_put)
+                and (atm_pe_vol_flow < 1.5 * max(1.0, atm_pe_oi))
+            )
+            if hostile_put_writing:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
 
-            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put):
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
-            net_put_unwinding_ok = (tot_lower_pe_chg <= 0) or (net_put_oi_chg <= -min_unwind and tot_lower_pe_chg <= 0.25 * max(0.0, tot_upper_ce_chg)) or is_monthly_trend_put or is_stock_buying_squeeze_put
-            if not (has_resistance or is_monthly_trend_put or is_stock_buying_squeeze_put) or not net_put_unwinding_ok:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_OR_PUT_BUILDING_FAIL'}
-
-            # 7. Put Buyer Volume Presence & Live Order-Book Pressure
+            # Check 3: Liquidity & Order-Book Pressure (Bid/Ask Spread & IV Crush checked in compute_option_pricing)
             atm_pe_vol = atm_info.get('pe_vol', 0.0)
             min_vol_floor = 1000.0 if is_index else 50.0
             if atm_pe_vol < min_vol_floor and not is_panic_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
+
+            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put or has_resistance or (tot_upper_ce_chg > max(0.0, tot_lower_pe_chg) and atm_pe_vol >= min_vol_floor)):
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT')
             if ob_metrics['sell_wall_blocked']:
@@ -1627,35 +1619,41 @@ class LiveMarketDataFeed:
         if target_strike is None:
             return None
 
-        for item in oc_data['records']['data']:
-            side_dict = item.get(target_side)
-            if not side_dict:
-                continue
+        target_ym = None
+        if contract_identifier:
+            m_ym = re.search(r'(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)', str(contract_identifier).upper())
+            if m_ym:
+                target_ym = f"{m_ym.group(2).title()}-20{m_ym.group(1)}"
 
-            match = False
-            if abs(float(side_dict.get('strikePrice', 0.0)) - target_strike) < 0.1:
-                match = True
-
-            if match:
-                ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
-                bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
-                ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
-                vol = int(side_dict.get('totalTradedVolume', 0) or 0)
-                return {
-                    'contract': side_dict.get('identifier', contract_identifier or f"{sym_clean}_{int(target_strike or 0)}_{target_side}"),
-                    'symbol': sym_clean,
-                    'strike': float(side_dict.get('strikePrice', 0.0)),
-                    'side': target_side,
-                    'ltp': ltp,
-                    'bid': bid,
-                    'ask': ask,
-                    'volume': vol,
-                    'oi': int(side_dict.get('openInterest', 0) or 0),
-                    'change_oi': int(side_dict.get('changeinOpenInterest', 0) or 0),
-                    'iv': float(side_dict.get('impliedVolatility', 0.0) or 0.0),
-                    'timestamp': time.time(),
-                    'valid': (ltp >= 2.0 and bid > 0 and ask >= bid and vol > 0)
-                }
+        for require_exp in ([True, False] if target_ym else [False]):
+            for item in oc_data['records']['data']:
+                side_dict = item.get(target_side)
+                if not side_dict:
+                    continue
+                if require_exp:
+                    item_exp = str(side_dict.get('expiryDate', item.get('expiryDate', '')) or '')
+                    if target_ym.upper() not in item_exp.upper():
+                        continue
+                if abs(float(side_dict.get('strikePrice', 0.0)) - target_strike) < 0.1:
+                    ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
+                    bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
+                    ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
+                    vol = int(side_dict.get('totalTradedVolume', 0) or 0)
+                    return {
+                        'contract': side_dict.get('identifier', contract_identifier or f"{sym_clean}_{int(target_strike or 0)}_{target_side}"),
+                        'symbol': sym_clean,
+                        'strike': float(side_dict.get('strikePrice', 0.0)),
+                        'side': target_side,
+                        'ltp': ltp,
+                        'bid': bid,
+                        'ask': ask,
+                        'volume': vol,
+                        'oi': int(side_dict.get('openInterest', 0) or 0),
+                        'change_oi': int(side_dict.get('changeinOpenInterest', 0) or 0),
+                        'iv': float(side_dict.get('impliedVolatility', 0.0) or 0.0),
+                        'timestamp': time.time(),
+                        'valid': (ltp >= 2.0 and bid > 0 and ask >= bid and vol > 0)
+                    }
 
         return None
 

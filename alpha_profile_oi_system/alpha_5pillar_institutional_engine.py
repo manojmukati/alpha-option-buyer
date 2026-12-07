@@ -79,7 +79,9 @@ from modules.live_data_feed import (
     get_akamai_status,
     get_ist_time,
     clean_num,
-    calculate_wilder_atr
+    calculate_wilder_atr,
+    _INDEX_CONSTITUENTS,
+    _resolve_yf_ticker_static,
 )
 from modules.fno_universe import get_instrument_meta, determine_step_size
 from modules.telegram_notifier import TelegramNotifier
@@ -823,7 +825,8 @@ def evaluate_5pillar_stock_engine(
                     direction=direction,
                     symbol=sym_clean,
                     target_price=target_price,
-                    is_index=False
+                    is_index=False,
+                    daily_atr=atr
                 )
 
         if not opt or not opt.get('is_liquid', False):
@@ -1221,7 +1224,8 @@ def evaluate_5pillar_index_engine(
                 direction=direction,
                 symbol=sym_clean,
                 target_price=target_price,
-                is_index=True
+                is_index=True,
+                daily_atr=atr
             )
 
         if not opt or not opt.get('is_liquid', False):
@@ -1607,17 +1611,97 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         for super_trade in verified_super_trades:
             self._dispatch_super_trade(super_trade, ist_now)
 
-    def run_authoritative_5day_backtest(self):
+    def _load_fresh_live_3m_backtest_data(self) -> Tuple[Dict[str, pd.DataFrame], List[str]]:
+        """Fetches fresh 7-day 1m bars resampled to 3m + latest Bhavcopy files for current-week zero-bias backtest."""
+        asset_data: Dict[str, pd.DataFrame] = {}
+        try:
+            all_stk_syms = [
+                (item['symbol'] if isinstance(item, dict) else item)
+                for item in self.universe
+                if (item['symbol'] if isinstance(item, dict) else item) not in INDEX_NAMES
+            ]
+            top_stocks = self.get_dynamic_top_liquid_stocks(all_stk_syms, top_n=45)
+        except Exception:
+            top_stocks = []
+        fetch_syms = list(dict.fromkeys(
+            list(INDEX_NAMES) + list(top_stocks)
+            + _INDEX_CONSTITUENTS.get('NIFTY', [])
+            + _INDEX_CONSTITUENTS.get('BANKNIFTY', [])
+        ))
+
+        def _fetch_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
+            try:
+                tkr = _resolve_yf_ticker_static(sym)
+                df_1m = yf.Ticker(tkr).history(period='7d', interval='1m', auto_adjust=False)
+                if df_1m is None or df_1m.empty:
+                    return sym, None
+                df_1m.columns = [c.lower() for c in df_1m.columns]
+                df_1m.index = df_1m.index.tz_convert('Asia/Kolkata') if df_1m.index.tz is not None else df_1m.index.tz_localize('Asia/Kolkata')
+                rdays = []
+                for _, s_df in df_1m.groupby(df_1m.index.date):
+                    d3 = s_df.resample('3min', label='left', closed='left').agg({'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'}).dropna()
+                    if not d3.empty:
+                        rdays.append(d3)
+                if not rdays:
+                    return sym, None
+                return sym, pd.concat(rdays).sort_index()
+            except Exception:
+                return sym, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            for sym, df3 in ex.map(_fetch_one, fetch_syms):
+                if df3 is not None and not df3.empty:
+                    asset_data[sym] = df3
+
+        try:
+            from nselib import derivatives
+            bhav_dir = os.path.join(CURRENT_DIR, 'bhavcopy_cache')
+            os.makedirs(bhav_dir, exist_ok=True)
+            if 'NIFTY' in asset_data:
+                for dt_d in sorted(list(set(asset_data['NIFTY'].index.date))):
+                    for offset in (1, 2, 3):
+                        cand_d = dt_d - datetime.timedelta(days=offset)
+                        if cand_d.weekday() >= 5:
+                            continue
+                        ds = cand_d.strftime('%d-%m-%Y')
+                        p = os.path.join(bhav_dir, f'fno_bhav_{ds}.parquet')
+                        if not os.path.exists(p):
+                            try:
+                                bdf = derivatives.fno_bhav_copy(ds)
+                                if bdf is not None and not bdf.empty:
+                                    bdf.to_parquet(p, index=False)
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+
+        stock_syms = [s for s in top_stocks if s in asset_data] if top_stocks else [s for s in asset_data if s not in INDEX_NAMES]
+        return asset_data, stock_syms
+
+    def run_authoritative_5day_backtest(self, force_cached: bool = False):
         """
         Executes the authoritative 5-day backtest across historical 3-minute bars
         using the strict Data-First, Candle Strictly Last (Gate 5) 5-Pillar Engine.
+        Zero lookahead: closed eval-bar spot, next-bar open entry, past-only ATR & Constituent Index Flow.
         """
         print("==========================================================================")
         print("   ALPHA 5-PILLAR INSTITUTIONAL ENGINE: 5-DAY AUTHORITATIVE BACKTEST")
         print("   Strict Data-First (Gates 1-4 Pure Data -> Gate 5 Candle Strictly Last)")
         print("==========================================================================")
 
+        use_cached = force_cached or ('--backtest-cached' in sys.argv)
         asset_data, stock_syms = load_resampled_3m_data_native()
+        cache_stale = True
+        if 'NIFTY' in asset_data and not asset_data['NIFTY'].empty:
+            latest_cached_d = max(asset_data['NIFTY'].index.date)
+            cache_stale = ((get_ist_time().date() - latest_cached_d).days > 3)
+
+        if (not use_cached) and cache_stale:
+            print("[BACKTEST REFRESH]: Static 3min_cache is stale (>3d); fetching current live 7d 1m->3m bars & Bhavcopy...")
+            live_data, live_stocks = self._load_fresh_live_3m_backtest_data()
+            if 'NIFTY' in live_data and len(live_data['NIFTY']) >= 20:
+                asset_data, stock_syms = live_data, live_stocks
+
         if 'NIFTY' not in asset_data:
             print("ERROR: NIFTY 3-minute data missing. Aborting backtest.")
             return pd.DataFrame()
@@ -1625,14 +1709,15 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         # Enrich cached 3-min bars with multi-day context (PDH/PDL, hist_slot_vol, CLV delta & intraday CVD)
         sym_day_levels: Dict[str, Dict[Any, Dict[str, float]]] = {}
         enriched_data: Dict[str, pd.DataFrame] = {}
+        day_atrs: Dict[Tuple[str, Any], float] = {}
         for sym, raw_df in asset_data.items():
             df_e = raw_df.copy().sort_index()
             is_idx = sym in INDEX_NAMES
             dates_list = sorted(list(set(df_e.index.date)))
 
-            # Prior day & 3-day high/low per trading date
+            # Prior day & 3-day high/low and per-day past-only Wilder ATR (zero future leakage)
             lvl_map = {}
-            daily_atr_est = 0.0
+            daily_ohlc = df_e.groupby(df_e.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
             for idx_d, dt_d in enumerate(dates_list):
                 prior_dates = dates_list[max(0, idx_d - 3):idx_d]
                 if prior_dates:
@@ -1647,6 +1732,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     }
                 else:
                     lvl_map[dt_d] = {'pdh': None, 'pdl': None, 'prior_close': None, 'prior_3d_high': None, 'prior_3d_low': None}
+                if idx_d >= 3:
+                    day_atrs[(sym, dt_d)] = round(calculate_wilder_atr(daily_ohlc.iloc[:idx_d].tail(25), period=14), 2)
+                else:
+                    day_atrs[(sym, dt_d)] = round(float(df_e['close'].iloc[0]) * (0.015 if is_idx else 0.022), 2)
             sym_day_levels[sym] = lvl_map
 
             # Historical slot average volume (prior 5 sessions matching HH:MM)
@@ -1654,7 +1743,6 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 slot_keys = df_e.index.strftime('%H:%M')
                 df_e['_slot'] = slot_keys
                 df_e['_date'] = df_e.index.date
-                daily_slot_vol = df_e.groupby(['_date', '_slot'])['volume'].sum() if False else df_e.groupby(['_date', '_slot'])['volume'].mean()
                 hist_map = {}
                 for idx_d, dt_d in enumerate(dates_list):
                     prev_ds = dates_list[max(0, idx_d - 5):idx_d]
@@ -1695,19 +1783,39 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             df_e.drop(columns=['_tp_w', '_tp2_w', '_w'], inplace=True)
             enriched_data[sym] = df_e
 
+        # Populate Constituent-Weighted Volume, Delta & CVD on Indices (100% parity with Live feed)
+        for isym in ('NIFTY', 'BANKNIFTY'):
+            if isym not in enriched_data:
+                continue
+            idf = enriched_data[isym]
+            wt_sum = pd.Series(0.0, index=idf.index)
+            delta_sum = pd.Series(0.0, index=idf.index)
+            for c_s in _INDEX_CONSTITUENTS.get(isym, []):
+                if c_s in enriched_data:
+                    cdf = enriched_data[c_s]
+                    if 'volume' in cdf.columns:
+                        wt_sum = wt_sum + cdf['volume'].reindex(idf.index).fillna(0.0)
+                    if 'bvc_est_delta' in cdf.columns:
+                        delta_sum = delta_sum + cdf['bvc_est_delta'].reindex(idf.index).fillna(0.0)
+            if float(wt_sum.sum()) > 0.0:
+                idf['const_volume'] = wt_sum
+                idf['const_delta'] = delta_sum
+                idf['volume'] = wt_sum
+                hi_i = idf['high'].astype(float).values; lo_i = idf['low'].astype(float).values; cl_i = idf['close'].astype(float).values
+                clv_i = np.clip((2.0 * cl_i - hi_i - lo_i) / np.maximum(1e-6, hi_i - lo_i), -1.0, 1.0)
+                idf['bvc_est_delta'] = wt_sum.values * clv_i
+                idf['cvd'] = idf.groupby(idf.index.date)['bvc_est_delta'].cumsum()
+                idf['_slot'] = idf.index.strftime('%H:%M'); idf['_date'] = idf.index.date
+                ds_i = sorted(list(set(idf['_date'])))
+                hmap_i = {dd: (idf[np.isin(idf['_date'], ds_i[max(0, ii - 5):ii])].groupby('_slot')['const_volume'].median().to_dict() if ii > 0 else {}) for ii, dd in enumerate(ds_i)}
+                idf['hist_slot_vol'] = [hmap_i.get(dd, {}).get(sl, 0.0) for dd, sl in zip(idf['_date'], idf['_slot'])]
+                idf.drop(columns=['_slot', '_date'], inplace=True)
+
         asset_data = enriched_data
         nifty_df = asset_data['NIFTY']
-        trading_days = sorted(list(set(nifty_df.index.date)))[-5:]
+        all_days = sorted(list(set(nifty_df.index.date)))
+        trading_days = all_days[-5:] if len(all_days) <= 6 else all_days[2:][-5:]
         print(f"5-Day Window: {trading_days[0]} to {trading_days[-1]} ({len(trading_days)} Trading Days)")
-
-        # Daily ATR from prior 14 sessions per symbol (Wilder EMA — exact parity with Live get_stock_atr)
-        atrs = {}
-        for sym, df_item in asset_data.items():
-            daily_ohlc = df_item.groupby(df_item.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
-            if len(daily_ohlc) >= 3:
-                atrs[sym] = round(calculate_wilder_atr(daily_ohlc.iloc[:-1], period=14), 2)
-            else:
-                atrs[sym] = round(float(df_item['close'].iloc[-1] * (0.015 if sym in INDEX_NAMES else 0.022)), 2)
 
         lot_map = {sym: int(get_symbol_lot_size(sym)) for sym in asset_data.keys()}
 
@@ -1717,13 +1825,13 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             def __init__(self, trade_date):
                 self.trade_date = trade_date
 
-            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False) -> Dict[str, Any]:
+            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0) -> Dict[str, Any]:
                 oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index)
                 if not oi_res.get('confluent', False):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
                 sym_c = symbol.upper().strip()
                 bhav_ltp = float(oi_res.get('atm_ltp', 0.0) or 0.0)
-                s_atr_bt = float(atrs.get(sym_c, spot_price * (0.015 if is_index else 0.022)))
+                s_atr_bt = float(daily_atr or day_atrs.get((sym_c, self.trade_date), spot_price * (0.015 if is_index else 0.022)))
                 bsm_est = round(0.40 * spot_price * (s_atr_bt / max(1.0, spot_price)) * math.sqrt(7.0), 2)
                 entry_p = round(max(12.0, bhav_ltp if bhav_ltp > 2.0 else bsm_est), 2)
                 if is_index:
@@ -1744,8 +1852,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         t1_pts = round(max(30.0, sl_pts * 1.25), 2)
                         t2_pts = round(max(55.0, sl_pts * 2.25), 2)
                 else:
-                    s_atr = float(atrs.get(sym_c, spot_price * 0.02))
-                    dyn_sl_pct = min(0.0100, max(0.0085, 0.45 * (s_atr / max(1.0, spot_price))))
+                    dyn_sl_pct = min(0.0100, max(0.0085, 0.45 * (s_atr_bt / max(1.0, spot_price))))
                     sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), 0.50 * dyn_sl_pct * spot_price)), 2)
                     t1_pts = round(max(0.22 * entry_p, 0.50 * 0.0135 * spot_price), 2)
                     t2_pts = round(max(0.45 * entry_p, 0.50 * 0.0250 * spot_price), 2)
@@ -1786,8 +1893,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
             for curr_t in day_timestamps:
                 m_mins = curr_t.hour * 60 + curr_t.minute
-                is_m_fresh = (570 <= m_mins <= 645)
-                is_a_fresh = (795 <= m_mins <= 815)
+                is_m_fresh = (m_mins < 700)
 
                 # Update active positions
                 still_open = []
@@ -1827,7 +1933,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         all_closed_trades.append(tr)
                     active_positions = []
 
-                if not (is_m_fresh or is_a_fresh):
+                if not (is_in_index_fresh_signal_window(curr_t) or is_in_stock_fresh_signal_window(curr_t)):
                     continue
 
                 cur_idx_count = m_idx_count if is_m_fresh else a_idx_count
@@ -1851,7 +1957,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 # Evaluate Indices strictly Data-First (Golden Index Window: 09:45-10:45 / 13:15-13:35)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded
                 if cur_idx_count < MAX_INDEX_PER_SLAB and is_in_index_fresh_signal_window(curr_t):
-                    for isym in ['NIFTY', 'BANKNIFTY']:
+                    for isym in INDEX_NAMES:
+                        if cur_idx_count >= MAX_INDEX_PER_SLAB:
+                            break
                         if isym in cur_slab_traded or isym not in asset_data:
                             continue
                         idf = asset_data[isym]
@@ -1861,13 +1969,14 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[isym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        idx_atr = atrs.get(isym, round(spot_eval * 0.015, 2))
+                        idx_atr = day_atrs.get((isym, d), round(spot_eval * 0.015, 2))
                         sig = evaluate_5pillar_index_engine(
                             isym, today_bars, live_q=None, nifty_regime=regime,
                             data_feed=bt_feed, daily_atr=idx_atr,
-                            live_spot_override=float(today_bars['close'].iloc[-1])
+                            live_spot_override=spot_eval
                         )
                         if sig and sig.get('passed', False):
+                            sig['entry_price'] = round(float(today_bars['open'].iloc[-1]), 2)
                             tr = ActiveOptionTrade(sig, curr_t, lot_map)
                             active_positions.append(tr)
                             cur_slab_traded.add(isym)
@@ -1875,9 +1984,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                                 m_idx_count += 1
                             else:
                                 a_idx_count += 1
+                            cur_idx_count += 1
 
-                # Evaluate Stocks strictly Data-First (25m+ minimum runway before slab close so stocks aren't killed by SLOT_END_CLOSE)
-                # Score-rank all passing candidates on this bar before picking (exact parity with Live run_screener)
+                # Evaluate Stocks strictly Data-First (Score-ranked, Zero Lookahead)
                 if cur_stk_count < MAX_STOCKS_PER_SLAB and is_in_stock_fresh_signal_window(curr_t):
                     bar_stk_candidates = []
                     for ssym in stock_syms:
@@ -1890,13 +1999,14 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[ssym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        stock_atr = atrs.get(ssym, round(spot_eval * 0.022, 2))
+                        stock_atr = day_atrs.get((ssym, d), round(spot_eval * 0.022, 2))
                         sig = evaluate_5pillar_stock_engine(
                             ssym, today_bars, live_q=None, nifty_regime=regime,
                             data_feed=bt_feed, daily_atr=stock_atr,
-                            live_spot_override=float(today_bars['close'].iloc[-1])
+                            live_spot_override=spot_eval
                         )
                         if sig and sig.get('passed', False):
+                            sig['entry_price'] = round(float(today_bars['open'].iloc[-1]), 2)
                             bar_stk_candidates.append((ssym, sig))
                     bar_stk_candidates.sort(key=lambda item: float(item[1].get('score', 0.0)), reverse=True)
                     for ssym, sig in bar_stk_candidates:

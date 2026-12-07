@@ -194,8 +194,15 @@ def verify_authoritative_bhavcopy_oi(
     if sub.empty:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_SYMBOL_ROW'}
 
-    cur_exp = sub['XpryDt'].min()
-    exp_df = sub[sub['XpryDt'] == cur_exp]
+    sub = sub.copy()
+    sub['_exp_dt'] = pd.to_datetime(sub['XpryDt'], errors='coerce')
+    if sub['_exp_dt'].notna().any():
+        cur_exp_dt = sub['_exp_dt'].min()
+        exp_df = sub[sub['_exp_dt'] == cur_exp_dt]
+        cur_exp = str(exp_df['XpryDt'].iloc[0])
+    else:
+        cur_exp = sub['XpryDt'].min()
+        exp_df = sub[sub['XpryDt'] == cur_exp]
     lot_size = float(exp_df['NewBrdLotQty'].iloc[0]) if ('NewBrdLotQty' in exp_df.columns and float(exp_df['NewBrdLotQty'].iloc[0]) > 0) else (25.0 if is_index else 250.0)
 
     strike_data = {}
@@ -244,6 +251,9 @@ def verify_authoritative_bhavcopy_oi(
     default_target_dist = 110.0 if (is_index and sym == 'BANKNIFTY') else (50.0 if (is_index and sym == 'FINNIFTY') else (30.0 if (is_index and sym == 'MIDCPNIFTY') else (45.0 if is_index else max(15.0, spot * 0.0135))))
     immediate_target_dist = abs(float(target_price) - spot) if (target_price is not None and abs(float(target_price) - spot) > 0.0) else default_target_dist
 
+    avg_ce_oi = np.mean([strike_data[s]['ce_oi'] for s in upper_4 + [atm_strike]]) or 1.0
+    avg_pe_oi = np.mean([strike_data[s]['pe_oi'] for s in lower_4 + [atm_strike]]) or 1.0
+
     if direction == 'CALL':
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4) if lower_4 else 0.0
         tot_lower_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in lower_4) if lower_4 else 0.0
@@ -257,23 +267,28 @@ def verify_authoritative_bhavcopy_oi(
         is_stock_buying_squeeze_call = (
             (not is_index)
             and (
-                (atm_ce_vol_chk >= 2.5 * max(1.0, atm_ce_oi_chk))
-                or (tot_upper_ce_vol >= 2.0 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 500.0)
+                (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
+                or (tot_upper_ce_vol >= 1.5 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 250.0)
             )
-            and (tot_lower_pe_chg >= 100.0 or has_lower_call_unwind)
+            and (tot_lower_pe_chg >= 50.0 or has_lower_call_unwind or atm_ce_vol_chk >= 200.0)
         )
 
-        # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4)
+        # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4 inside target runway)
         immediate_upper = [s for s in upper_4 if (s - spot) <= immediate_target_dist]
         for s in immediate_upper:
             s_ce = strike_data[s]['ce_oi']
             s_ce_chg = strike_data[s]['ce_chg_oi']
             s_pe = strike_data[s]['pe_oi']
             s_ce_vol = strike_data[s].get('ce_vol', 0.0)
-            is_massive_static_wall = (s_ce >= static_wall_oi and s_ce > 1.50 * max(50.0, s_pe) and s_ce_chg > -0.05 * s_ce and s_ce_vol < 2.0 * s_ce)
-            is_active_wall = (s_ce >= min_wall_oi and s_ce_chg > 0 and ((s_ce > 1.35 * max(50.0, s_pe)) or (s_ce >= 2.0 * min_wall_oi)) and s_ce_vol < 2.0 * s_ce)
+            is_massive_static_wall = (s_ce >= max(static_wall_oi, 2.0 * avg_ce_oi) and s_ce > 1.50 * max(50.0, s_pe) and s_ce_chg > -0.05 * s_ce and s_ce_vol < 1.8 * s_ce)
+            is_active_wall = (s_ce >= max(min_wall_oi, 1.8 * avg_ce_oi) and s_ce_chg > 0 and s_ce > 1.50 * max(50.0, s_pe) and s_ce_vol < 1.8 * s_ce)
             if is_active_wall or is_massive_static_wall:
                 return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_CALL_RESISTANCE_WALL_AT_{int(s)}'}
+
+        # Check 2 & 3 (3-Check Institutional OI Gate): Active Option Liquidity + Hostile Wall-Build Filter + Positioning Score
+        tot_call_vol = atm_ce_vol_chk + sum(strike_data[s].get('ce_vol', 0.0) for s in upper_4[:2])
+        if tot_call_vol <= 0.0:
+            return {'confluent': False, 'score': 0.0, 'reason': 'ZERO_OPTION_VOLUME_LIQUIDITY'}
 
         is_gamma_squeeze = False
         for s in [atm_strike] + upper_4[:2]:
@@ -284,24 +299,17 @@ def verify_authoritative_bhavcopy_oi(
                 is_gamma_squeeze = True
                 break
 
-        upper_prev_ce = max(1.0, upper_ce_oi - tot_upper_ce_chg)
-        atm_prev_ce = max(1.0, float(atm_info['ce_oi']) - float(atm_info['ce_chg_oi']))
-        upper_unwind_pct = (-tot_upper_ce_chg / upper_prev_ce) if tot_upper_ce_chg < 0 else 0.0
-        atm_unwind_pct = (-float(atm_info['ce_chg_oi']) / atm_prev_ce) if atm_info['ce_chg_oi'] < 0 else 0.0
-        has_unwind = ((tot_upper_ce_chg <= -min_unwind) and upper_unwind_pct >= 0.05) or ((atm_info['ce_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_gamma_squeeze
-        has_support = (tot_lower_pe_chg >= min_write) or (atm_info['pe_chg_oi'] >= 0.50 * min_write)
-
-        if not (has_unwind or is_gamma_squeeze or is_stock_buying_squeeze_call):
-            return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING'}
-        if not (has_support or is_stock_buying_squeeze_call):
-            return {'confluent': False, 'score': 0.0, 'reason': 'NO_PUT_SUPPORT_WRITING'}
+        net_pe_flow = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0))
+        net_ce_flow = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0))
+        if (tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg)) and (not is_gamma_squeeze) and (not is_stock_buying_squeeze_call):
+            return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_CALL_WRITING_WALL_BUILD'}
 
         score = 12.0
-        if is_gamma_squeeze:
+        if is_gamma_squeeze or is_stock_buying_squeeze_call:
             score += 4.0
-        if tot_upper_ce_chg <= -(2.0 * min_unwind):
+        if net_ce_flow < 0.0:
             score += 2.0
-        if atm_info['pe_chg_oi'] >= min_write:
+        if net_pe_flow > max(0.0, net_ce_flow):
             score += 2.0
         return {
             'confluent': True,
@@ -327,10 +335,10 @@ def verify_authoritative_bhavcopy_oi(
         is_stock_buying_squeeze_put = (
             (not is_index)
             and (
-                (atm_pe_vol_chk >= 2.5 * max(1.0, atm_pe_oi_chk))
-                or (tot_lower_pe_vol >= 2.0 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 500.0)
+                (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
+                or (tot_lower_pe_vol >= 1.5 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 250.0)
             )
-            and (tot_upper_ce_chg >= 100.0 or has_upper_put_unwind)
+            and (tot_upper_ce_chg >= 50.0 or has_upper_put_unwind or atm_pe_vol_chk >= 200.0)
         )
 
         # Check 1 (OI Gate): Runway-Scoped Put Support Wall (-4 to -1)
@@ -340,10 +348,15 @@ def verify_authoritative_bhavcopy_oi(
             s_pe_chg = strike_data[s]['pe_chg_oi']
             s_ce = strike_data[s]['ce_oi']
             s_pe_vol = strike_data[s].get('pe_vol', 0.0)
-            is_massive_static_wall = (s_pe >= static_wall_oi and s_pe > 1.50 * max(50.0, s_ce) and s_pe_chg > -0.05 * s_pe and s_pe_vol < 2.0 * s_pe)
-            is_active_wall = (s_pe >= min_wall_oi and s_pe_chg > 0 and ((s_pe > 1.35 * max(50.0, s_ce)) or (s_pe >= 2.0 * min_wall_oi)) and s_pe_vol < 2.0 * s_pe)
+            is_massive_static_wall = (s_pe >= max(static_wall_oi, 2.0 * avg_pe_oi) and s_pe > 1.50 * max(50.0, s_ce) and s_pe_chg > -0.05 * s_pe and s_pe_vol < 1.8 * s_pe)
+            is_active_wall = (s_pe >= max(min_wall_oi, 1.8 * avg_pe_oi) and s_pe_chg > 0 and s_pe > 1.50 * max(50.0, s_ce) and s_pe_vol < 1.8 * s_pe)
             if is_active_wall or is_massive_static_wall:
                 return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_PUT_SUPPORT_WALL_AT_{int(s)}'}
+
+        # Check 2 & 3 (3-Check Institutional OI Gate): Active Option Liquidity + Hostile Wall-Build Filter + Positioning Score
+        tot_put_vol = atm_pe_vol_chk + sum(strike_data[s].get('pe_vol', 0.0) for s in lower_4[-2:])
+        if tot_put_vol <= 0.0:
+            return {'confluent': False, 'score': 0.0, 'reason': 'ZERO_OPTION_VOLUME_LIQUIDITY'}
 
         is_panic_squeeze = False
         for s in [atm_strike] + lower_4[-2:]:
@@ -354,24 +367,17 @@ def verify_authoritative_bhavcopy_oi(
                 is_panic_squeeze = True
                 break
 
-        lower_prev_pe = max(1.0, lower_pe_oi - tot_lower_pe_chg)
-        atm_prev_pe = max(1.0, float(atm_info['pe_oi']) - float(atm_info['pe_chg_oi']))
-        lower_unwind_pct = (-tot_lower_pe_chg / lower_prev_pe) if tot_lower_pe_chg < 0 else 0.0
-        atm_unwind_pct = (-float(atm_info['pe_chg_oi']) / atm_prev_pe) if atm_info['pe_chg_oi'] < 0 else 0.0
-        has_unwind = ((tot_lower_pe_chg <= -min_unwind) and lower_unwind_pct >= 0.05) or ((atm_info['pe_chg_oi'] <= -min_unwind) and atm_unwind_pct >= 0.05) or is_panic_squeeze
-        has_support = (tot_upper_ce_chg >= min_write) or (atm_info['ce_chg_oi'] >= 0.50 * min_write)
-
-        if not (has_unwind or is_panic_squeeze or is_stock_buying_squeeze_put):
-            return {'confluent': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING'}
-        if not (has_support or is_stock_buying_squeeze_put):
-            return {'confluent': False, 'score': 0.0, 'reason': 'NO_CALL_RESISTANCE_WRITING'}
+        net_pe_flow = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0))
+        net_ce_flow = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0))
+        if (tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg)) and (not is_panic_squeeze) and (not is_stock_buying_squeeze_put):
+            return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_PUT_WRITING_WALL_BUILD'}
 
         score = 12.0
-        if is_panic_squeeze:
+        if is_panic_squeeze or is_stock_buying_squeeze_put:
             score += 4.0
-        if tot_lower_pe_chg <= -(2.0 * min_unwind):
+        if net_pe_flow < 0.0:
             score += 2.0
-        if atm_info['ce_chg_oi'] >= min_write:
+        if net_ce_flow > max(0.0, net_pe_flow):
             score += 2.0
         return {
             'confluent': True,
@@ -1273,8 +1279,8 @@ class AlphaInstitutionalSwappedScreener:
                 )
                 spot_adverse_confirm = (
                     (spot_entry <= 0 or cur_spot <= 0) or
-                    ((spot_pts_gain <= -(spot_sl_limit * 0.45)) if is_index_trade else (spot_pct_gain <= -(stk_sl_pct * 0.50))) or
-                    (cur_bid <= round(sl_p * 0.96, 2))
+                    ((spot_pts_gain <= -(spot_sl_limit * 0.75)) if is_index_trade else (spot_pct_gain <= -(stk_sl_pct * 0.75))) or
+                    (cur_bid <= round(sl_p * 0.88, 2))
                 )
                 shield_ready_for_exit = was_be_armed_prior or was_profit_locked_prior or (cur_bid < buy_p) or (sl_p < buy_p)
 
