@@ -28,5 +28,7 @@
     "dispatched_2026-12-08_morning_ULTRACEMCO_contract": "ULTRACEMCO26DEC12200CE",
     "ULTRACEMCO": 1796705681.018234,
     "ULTRACEMCO_contract": "ULTRACEMCO26DEC12200CE"
-  }
+  },
+  "eod_journal_dispatched": true,
+  "eod_dispatched_time": "03:35:34 PM IST"
 }
