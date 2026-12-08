@@ -79,7 +79,6 @@ from modules.live_data_feed import (
     get_akamai_status,
     get_ist_time,
     clean_num,
-    calculate_wilder_atr,
     _INDEX_CONSTITUENTS,
     _resolve_yf_ticker_static,
 )
@@ -234,11 +233,11 @@ def compute_bar_delta_proxy(df_slice: pd.DataFrame, is_index: bool = False) -> T
 # =========================================================================
 # PILLAR 3: WYCKOFF MARKET PROFILE & VWAP ENGINE
 # =========================================================================
-def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float, is_index: bool = False) -> Dict[str, float]:
+def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float = 0.0, is_index: bool = False) -> Dict[str, float]:
     """
     Computes Wyckoff Market Profile parameters: VWAP, VAH (Value Area High),
     VAL (Value Area Low), POC (Point of Control), and Price Standard Deviation
-    strictly on closed bars (zero live_bar lookahead).
+    strictly on closed bars (zero live_bar lookahead, Zero ATR).
     """
     prof_df = df_slice.iloc[:-1] if len(df_slice) >= 2 else df_slice
     tp_all = (prof_df['high'] + prof_df['low'] + prof_df['close']) / 3.0
@@ -250,8 +249,8 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float, is_index: b
     tot_w = float(weights.sum())
     vwap_calc = float((tp_all * weights).sum() / max(1.0, tot_w)) if tot_w > 0 else float(tp_all.mean())
     variance = max(0.0, float(((tp_all ** 2) * weights).sum() / max(1.0, tot_w)) - (vwap_calc ** 2)) if tot_w > 0 else float(prof_df['close'].var() or 0.0)
-    std_dev = math.sqrt(variance) if variance > 0 else (0.35 * daily_atr)
     eval_bar = df_slice.iloc[-2] if len(df_slice) >= 2 else df_slice.iloc[-1]
+    std_dev = math.sqrt(variance) if variance > 0 else (0.005 * float(eval_bar['close']))
 
     vwap = float(eval_bar['vwap']) if ('vwap' in eval_bar and pd.notna(eval_bar['vwap']) and float(eval_bar['vwap']) > 0) else vwap_calc
     poc = float(eval_bar['poc']) if ('poc' in eval_bar and pd.notna(eval_bar['poc']) and float(eval_bar['poc']) > 0) else float(tp_all.median())
@@ -320,6 +319,35 @@ def build_nifty_macro_regime(
 # =========================================================================
 # MODULE 1: DEDICATED 5-PILLAR INSTITUTIONAL STOCK ENGINE (216 F&O STOCKS)
 # =========================================================================
+def _compute_graduated_p3_score(
+    is_breakout: bool,
+    level_clear: bool,
+    vwap_dist_pct: float,
+    rel_strength_pct: float,
+    poc_aligned: bool
+) -> float:
+    """Graduated Market Profile Pillar-3 score (12.0-25.0) rewarding clean structure & sweet-spot extension."""
+    score = 14.0 if is_breakout else 13.0
+    score += 4.0 if level_clear else 1.0
+    av = abs(float(vwap_dist_pct))
+    if 0.25 <= av <= 1.25:
+        score += 4.0
+    elif av <= 1.65:
+        score += 2.5
+    elif av <= 2.00:
+        score += 1.0
+    if poc_aligned and abs(float(rel_strength_pct)) >= 1.50:
+        score += 3.0
+    elif poc_aligned:
+        score += 1.5
+    return round(min(25.0, max(12.0, score)), 2)
+
+
+def _compute_graduated_p4_score(oi_score: float, fut_bonus: float = 0.0) -> float:
+    """Graduated Option Chain Pillar-4 score (5.0-25.0) with zero artificial floor inflation."""
+    return round(min(25.0, max(5.0, (float(oi_score) - 3.5) * 1.52 + float(fut_bonus))), 2)
+
+
 def _passes_gate5_candle(
     direction: str, eval_open: float, eval_high: float, eval_low: float, eval_close: float,
     bar_rng: float, range_expansion: float, body_ratio: float,
@@ -367,7 +395,7 @@ def evaluate_5pillar_stock_engine(
     live_q: Optional[Dict[str, Any]],
     nifty_regime: Dict[str, Any],
     data_feed: LiveMarketDataFeed,
-    daily_atr: float,
+    daily_atr: float = 0.0,
     live_spot_override: Optional[float] = None,
     pct_change_override: Optional[float] = None,
     opt_override: Optional[Dict[str, Any]] = None,
@@ -377,13 +405,7 @@ def evaluate_5pillar_stock_engine(
     """
     ========================================================================================
     DEDICATED 5-PILLAR INSTITUTIONAL STOCK ENGINE
-    DATA FIRST, CANDLE LAST!
-    
-    1. PILLAR 1: Volume & Cash Turnover Gate (Turnover 15m >= 5-10 Cr, RVOL >= 1.25x)
-    2. PILLAR 2: CVD / BVC Delta Gate (Directional, ZERO abs(), strictly positive/negative)
-    3. PILLAR 3: Volume Profile & VWAP Gate (CALL: Close > VWAP & Close >= VAH; PUT: Close < VWAP & Close <= VAL)
-    4. PILLAR 4: Live Option Chain OI Confluence Gate (Full +-4 strike runway unwinding & wall checks)
-    5. PILLAR 5: Execution Timing Guard (Sanity timing at the very end, NEVER a candle shape filter)
+    PILLARS 1-4 ZERO CANDLE, ZERO ATR, PILLAR 5 CANDLE STRICTLY LAST!
     ========================================================================================
     """
     sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
@@ -394,32 +416,19 @@ def evaluate_5pillar_stock_engine(
 
     eval_bar = df_slice.iloc[-2]
     live_bar = df_slice.iloc[-1]
-    prev_bar = df_slice.iloc[-3]
     comp_bars = df_slice.iloc[:-2].tail(min(8, len(df_slice) - 2))
     if len(comp_bars) < 3:
         return None
 
     eval_close = float(eval_bar['close'])
-    eval_open = float(eval_bar['open'])
-    eval_high = float(eval_bar['high'])
-    eval_low = float(eval_bar['low'])
     eval_vol = float(eval_bar.get('volume', 0.0))
-    bar_rng = max(0.01, eval_high - eval_low)
 
-    prev_close = float(prev_bar['close'])
-    prev_open = float(prev_bar['open'])
-    prev_high = float(prev_bar['high'])
-    prev_low = float(prev_bar['low'])
     live_q_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
     live_spot = float(live_spot_override) if live_spot_override is not None else (live_q_spot if live_q_spot > 0.0 else float(live_bar['close']))
 
     # Price Floor (Instantly eliminates illiquid penny options)
     if live_spot < MIN_STOCK_PRICE:
         return None
-
-    if float(daily_atr or 0.0) <= 0.0:
-        return None
-    atr = float(daily_atr)
 
     # Intraday Day Open / High / Low (strictly closed bars up to eval_bar, zero live_bar lookahead)
     if hasattr(df_slice.index, 'date'):
@@ -534,11 +543,6 @@ def evaluate_5pillar_stock_engine(
     if (not breakout_vol_ok) and (not pullback_vol_ok):
         return None
 
-    # ATR Volatility Floor (>= 2.20% daily ATR so Balanced % Target/BE clears spread+theta cleanly)
-    atr_pct = (atr / max(1.0, eval_close)) * 100.0
-    if atr_pct < 2.20:
-        return None
-
     # Fail-Closed Direction Selection & Relative Alpha + RS Leader Decoupling
     if nifty_regime.get('nifty_pct') is None:
         return None
@@ -585,8 +589,8 @@ def evaluate_5pillar_stock_engine(
     near_cvd_high = cvd_data['near_cvd_high']
     near_cvd_low = cvd_data['near_cvd_low']
 
-    # Profile & Value Area parameters (Pure Volume-Price Math)
-    prof = compute_volume_profile(df_slice, daily_atr=atr, is_index=False)
+    # Profile & Value Area parameters (Pure Volume-Price Math, Zero ATR)
+    prof = compute_volume_profile(df_slice, is_index=False)
     vwap = prof['vwap']
     vah = prof['vah']
     val = prof['val']
@@ -679,6 +683,11 @@ def evaluate_5pillar_stock_engine(
         is_breakout = False
         is_vwap_pullback = False
         is_reversal = False
+        max_vwap_ext = 1.50
+        aft_req_prev_c = 0.0
+        aft_call_data_ok = False
+        std_vah_data_ok = False
+        chk_pb_dist_c = vwap_dist_pct
 
         if direction == 'CALL':
             # Fail-Closed Nifty Macro VWAP + CVD Alignment (Strict Nifty VWAP Side Sync; extreme >=3.2% / 8x RVOL institutional shocks may decouple)
@@ -708,11 +717,10 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # Two Institutional Breakout Paths + Strict Early CALL VWAP Pullback Reclaim (Pure Data only in Gate 3; prior-candle checks deferred to Gate 5)
-            gate5_candle_sync_ok = True
+            # Two Institutional Breakout Paths + Strict Early CALL VWAP Pullback Reclaim (ZERO candle checks & ZERO ATR in Gate 3!)
             pincer_call_release = pdh_clear and is_rs_leader_call and (abs(pct_day_open) <= 3.50)
-            max_vwap_ext = min(2.00 if pincer_call_release else 1.85, max(1.75 if pincer_call_release else 1.65, round((0.75 if pincer_call_release else 0.70) * atr_pct, 2))) if is_rs_leader_call else min(1.60, max(1.15, round(0.55 * atr_pct, 2)))
-            min_gap_runway = min(0.0120, (atr * 0.50) / max(1.0, eval_close))
+            max_vwap_ext = 2.00 if pincer_call_release else (1.80 if is_rs_leader_call else 1.50)
+            min_gap_runway = 0.0085
             orh_recovery_clear = (day_open < pdh_f * 0.992) and (eval_mins >= 585) and (eval_close >= (orh_30m * 1.0005)) and (((pdh_f - eval_close) / eval_close) >= min_gap_runway)
             aft_req_prev_c = (vwap_aft * 0.998) if (vwap_aft is not None and is_rs_leader_call) else ((vah_aft * 0.999) if vah_aft is not None else 0.0)
             aft_call_data_ok = (
@@ -720,17 +728,11 @@ def evaluate_5pillar_stock_engine(
                 real_rvol >= 2.00 and (0.25 <= vwap_aft_dist_pct <= 1.80) and
                 (eval_close >= vah_aft)
             )
-            aft_call_prev_ok = (prev_close >= aft_req_prev_c) if aft_call_data_ok else False
             std_vah_data_ok = (eval_close > vwap) if eval_mins < 582 else (eval_close >= vah)
-            std_vah_prev_ok = True if eval_mins < 582 else (prev_close >= (vah * 0.999))
             vah_accepted = std_vah_data_ok or aft_call_data_ok
             vwap_band_ok = (0.25 <= vwap_dist_pct <= max_vwap_ext) or aft_call_data_ok
             if (not pullback_rev_flow_only) and breakout_vol_ok and vwap_band_ok and vah_accepted and eval_close >= (poc * 0.998) and (pdh_clear or orh_recovery_clear):
                 is_breakout = True
-                if eval_mins >= 582:
-                    std_ok = ((0.25 <= vwap_dist_pct <= max_vwap_ext) and std_vah_data_ok and std_vah_prev_ok)
-                    aft_ok = (aft_call_data_ok and aft_call_prev_ok)
-                    gate5_candle_sync_ok = (std_ok or aft_ok)
 
             wave1_proven_call = (
                 pdh_clear
@@ -745,7 +747,6 @@ def evaluate_5pillar_stock_engine(
                 if (0.75 <= rel_alpha_pct <= 3.00) and (real_rvol >= 1.80) and (-0.15 <= chk_pb_dist_c <= 0.75):
                     if (eval_close >= (chk_vwap_ref * 0.999)) and (eval_bvc >= 0.40) and (delta_inflection >= 0.15) and (session_cvd > 0.0):
                         is_vwap_pullback = True
-                        gate5_candle_sync_ok = (min(eval_low, prev_low) <= (chk_vwap_ref * 1.004))
 
             if not (is_breakout or is_vwap_pullback):
                 continue
@@ -753,16 +754,22 @@ def evaluate_5pillar_stock_engine(
             if nifty_regime.get('is_nifty_frozen', False) and is_breakout and real_rvol < 2.25:
                 continue
 
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted breakouts >1.35x ATR; permits 1.55x only on PDH-cleared RS leaders)
-            max_fuel_atr = (1.55 if pincer_call_release else (1.50 if is_rs_leader_call else 1.35))
-            if is_breakout and slab_fuel_pct > (atr_pct * max_fuel_atr):
+            # Zero-ATR Fixed % Anti-Ask-Chase & Session Exhaustion Guard
+            max_fuel_pct = (4.20 if pincer_call_release else (3.80 if is_rs_leader_call else 3.20))
+            if is_breakout and slab_fuel_pct > max_fuel_pct:
                 continue
             if live_spot < (eval_close * 0.9965):
                 continue
             if is_breakout and (((live_spot - eval_close) / max(1.0, eval_close) > 0.0120) or (live_vwap_pct > max(max_vwap_ext + 0.50, 2.25))):
                 continue
 
-            p3_score = 25.0 if is_breakout else (24.0 if is_vwap_pullback else 22.0)
+            p3_score = _compute_graduated_p3_score(
+                is_breakout=is_breakout,
+                level_clear=pdh_clear,
+                vwap_dist_pct=vwap_dist_pct,
+                rel_strength_pct=rel_alpha_pct,
+                poc_aligned=(eval_close >= (poc * 0.998))
+            )
 
         else:  # PUT
             # Fail-Closed Nifty Macro VWAP + CVD Alignment (Strict Nifty VWAP Side Sync; extreme <=-3.2% / 8x RVOL institutional shocks may decouple)
@@ -792,8 +799,7 @@ def evaluate_5pillar_stock_engine(
             if wall_blocked:
                 continue
 
-            # PUT BASE_BREAKOUT disabled on stocks (31.6% WR, -Rs 31,818 in 60d Top-45); Stock shorts enter strictly via VWAP_PULLBACK_RECLAIM (83.3% WR)
-            gate5_candle_sync_ok = True
+            # PUT BASE_BREAKOUT disabled on stocks; Stock shorts enter strictly via VWAP_PULLBACK_RECLAIM (ZERO candle checks & ZERO ATR in Gate 3!)
             wave1_proven_put = (
                 pdl_clear
                 or (day_low_prior <= pdl_f * 1.005)
@@ -805,18 +811,23 @@ def evaluate_5pillar_stock_engine(
                 if (rel_alpha_pct <= -1.50) and (real_rvol >= 1.50) and (-0.85 <= chk_pb_dist_p <= 0.15):
                     if (eval_close <= (chk_vwap_ref * 1.001)) and (eval_bvc <= -0.35) and (delta_inflection <= -0.15):
                         is_vwap_pullback = True
-                        gate5_candle_sync_ok = (max(eval_high, prev_high) >= (chk_vwap_ref * 0.996))
 
             if not is_vwap_pullback:
                 continue
 
-            # Anti-Ask-Chase & Slab ATR Exhaustion Guard (blocks exhausted pullbacks >1.60x ATR)
-            if slab_fuel_pct > (atr_pct * 1.60):
+            # Zero-ATR Fixed % Anti-Ask-Chase & Session Exhaustion Guard
+            if slab_fuel_pct > 3.80:
                 continue
             if live_spot > (eval_close * 1.0035):
                 continue
 
-            p3_score = 24.0
+            p3_score = _compute_graduated_p3_score(
+                is_breakout=False,
+                level_clear=pdl_clear,
+                vwap_dist_pct=chk_pb_dist_p,
+                rel_strength_pct=rel_alpha_pct,
+                poc_aligned=(eval_close <= (poc * 1.002))
+            )
 
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
@@ -831,24 +842,14 @@ def evaluate_5pillar_stock_engine(
         else:
             if not getattr(data_feed, 'is_backtest', False):
                 time.sleep(1.0)
-            if isinstance(data_feed, LiveMarketDataFeed):
-                opt = data_feed.compute_option_pricing(
-                    spot_price=eval_close,
-                    direction=direction,
-                    symbol=sym_clean,
-                    target_price=target_price,
-                    is_index=False,
-                    daily_atr=atr
-                )
-            else:
-                opt = data_feed.compute_option_pricing(
-                    spot_price=eval_close,
-                    direction=direction,
-                    symbol=sym_clean,
-                    target_price=target_price,
-                    is_index=False,
-                    daily_atr=atr
-                )
+            opt = data_feed.compute_option_pricing(
+                spot_price=eval_close,
+                direction=direction,
+                symbol=sym_clean,
+                target_price=target_price,
+                is_index=False,
+                daily_atr=0.0
+            )
 
         if not opt or not opt.get('is_liquid', False):
             continue
@@ -857,16 +858,36 @@ def evaluate_5pillar_stock_engine(
         if is_straddle_pinning_chop(opt.get('atm_info', {}), 500.0):
             continue  # Market maker equilibrium chop trap veto
 
-        p4_score = 0.0 if skip_gate4 else round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35)), 2)
+        p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt.get('oi_score', 10.0)))
 
         # ---------------------------------------------------------------------
-        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION & ADVERSE-CRASH GUARD
-        # Phase 1 (skip_gate4=True) returns STRICTLY ON PURE DATA (Pillars 1-3)
-        # so Gate 5 Candle NEVER filters or ranks stocks before Gate 4 +-4 OI!
+        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION, CANDLE STRUCTURE & ADVERSE GUARD
+        # Evaluated strictly AFTER Pure Data Gates 1-4 pass; ZERO candle inspection in Phase 1!
         # ---------------------------------------------------------------------
         if skip_gate4:
             p5_score = 0.0
         else:
+            prev_bar = df_slice.iloc[-3]
+            prev_close = float(prev_bar['close'])
+            prev_high = float(prev_bar['high'])
+            prev_low = float(prev_bar['low'])
+            eval_open = float(eval_bar['open'])
+            eval_high = float(eval_bar['high'])
+            eval_low = float(eval_bar['low'])
+            bar_rng = max(0.01, eval_high - eval_low)
+
+            gate5_candle_sync_ok = True
+            if direction == 'CALL':
+                if is_breakout and eval_mins >= 582:
+                    std_ok = ((0.25 <= vwap_dist_pct <= max_vwap_ext) and std_vah_data_ok and (prev_close >= (vah * 0.999)))
+                    aft_ok = (aft_call_data_ok and (prev_close >= aft_req_prev_c))
+                    gate5_candle_sync_ok = (std_ok or aft_ok)
+                elif is_vwap_pullback:
+                    gate5_candle_sync_ok = (min(eval_low, prev_low) <= (chk_vwap_ref * 1.004))
+            else:
+                if is_vwap_pullback:
+                    gate5_candle_sync_ok = (max(eval_high, prev_high) >= (chk_vwap_ref * 0.996))
+
             if not gate5_candle_sync_ok:
                 continue
 
@@ -904,7 +925,7 @@ def evaluate_5pillar_stock_engine(
         # =====================================================================
         # TOTAL 5-PILLAR INSTITUTIONAL SCORE CALCULATION
         # =====================================================================
-        total_score = round(p1_score + p2_score + p3_score + p4_score + p5_score, 2)
+        total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
         min_req_score = (INSTITUTIONAL_STOCK_THRESHOLD - 25.0) if skip_gate4 else INSTITUTIONAL_STOCK_THRESHOLD
 
         if total_score >= min_req_score:
@@ -923,7 +944,7 @@ def evaluate_5pillar_stock_engine(
                     'p4_oi': p4_score,
                     'p5_candle': p5_score
                 },
-                'stock_atr': atr,
+                'stock_atr': 0.0,
                 'rvol': real_rvol,
                 'turnover_15m': round(turnover_15m, 2),
                 'vwap': round(vwap, 2),
@@ -948,7 +969,7 @@ def evaluate_5pillar_index_engine(
     live_q: Optional[Dict[str, Any]],
     nifty_regime: Dict[str, Any],
     data_feed: LiveMarketDataFeed,
-    daily_atr: float,
+    daily_atr: float = 0.0,
     live_spot_override: Optional[float] = None,
     bulk_snapshot: Optional[Dict[str, Any]] = None,
     opt_override: Optional[Dict[str, Any]] = None,
@@ -957,13 +978,7 @@ def evaluate_5pillar_index_engine(
     """
     ========================================================================================
     DEDICATED 5-PILLAR INSTITUTIONAL INDEX ENGINE (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY)
-    DATA FIRST, CANDLE LAST!
-    
-    1. PILLAR 1: Range RVOL & Point Range Floor Gate
-    2. PILLAR 2: True Range CVD Delta Gate (Directional, ZERO abs())
-    3. PILLAR 3: Volume Profile & VWAP Gate (Acceptance beyond VAH/VAL)
-    4. PILLAR 4: Live Option Chain Confluence & Banking Heavyweight Confluence
-    5. PILLAR 5: 3-Minute Candle Price Action Trigger (AT THE VERY END)
+    PILLARS 1-4 ZERO CANDLE, ZERO ATR, PILLAR 5 CANDLE STRICTLY LAST!
     ========================================================================================
     """
     sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
@@ -974,25 +989,10 @@ def evaluate_5pillar_index_engine(
 
     eval_bar = df_slice.iloc[-2]
     live_bar = df_slice.iloc[-1]
-    prev_bar = df_slice.iloc[-3]
-    comp_bars = df_slice.iloc[:-2].tail(min(8, len(df_slice) - 2))
 
     eval_close = float(eval_bar['close'])
-    eval_open = float(eval_bar['open'])
-    eval_high = float(eval_bar['high'])
-    eval_low = float(eval_bar['low'])
-    bar_rng = max(0.5, eval_high - eval_low)
-
-    prev_close = float(prev_bar['close'])
-    prev_open = float(prev_bar['open'])
-    prev_high = float(prev_bar['high'])
-    prev_low = float(prev_bar['low'])
     live_q_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
     live_spot = float(live_spot_override) if live_spot_override is not None else (live_q_spot if live_q_spot > 0.0 else float(live_bar['close']))
-
-    if float(daily_atr or 0.0) <= 0.0:
-        return None
-    atr = float(daily_atr)
 
     if hasattr(df_slice.index, 'date'):
         today_date = df_slice.index[-1].date()
@@ -1062,14 +1062,16 @@ def evaluate_5pillar_index_engine(
             return None
         p1_score = round(min(25.0, 10.0 + min(15.0, idx_rvol * 5.0)), 2)
     else:
-        comp_rngs = comp_clean['high'] - comp_clean['low']
-        median_rng = float(comp_rngs.median()) if len(comp_rngs) > 0 else (45.0 if sym_clean == 'BANKNIFTY' else (10.0 if sym_clean == 'MIDCPNIFTY' else 15.0))
-        idx_rvol_floor = 15.0 if sym_clean == 'BANKNIFTY' else (5.0 if sym_clean == 'MIDCPNIFTY' else 8.0)
-        idx_rvol = round(bar_rng / max(idx_rvol_floor, median_rng), 2)
+        # Zero single-candle fallback in Gate 1: use multi-bar (15m) closing spot displacement when constituent volume is absent
+        cl_series = df_slice.iloc[:-1]['close'].astype(float)
+        spot_disp_15m = abs(eval_close - float(cl_series.iloc[-6 if len(cl_series) >= 6 else 0]))
+        prior_disps = cl_series.diff(5).abs().dropna()
+        med_disp = float(prior_disps.median()) if len(prior_disps) > 0 else (65.0 if sym_clean == 'BANKNIFTY' else (15.0 if sym_clean == 'MIDCPNIFTY' else 25.0))
+        disp_floor = 25.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
+        idx_rvol = round(spot_disp_15m / max(disp_floor, med_disp), 2)
         if idx_rvol < min_idx_rvol:
             return None
-        min_idx_rng_fb = 35.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
-        p1_score = round(min(25.0, 12.0 + min(13.0, max(0.0, (bar_rng - min_idx_rng_fb) / min_idx_rng_fb * 12.0))), 2)
+        p1_score = round(min(25.0, 10.0 + min(15.0, idx_rvol * 5.0)), 2)
 
     # =========================================================================
     # GATE 2 (100% DATA): TRUE RANGE SESSION CVD & BANKING HEAVYWEIGHT CONFLUENCE
@@ -1139,8 +1141,8 @@ def evaluate_5pillar_index_engine(
     if not directions_to_test:
         return None
 
-    # Profile & Value Area parameters
-    prof = compute_volume_profile(df_slice, daily_atr=atr, is_index=True)
+    # Profile & Value Area parameters (Zero ATR)
+    prof = compute_volume_profile(df_slice, is_index=True)
     vwap = prof['vwap']
     vah = prof['vah']
     val = prof['val']
@@ -1183,12 +1185,12 @@ def evaluate_5pillar_index_engine(
 
         # ---------------------------------------------------------------------
         # GATE 3 (100% DATA): PURE NUMERICAL LEVELS, VWAP BAND & WALL CLEARANCE
-        # ZERO candle checks (no eval_open, no retest_bounce, no candle streak)
+        # ZERO candle checks (no eval_open/high/low, no prev_close/high/low, no ATR)
         # ---------------------------------------------------------------------
         is_breakout = False
         is_vwap_pullback = False
         is_reversal = False
-        idx_gate5_candle_sync_ok = True
+        idx_buffer = 30.0 if sym_clean == 'BANKNIFTY' else 12.0
 
         if direction == 'CALL':
             res_walls = []
@@ -1208,18 +1210,21 @@ def evaluate_5pillar_index_engine(
             vah_idx_data_ok = (eval_close >= (vwap + 0.50 * idx_std_dev)) if eval_mins < 582 else (eval_close >= vah)
             if (0.20 <= vwap_dist_pct <= 1.50) and vah_idx_data_ok:
                 is_breakout = True
-                idx_gate5_candle_sync_ok = True if eval_mins < 582 else (prev_close >= (vah * 0.999))
 
-            idx_buffer = 30.0 if sym_clean == 'BANKNIFTY' else 12.0
             if (not is_breakout) and (eval_mins >= 585) and ((day_high_prior - eval_close) >= (min_idx_runway * 0.45)):
                 if (-0.10 <= vwap_dist_pct <= 0.35) and (eval_close >= (vwap * 0.9995)):
                     if (eval_bvc >= 0.30) and (delta_inflection >= 0.10):
                         is_vwap_pullback = True
-                        idx_gate5_candle_sync_ok = (min(eval_low, prev_low) <= (vwap + idx_buffer))
 
             if not (is_breakout or is_vwap_pullback):
                 continue
-            p3_score = 25.0 if is_breakout else 24.0
+            p3_score = _compute_graduated_p3_score(
+                is_breakout=is_breakout,
+                level_clear=(pdh is not None and pdh > 0 and eval_close >= (pdh * 0.9995)),
+                vwap_dist_pct=vwap_dist_pct,
+                rel_strength_pct=pct_change,
+                poc_aligned=(eval_close >= (poc * 0.998))
+            )
         else:  # PUT
             sup_walls = []
             if pdl is not None and pdl > 0:
@@ -1238,18 +1243,21 @@ def evaluate_5pillar_index_engine(
             val_idx_data_ok = (eval_close <= (vwap - 0.50 * idx_std_dev)) if eval_mins < 582 else (eval_close <= val)
             if (-1.50 <= vwap_dist_pct <= -0.20) and val_idx_data_ok:
                 is_breakout = True
-                idx_gate5_candle_sync_ok = True if eval_mins < 582 else (prev_close <= (val * 1.001))
 
-            idx_buffer = 30.0 if sym_clean == 'BANKNIFTY' else 12.0
             if (not is_breakout) and (eval_mins >= 585) and ((eval_close - day_low_prior) >= (min_idx_runway * 0.45)):
                 if (-0.35 <= vwap_dist_pct <= 0.10) and (eval_close <= (vwap * 1.0005)):
                     if (eval_bvc <= -0.30) and (delta_inflection <= -0.10):
                         is_vwap_pullback = True
-                        idx_gate5_candle_sync_ok = (max(eval_high, prev_high) >= (vwap - idx_buffer))
 
             if not (is_breakout or is_vwap_pullback):
                 continue
-            p3_score = 25.0 if is_breakout else 24.0
+            p3_score = _compute_graduated_p3_score(
+                is_breakout=is_breakout,
+                level_clear=(pdl is not None and pdl > 0 and eval_close <= (pdl * 1.0005)),
+                vwap_dist_pct=vwap_dist_pct,
+                rel_strength_pct=pct_change,
+                poc_aligned=(eval_close <= (poc * 1.002))
+            )
 
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
@@ -1268,7 +1276,7 @@ def evaluate_5pillar_index_engine(
                 symbol=sym_clean,
                 target_price=target_price,
                 is_index=True,
-                daily_atr=atr
+                daily_atr=0.0
             )
 
         if not opt or not opt.get('is_liquid', False):
@@ -1293,12 +1301,33 @@ def evaluate_5pillar_index_engine(
                 if (direction == 'CALL' and f_chg > 0.05 and const_3bar > 0.0) or (direction == 'PUT' and f_chg < -0.05 and const_3bar < 0.0):
                     fut_bonus = 1.5
 
-        p4_score = round(min(25.0, max(12.0, float(opt.get('oi_score', 14.0)) * 1.35 + fut_bonus)), 2)
+        p4_score = _compute_graduated_p4_score(float(opt.get('oi_score', 10.0)), fut_bonus=fut_bonus)
 
         # ---------------------------------------------------------------------
         # GATE 5 (CANDLE STRICTLY LAST!): INDEX MOMENTUM IMPULSE & ADVERSE GUARD
         # Evaluated strictly AFTER Data Gates 1-4 have ALL fully passed!
         # ---------------------------------------------------------------------
+        prev_bar = df_slice.iloc[-3]
+        prev_close = float(prev_bar['close'])
+        prev_high = float(prev_bar['high'])
+        prev_low = float(prev_bar['low'])
+        eval_open = float(eval_bar['open'])
+        eval_high = float(eval_bar['high'])
+        eval_low = float(eval_bar['low'])
+        bar_rng = max(0.5, eval_high - eval_low)
+
+        idx_gate5_candle_sync_ok = True
+        if direction == 'CALL':
+            if is_breakout and eval_mins >= 582:
+                idx_gate5_candle_sync_ok = (prev_close >= (vah * 0.999))
+            elif is_vwap_pullback:
+                idx_gate5_candle_sync_ok = (min(eval_low, prev_low) <= (vwap + idx_buffer))
+        else:
+            if is_breakout and eval_mins >= 582:
+                idx_gate5_candle_sync_ok = (prev_close <= (val * 1.001))
+            elif is_vwap_pullback:
+                idx_gate5_candle_sync_ok = (max(eval_high, prev_high) >= (vwap - idx_buffer))
+
         if not idx_gate5_candle_sync_ok:
             continue
 
@@ -1326,7 +1355,7 @@ def evaluate_5pillar_index_engine(
         # =====================================================================
         # TOTAL 5-PILLAR INSTITUTIONAL SCORE CALCULATION
         # =====================================================================
-        total_score = round(p1_score + p2_score + p3_score + p4_score + p5_score, 2)
+        total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
 
         if total_score >= INSTITUTIONAL_INDEX_THRESHOLD:
             return {
@@ -1343,7 +1372,7 @@ def evaluate_5pillar_index_engine(
                     'p4_oi': p4_score,
                     'p5_candle': p5_score
                 },
-                'stock_atr': atr,
+                'stock_atr': 0.0,
                 'rvol': idx_rvol,
                 'vwap': round(vwap, 2),
                 'vah': round(vah, 2),
@@ -1422,8 +1451,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_prior_c = df_nifty.attrs.get('prior_close', None)
                 closed_5 = df_nifty.iloc[:-1].tail(5) if len(df_nifty) >= 6 else df_nifty.tail(5)
                 rng_15m = float(closed_5['high'].max() - closed_5['low'].min())
-                nifty_atr = self.get_stock_atr('NIFTY') or 150.0
-                n_prof = compute_volume_profile(df_nifty, daily_atr=nifty_atr, is_index=True)
+                n_prof = compute_volume_profile(df_nifty, is_index=True)
                 n_cvd = compute_real_session_cvd(df_nifty, is_index=True)
                 # Use strictly closed eval bar for Live vs Backtest parity; only enrich missing prior_close from bulk snapshot
                 n_close = float(df_nifty.iloc[-2]['close'])
@@ -1514,14 +1542,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if (not ignore_window) and self.is_already_dispatched(idx, ist_now):
                     continue
                 df = self.data_feed.get_live_intraday_bars(idx)
-                atr = self.get_stock_atr(idx, bulk.get(idx))
                 res = evaluate_5pillar_index_engine(
                     symbol=idx,
                     df_slice=df,
                     live_q=_sync_live_q_from_1m(bulk.get(idx), df),
                     nifty_regime=regime,
                     data_feed=self.data_feed,
-                    daily_atr=atr,
                     bulk_snapshot=bulk
                 )
                 if res and res.get('passed', False):
@@ -1552,7 +1578,6 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 df = self.data_feed.get_live_intraday_bars(sym_clean)
                 if df is None or len(df) < 5:
                     return None
-                atr = self.get_stock_atr(sym_clean, bulk.get(sym_clean))
                 live_q = _sync_live_q_from_1m(bulk.get(sym_clean), df)
                 sig = evaluate_5pillar_stock_engine(
                     symbol=sym_clean,
@@ -1560,11 +1585,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     live_q=live_q,
                     nifty_regime=regime,
                     data_feed=self.data_feed,
-                    daily_atr=atr,
                     skip_gate4=True
                 )
                 if sig and sig.get('passed', False):
-                    return (sig, df, live_q, atr)
+                    return (sig, df, live_q)
                 return None
             except Exception:
                 return None
@@ -1577,7 +1601,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             phase1_hits.sort(key=lambda item: float(item[0].get('score', 0.0)), reverse=True)
             target_cap = rem_stk_slots if not ignore_window else MAX_STOCKS_PER_SLAB
             phase2_t0 = time.time()
-            for sig_p1, df_s, lq_s, atr_s in phase1_hits[:10]:
+            for sig_p1, df_s, lq_s in phase1_hits[:12]:
                 if len(stock_candidates) >= max(1, target_cap):
                     break
                 if (time.time() - phase2_t0) > 95.0:
@@ -1589,7 +1613,6 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     live_q=lq_s,
                     nifty_regime=regime,
                     data_feed=self.data_feed,
-                    daily_atr=atr_s,
                     target_direction=sig_p1['direction'],
                     skip_gate4=False
                 )
@@ -1778,46 +1801,16 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             print("ERROR: NIFTY 3-minute data missing. Aborting backtest.")
             return pd.DataFrame()
 
-        # Pre-fetch real 2-month completed daily bars for past-only 14-day Wilder ATR (Zero synthetic spot*0.022 ATR)
-        daily_2m_map: Dict[str, pd.DataFrame] = {}
-        try:
-            tk_map = {_resolve_yf_ticker_static(s): s for s in asset_data.keys()}
-            if tk_map:
-                df_2m = yf.download(list(tk_map.keys()), period='2mo', interval='1d', progress=False, threads=True, auto_adjust=False)
-                if df_2m is not None and not df_2m.empty:
-                    if df_2m.index.tz is not None:
-                        df_2m.index = df_2m.index.tz_convert('Asia/Kolkata')
-                    for tk_s, sym_u in tk_map.items():
-                        try:
-                            if len(tk_map) == 1:
-                                sub_d = df_2m[['High', 'Low', 'Close']].dropna()
-                            else:
-                                sub_d = pd.DataFrame({
-                                    'High': df_2m['High'][tk_s],
-                                    'Low': df_2m['Low'][tk_s],
-                                    'Close': df_2m['Close'][tk_s],
-                                }).dropna()
-                            if not sub_d.empty:
-                                sub_d.columns = ['high', 'low', 'close']
-                                daily_2m_map[sym_u] = sub_d
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-        # Enrich cached 3-min bars with multi-day context (PDH/PDL, hist_slot_vol, CLV delta & intraday CVD)
+        # Zero-ATR Backtest Context: Enrich cached 3-min bars with multi-day context (PDH/PDL, hist_slot_vol, CLV delta & intraday CVD)
         sym_day_levels: Dict[str, Dict[Any, Dict[str, float]]] = {}
         enriched_data: Dict[str, pd.DataFrame] = {}
-        day_atrs: Dict[Tuple[str, Any], float] = {}
         for sym, raw_df in asset_data.items():
             df_e = raw_df.copy().sort_index()
             is_idx = sym in INDEX_NAMES
             dates_list = sorted(list(set(df_e.index.date)))
 
-            # Prior day & 3-day high/low and per-day past-only 14-day Wilder ATR (zero future leakage)
+            # Prior day & 3-day high/low (zero future leakage, Zero ATR)
             lvl_map = {}
-            daily_ohlc = df_e.groupby(df_e.index.date).agg({'high': 'max', 'low': 'min', 'close': 'last'})
-            hist_daily = daily_2m_map.get(sym)
             for idx_d, dt_d in enumerate(dates_list):
                 prior_dates = dates_list[max(0, idx_d - 3):idx_d]
                 if prior_dates:
@@ -1832,16 +1825,6 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     }
                 else:
                     lvl_map[dt_d] = {'pdh': None, 'pdl': None, 'prior_close': None, 'prior_3d_high': None, 'prior_3d_low': None}
-
-                real_atr = 0.0
-                if hist_daily is not None and not hist_daily.empty:
-                    past_d = hist_daily[hist_daily.index.date < dt_d]
-                    if len(past_d) >= 5:
-                        real_atr = round(calculate_wilder_atr(past_d.tail(25), period=14), 2)
-                if real_atr <= 0.0 and idx_d >= 3:
-                    real_atr = round(calculate_wilder_atr(daily_ohlc.iloc[:idx_d].tail(25), period=14), 2)
-                if real_atr > 0.0:
-                    day_atrs[(sym, dt_d)] = real_atr
             sym_day_levels[sym] = lvl_map
 
             # Historical slot average volume (prior 5 sessions matching HH:MM)
@@ -1986,9 +1969,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 bhav_ltp = float(oi_res.get('atm_ltp', 0.0) or 0.0)
                 if bhav_ltp <= 0.50:
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_BHAV_LTP'}
-                s_atr_bt = float(daily_atr or day_atrs.get((sym_c, self.trade_date), 0.0))
-                if s_atr_bt <= 0.0:
-                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_REAL_ATR'}
+                if (not is_index) and bhav_ltp < 12.0:
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_12'}
                 entry_p = round(bhav_ltp, 2)
                 if is_index:
                     if 'BANK' in sym_c:
@@ -2008,9 +1990,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         t1_pts = round(max(30.0, sl_pts * 1.25), 2)
                         t2_pts = round(max(55.0, sl_pts * 2.25), 2)
                 else:
-                    atr_bt_ratio = s_atr_bt / max(1.0, spot_price)
-                    dyn_sl_pct = min(0.0100, max(0.0085, 0.45 * atr_bt_ratio))
-                    dyn_t2_pct = min(0.0250, max(0.0190, 0.75 * atr_bt_ratio))
+                    dyn_sl_pct = 0.0090
+                    dyn_t2_pct = 0.0225
                     sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), 0.50 * dyn_sl_pct * spot_price)), 2)
                     t1_pts = round(max(0.22 * entry_p, 0.50 * 0.0135 * spot_price), 2)
                     t2_pts = round(max(0.36 * entry_p, 0.50 * dyn_t2_pct * spot_price), 2)
@@ -2147,12 +2128,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[isym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        idx_atr = day_atrs.get((isym, d), 0.0)
-                        if idx_atr <= 0.0:
-                            continue
                         sig = evaluate_5pillar_index_engine(
                             isym, today_bars, live_q=None, nifty_regime=regime,
-                            data_feed=bt_feed, daily_atr=idx_atr,
+                            data_feed=bt_feed,
                             live_spot_override=spot_eval
                         )
                         if sig and sig.get('passed', False):
@@ -2188,12 +2166,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         today_bars = today_bars.copy()
                         today_bars.attrs.update(sym_day_levels[ssym].get(d, {}))
                         spot_eval = float(today_bars['close'].iloc[-2])
-                        stock_atr = day_atrs.get((ssym, d), 0.0)
-                        if stock_atr <= 0.0:
-                            continue
                         sig = evaluate_5pillar_stock_engine(
                             ssym, today_bars, live_q=None, nifty_regime=regime,
-                            data_feed=bt_feed, daily_atr=stock_atr,
+                            data_feed=bt_feed,
                             live_spot_override=spot_eval
                         )
                         if sig and sig.get('passed', False):

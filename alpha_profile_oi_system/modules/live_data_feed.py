@@ -1221,13 +1221,18 @@ class LiveMarketDataFeed:
             atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
             atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
             has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
+            atm_ce_chg_chk = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+            net_ce_chg_chk = atm_ce_chg_chk + tot_upper_ce_chg
             is_stock_buying_squeeze_call = (
                 (not is_index)
                 and (
                     (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
                     or (tot_upper_ce_vol >= 1.5 * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 250.0)
                 )
-                and (tot_lower_pe_chg >= 50.0 or has_lower_call_unwind or atm_ce_vol_chk >= 200.0)
+                and (
+                    (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))
+                    or (has_lower_call_unwind and atm_ce_chg_chk <= 0.0 and net_ce_chg_chk < 0.0)
+                )
             )
 
             # Institutional Gamma Squeeze Detection (Traded Volume >= 2.0x Strike OI + Short Covering across ATM and +1 to +4 strikes)
@@ -1262,45 +1267,53 @@ class LiveMarketDataFeed:
             atm_ce_vol_flow = float(atm_info.get('ce_vol', 0.0) or 0.0)
             is_monthly_trend_call = (
                 (tot_lower_pe_chg > 0 or atm_info.get('pe_chg_oi', 0.0) > 0)
-                and (tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
+                and ((tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)) > max(50.0, tot_upper_ce_chg + atm_ce_chg))
                 and (atm_ce_vol_flow >= max(1.25 * max(1.0, atm_ce_oi), (1000.0 if is_index else 150.0)))
             )
             has_support = (
                 ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
                 or (atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares)
             )
+            if not is_index:
+                if float(atm_info.get('ce_oi', 0.0) or 0.0) < 25.0 or float(atm_info.get('pe_oi', 0.0) or 0.0) < 25.0:
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INSUFFICIENT_TWO_SIDED_ATM_OI'}
+
             hostile_call_writing = (
-                (tot_upper_ce_chg > 1.75 * max(50.0, tot_lower_pe_chg))
+                (tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg))
                 and (not is_gamma_squeeze)
-                and (not is_stock_buying_squeeze_call)
-                and (atm_ce_vol_flow < 1.5 * max(1.0, atm_ce_oi))
             )
             if hostile_call_writing:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
 
             # Check 3: Liquidity & Order-Book Pressure (Bid/Ask Spread & IV Crush checked in compute_option_pricing)
             atm_ce_vol = atm_info.get('ce_vol', 0.0)
-            min_vol_floor = 1000.0 if is_index else 50.0
+            min_vol_floor = 1000.0 if is_index else 100.0
             if atm_ce_vol < min_vol_floor and not is_gamma_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
 
-            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call or has_support or (tot_lower_pe_chg > max(0.0, tot_upper_ce_chg) and atm_ce_vol >= min_vol_floor)):
+            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call or has_support):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL')
             if ob_metrics['sell_wall_blocked']:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'HEAVY_ORDERBOOK_SELL_WALL_ABSORPTION'}
 
-            score = 10.0
+            # Graduated Gate-4 Score (6.0 - 20.0, zero artificial base inflation)
+            score = 6.0
             if is_gamma_squeeze:
                 score += 4.0
             if tot_upper_ce_chg <= -(2.0 * min_unwind) or tot_upper_ce_chg <= -(2.0 * min_unwind_shares) or atm_info.get('ce_chg_oi', 0.0) <= -(2.0 * min_unwind) or atm_info.get('ce_chg_oi', 0.0) <= -(2.0 * min_unwind_shares):
-                score += 2.0
-            score += 4.0
+                score += 3.0
+            elif has_unwind:
+                score += 1.5
+            if has_support:
+                score += 3.0
+            elif tot_lower_pe_chg > max(0.0, tot_upper_ce_chg):
+                score += 1.5
             if atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares:
                 score += 2.0
             score += ob_metrics['ob_bonus']
-            score = round(min(20.0, max(8.0, score)), 2)
+            score = round(min(20.0, max(6.0, score)), 2)
 
             return {
                 'confluent': True,
@@ -1354,13 +1367,18 @@ class LiveMarketDataFeed:
             atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
             atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
             has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or float(atm_info.get('pe_chg_oi', 0.0)) < 0.0)
+            atm_pe_chg_chk = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+            net_pe_chg_chk = atm_pe_chg_chk + tot_lower_pe_chg
             is_stock_buying_squeeze_put = (
                 (not is_index)
                 and (
                     (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
                     or (tot_lower_pe_vol >= 1.5 * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 250.0)
                 )
-                and (tot_upper_ce_chg >= 50.0 or has_upper_put_unwind or atm_pe_vol_chk >= 200.0)
+                and (
+                    (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))
+                    or (has_upper_put_unwind and atm_pe_chg_chk <= 0.0 and net_pe_chg_chk < 0.0)
+                )
             )
 
             # Institutional Panic Squeeze Detection (Traded Volume >= 2.0x Strike OI + Long Liquidation across ATM and -1 to -4 strikes)
@@ -1395,45 +1413,53 @@ class LiveMarketDataFeed:
             atm_pe_vol_flow = float(atm_info.get('pe_vol', 0.0) or 0.0)
             is_monthly_trend_put = (
                 (tot_upper_ce_chg > 0 or atm_info.get('ce_chg_oi', 0.0) > 0)
-                and (tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))
+                and ((tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)) > max(50.0, tot_lower_pe_chg + atm_pe_chg))
                 and (atm_pe_vol_flow >= max(1.25 * max(1.0, atm_pe_oi), (1000.0 if is_index else 150.0)))
             )
             has_resistance = (
                 ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))
                 or (atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares)
             )
+            if not is_index:
+                if float(atm_info.get('ce_oi', 0.0) or 0.0) < 25.0 or float(atm_info.get('pe_oi', 0.0) or 0.0) < 25.0:
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INSUFFICIENT_TWO_SIDED_ATM_OI'}
+
             hostile_put_writing = (
-                (tot_lower_pe_chg > 1.75 * max(50.0, tot_upper_ce_chg))
+                (tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg))
                 and (not is_panic_squeeze)
-                and (not is_stock_buying_squeeze_put)
-                and (atm_pe_vol_flow < 1.5 * max(1.0, atm_pe_oi))
             )
             if hostile_put_writing:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
 
             # Check 3: Liquidity & Order-Book Pressure (Bid/Ask Spread & IV Crush checked in compute_option_pricing)
             atm_pe_vol = atm_info.get('pe_vol', 0.0)
-            min_vol_floor = 1000.0 if is_index else 50.0
+            min_vol_floor = 1000.0 if is_index else 100.0
             if atm_pe_vol < min_vol_floor and not is_panic_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
 
-            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put or has_resistance or (tot_upper_ce_chg > max(0.0, tot_lower_pe_chg) and atm_pe_vol >= min_vol_floor)):
+            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put or has_resistance):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT')
             if ob_metrics['sell_wall_blocked']:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'HEAVY_ORDERBOOK_SELL_WALL_ABSORPTION'}
 
-            score = 10.0
+            # Graduated Gate-4 Score (6.0 - 20.0, zero artificial base inflation)
+            score = 6.0
             if is_panic_squeeze:
                 score += 4.0
             if tot_lower_pe_chg <= -(2.0 * min_unwind) or tot_lower_pe_chg <= -(2.0 * min_unwind_shares) or atm_info.get('pe_chg_oi', 0.0) <= -(2.0 * min_unwind) or atm_info.get('pe_chg_oi', 0.0) <= -(2.0 * min_unwind_shares):
-                score += 2.0
-            score += 4.0
+                score += 3.0
+            elif has_unwind:
+                score += 1.5
+            if has_resistance:
+                score += 3.0
+            elif tot_upper_ce_chg > max(0.0, tot_lower_pe_chg):
+                score += 1.5
             if atm_info.get('ce_chg_oi', 0.0) >= min_write or atm_info.get('ce_chg_oi', 0.0) >= min_write_shares:
                 score += 2.0
             score += ob_metrics['ob_bonus']
-            score = round(min(20.0, max(8.0, score)), 2)
+            score = round(min(20.0, max(6.0, score)), 2)
 
             return {
                 'confluent': True,
@@ -1477,13 +1503,19 @@ class LiveMarketDataFeed:
         iv = float(atm_info.get('ce_iv' if opt_type == 'CE' else 'pe_iv', 0.0))
         ob_m = oi_res.get('ob_metrics') or self._eval_orderbook_pressure(atm_info, direction)
 
-        # Strict Fail-Closed real liquidity & pricing validation (Zero Synthetic Fallbacks)
+        # Strict Fail-Closed real liquidity & pricing validation (Zero Synthetic Fallbacks + Stock Opt >= Rs 12)
         has_ob_keys = ('ce_bid_qty' in atm_info or 'pe_bid_qty' in atm_info)
         if ltp < 1.0 or bid <= 0.0 or ask <= 0.0 or ask < bid or (has_ob_keys and (ob_m['bid_qty'] <= 0.0 or ob_m['ask_qty'] <= 0.0)):
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
                 'rejected_reason': 'NO_LIVE_BID_ASK_LIQUIDITY_FAIL_CLOSED'
+            }
+        if (not is_index) and (ltp < 12.0 or ask < 12.0 or bid < 11.0):
+            return {
+                'is_live_chain_verified': False,
+                'is_liquid': False,
+                'rejected_reason': f'CHEAP_MICRO_OPTION_REJECTED_LT_12 (LTP Rs {ltp:.2f}, Ask Rs {ask:.2f})'
             }
 
         # Tight Order Book Spread Gate (max 5.0% spread so wide-spread contracts are blocked before entry)
@@ -1542,14 +1574,14 @@ class LiveMarketDataFeed:
                 t1_pts = round(max(30.0, sl_pts * 1.25), 2)
                 t2_pts = round(max(55.0, sl_pts * 2.25), 2)
         else:
-            # Balanced ATR-Calibrated Institutional Stock Option Rules (0.85% - 1.00% spot SL -> 1.35:1+ R:R vs +1.35% T1, Dynamic ATR T2 1.90% - 2.50%):
-            atr_ratio = (float(daily_atr) / max(1.0, ref_spot)) if (daily_atr and float(daily_atr) > 0.0) else 0.02
-            dyn_spot_sl_pct = min(0.0100, max(0.0085, 0.45 * atr_ratio))
-            dyn_spot_t2_pct = min(0.0250, max(0.0190, 0.75 * atr_ratio))
-            raw_opt_sl = 0.50 * (dyn_spot_sl_pct * ref_spot)
+            # Zero-ATR Institutional Stock Option Geometry (-0.90% spot SL -> 1.50:1+ R:R vs +1.35% T1, +2.25% T2):
+            spot_sl_pct = 0.0090
+            spot_t1_pct = 0.0135
+            spot_t2_pct = 0.0225
+            raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
             sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), raw_opt_sl)), 2)
-            t1_pts = round(max(0.22 * entry_p, 0.50 * (0.0135 * ref_spot)), 2)
-            t2_pts = round(max(0.36 * entry_p, 0.50 * (dyn_spot_t2_pct * ref_spot)), 2)
+            t1_pts = round(max(0.22 * entry_p, 0.50 * (spot_t1_pct * ref_spot)), 2)
+            t2_pts = round(max(0.36 * entry_p, 0.50 * (spot_t2_pct * ref_spot)), 2)
 
         # Half-Spread Risk Budget Equalization: keep total (ask - opt_sl) aligned with risk budget while shielding bid
         eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)

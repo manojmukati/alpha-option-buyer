@@ -263,14 +263,19 @@ def verify_authoritative_bhavcopy_oi(
         upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4) if upper_4 else 0.0
         atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
         atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
-        has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
+        atm_ce_chg_chk = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+        net_ce_flow_chk = tot_upper_ce_chg + atm_ce_chg_chk
+        has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or atm_ce_chg_chk < 0.0)
         is_stock_buying_squeeze_call = (
             (not is_index)
             and (
                 (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
                 or (tot_upper_ce_vol >= 1.5 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 250.0)
             )
-            and (tot_lower_pe_chg >= 50.0 or has_lower_call_unwind or atm_ce_vol_chk >= 200.0)
+            and (
+                (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))
+                or (has_lower_call_unwind and atm_ce_chg_chk <= 0.0 and net_ce_flow_chk < 0.0)
+            )
         )
 
         # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4 inside target runway)
@@ -301,19 +306,25 @@ def verify_authoritative_bhavcopy_oi(
 
         net_pe_flow = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0))
         net_ce_flow = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0))
-        if (tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg)) and (not is_gamma_squeeze) and (not is_stock_buying_squeeze_call):
+        if (tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg)) and (not is_gamma_squeeze):
             return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_CALL_WRITING_WALL_BUILD'}
 
-        score = 12.0
-        if is_gamma_squeeze or is_stock_buying_squeeze_call:
-            score += 4.0
-        if net_ce_flow < 0.0:
-            score += 2.0
+        score = 6.0
+        if is_gamma_squeeze:
+            score += 4.5
+        elif is_stock_buying_squeeze_call:
+            score += 2.5
+        if net_ce_flow <= (-300.0 if not is_index else -5000.0):
+            score += 3.5
+        elif net_ce_flow < 0.0:
+            score += 1.5
         if net_pe_flow > max(0.0, net_ce_flow):
+            score += 3.5
+        if atm_info.get('pe_chg_oi', 0.0) > 0.0:
             score += 2.0
         return {
             'confluent': True,
-            'score': round(min(20.0, score), 2),
+            'score': round(min(20.0, max(6.0, score)), 2),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_gamma_squeeze': is_gamma_squeeze,
             'atm_strike': atm_strike,
@@ -331,14 +342,19 @@ def verify_authoritative_bhavcopy_oi(
         lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
         atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
         atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
-        has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or float(atm_info.get('pe_chg_oi', 0.0)) < 0.0)
+        atm_pe_chg_chk = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+        net_pe_flow_chk = tot_lower_pe_chg + atm_pe_chg_chk
+        has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or atm_pe_chg_chk < 0.0)
         is_stock_buying_squeeze_put = (
             (not is_index)
             and (
                 (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
                 or (tot_lower_pe_vol >= 1.5 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 250.0)
             )
-            and (tot_upper_ce_chg >= 50.0 or has_upper_put_unwind or atm_pe_vol_chk >= 200.0)
+            and (
+                (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))
+                or (has_upper_put_unwind and atm_pe_chg_chk <= 0.0 and net_pe_flow_chk < 0.0)
+            )
         )
 
         # Check 1 (OI Gate): Runway-Scoped Put Support Wall (-4 to -1)
@@ -369,19 +385,25 @@ def verify_authoritative_bhavcopy_oi(
 
         net_pe_flow = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0))
         net_ce_flow = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0))
-        if (tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg)) and (not is_panic_squeeze) and (not is_stock_buying_squeeze_put):
+        if (tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg)) and (not is_panic_squeeze):
             return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_PUT_WRITING_WALL_BUILD'}
 
-        score = 12.0
-        if is_panic_squeeze or is_stock_buying_squeeze_put:
-            score += 4.0
-        if net_pe_flow < 0.0:
-            score += 2.0
+        score = 6.0
+        if is_panic_squeeze:
+            score += 4.5
+        elif is_stock_buying_squeeze_put:
+            score += 2.5
+        if net_pe_flow <= (-300.0 if not is_index else -5000.0):
+            score += 3.5
+        elif net_pe_flow < 0.0:
+            score += 1.5
         if net_ce_flow > max(0.0, net_pe_flow):
+            score += 3.5
+        if atm_info.get('ce_chg_oi', 0.0) > 0.0:
             score += 2.0
         return {
             'confluent': True,
-            'score': round(min(20.0, score), 2),
+            'score': round(min(20.0, max(6.0, score)), 2),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_panic_squeeze': is_panic_squeeze,
             'atm_strike': atm_strike,
@@ -407,7 +429,7 @@ class ActiveOptionTrade:
         self.direction = cand['direction']
         self.spot_entry = float(cand['entry_price'])
         self.is_idx = cand.get('is_index', False)
-        self.atr = float(cand.get('stock_atr', 30.0))
+        self.atr = 0.0
         self.step = 0
         self.is_closed = False
         self.spot_exit = self.spot_entry
@@ -439,13 +461,10 @@ class ActiveOptionTrade:
                 self.spot_sl, self.spot_t1, self.spot_t2 = 45.0, 45.0, 80.0
                 self.opt_sl_pts, self.opt_t1_pts, self.opt_t2_pts = 22.5, 22.5, 40.0
         else:
-            # ATR-Calibrated Institutional Stock Option Geometry:
-            # SL adapts cleanly (0.85% to 1.00%) from daily ATR so high-ATR leaders aren't wicked out;
-            # Safe BE Lock (+0.55% spot after +1.05% move) clears spread + theta + brokerage net-green;
-            # Dynamic ATR T2 (1.90% - 2.50%) scales with symbol volatility when winners ride to EOD.
-            atr_ratio = (self.atr / max(1.0, self.spot_entry)) if self.atr > 0.0 else 0.02
-            dyn_sl_pct = round(min(0.0100, max(0.0085, 0.45 * atr_ratio)), 4)
-            dyn_t2_pct = round(min(0.0250, max(0.0190, 0.75 * atr_ratio)), 4)
+            # Zero-ATR Institutional Stock Option Geometry (-0.90% spot SL, +1.35% T1, +2.25% T2):
+            # Safe BE Lock (+0.55% spot after +1.05% move) clears spread + theta + brokerage net-green.
+            dyn_sl_pct = 0.0090
+            dyn_t2_pct = 0.0225
             self.spot_be = round(self.spot_entry * 0.0105, 2)
             self.spot_be_lock = round(self.spot_entry * 0.0055, 2)
             self.spot_lock_trig = round(self.spot_entry * 0.0125, 2)
@@ -564,10 +583,10 @@ class ActiveOptionTrade:
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
 
-        # VWAP-Aware Smart Timeout: at >= 15m cut only if spot stalled (< 35% of T1 on indices / < +0.25% on stocks) AND (VWAP broke + CVD reversed) OR extended >= 24m stagnation
+        # VWAP-Safe Smart Timeout: at >= 15m cut ONLY when spot stalled AND VWAP broke + CVD reversed (never kill holding-VWAP runners!)
         if not self.t1_hit and not self.breakeven_armed and self.step >= 5:
             spot_stalled = (cur_gain < (self.spot_t1 * 0.35)) if self.is_idx else (cur_gain < (self.spot_entry * 0.0025))
-            if spot_stalled and cur_cvd_flipped and ((not holding_vwap) or self.step >= 8):
+            if spot_stalled and cur_cvd_flipped and (not holding_vwap):
                 self.spot_exit = b_close
                 self.exit_reason = "15M_SMART_TIMEOUT_CVD_REVERSAL"
                 self.exit_time = ts
@@ -805,36 +824,8 @@ class AlphaInstitutionalSwappedScreener:
         key = f"slab_stocks_{today_str}_{slab}"
         val = self.dispatched_today.get(key, [])
         syms = val if isinstance(val, list) else ([val] if val else [])
-        raw_count = len(syms)
-        if raw_count == 0:
-            return 0
-        # Smart Quota Recovery: quick timeout/SL exits (Net_PnL_INR <= 0) free their stock slot up to 5 total attempts
-        if raw_count >= 5:
-            return MAX_STOCKS_PER_SLAB
-        journal_csv = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
-        if os.path.exists(journal_csv):
-            try:
-                jdf = pd.read_csv(journal_csv)
-                sym_col = 'Stock_Index' if 'Stock_Index' in jdf.columns else 'Symbol'
-                journal_date_str = ist_now.strftime('%d-%b-%Y')
-                today_j = jdf[
-                    jdf['Date'].astype(str).isin([journal_date_str, today_str]) &
-                    jdf[sym_col].astype(str).isin(syms)
-                ]
-                if not today_j.empty:
-                    reclaimed = 0
-                    for s_name in syms:
-                        s_rows = today_j[today_j[sym_col].astype(str) == s_name]
-                        if s_rows.empty:
-                            continue
-                        is_open = s_rows['Status'].astype(str).isin(['OPEN', 'SIGNAL_GENERATED_OPEN']).any()
-                        has_win = (pd.to_numeric(s_rows['Net_PnL_INR'], errors='coerce').fillna(0.0) > 0.0).any()
-                        if not is_open and not has_win:
-                            reclaimed += 1
-                    return max(0, raw_count - reclaimed)
-            except Exception:
-                pass
-        return raw_count
+        # Strict Slab Cap: exact dispatched count (no 5th-attempt reclaim leak exceeding MAX_SLAB_TRADES = 4)
+        return min(MAX_STOCKS_PER_SLAB, len(syms))
 
     def mark_slab_stock_dispatched(self, ist_now: datetime.datetime, sym: str):
         slab = get_current_trading_slab_name(ist_now)
@@ -1094,9 +1085,7 @@ class AlphaInstitutionalSwappedScreener:
         if is_idx:
             fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts"
         else:
-            stk_atr = float(cand.get('stock_atr', 0.0) or 0.0)
-            atr_sl_pct = round(min(1.00, max(0.85, 0.45 * ((stk_atr / max(1.0, spot)) * 100.0))), 2) if (stk_atr > 0.0 and spot > 0.0) else 0.85
-            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts / -{atr_sl_pct:.2f}% ATR Spot"
+            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts / -0.90% Spot"
 
         pure_signal_msg = (
             f"🚀 <b>ALPHA 5-PILLAR INSTITUTIONAL TRADE (SWAPPED)</b>\n"
@@ -1108,7 +1097,7 @@ class AlphaInstitutionalSwappedScreener:
             f"🛡️ <b>STOP LOSS:</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
             f"🎯 <b>TARGET 1 (Lock Profit):</b> <b>Rs. {opt_tgt1:,.2f}</b>\n"
             f"🏆 <b>TARGET 2 (Jackpot):</b> <b>Rs. {opt_tgt2:,.2f}</b>\n"
-            f"⏱️ <b>SMART TIMEOUT SL:</b> <b>{time_sl_time} (VWAP Break / 24m Stall)</b>\n"
+            f"⏱️ <b>SMART TIMEOUT SL:</b> <b>{time_sl_time} (VWAP Break + CVD Reversal)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⏳ <b>4-MIN BUFFER VALID TILL:</b> <b>{buffer_end_time}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -1233,7 +1222,7 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                was_be_armed_prior = (sl_p >= round(buy_p * (1.03 if is_index_trade else 1.05), 2))
+                was_be_armed_prior = (sl_p >= round(buy_p * 1.03, 2))
                 was_profit_locked_prior = (sl_p >= round(buy_p * 1.12, 2))
                 spot_t1_limit = (110.0 if sym == 'BANKNIFTY' else (50.0 if sym == 'FINNIFTY' else (30.0 if sym == 'MIDCPNIFTY' else 45.0)))
 
@@ -1247,10 +1236,11 @@ class AlphaInstitutionalSwappedScreener:
                     m1_hit = (spot_pct_gain >= 0.0105) or (opt_pct_gain >= 0.20)
                     m2_hit = (spot_pct_gain >= 0.0125) or (opt_pct_gain >= 0.26)
 
-                # Never arm SL >= current live bid on the same cycle (prevents instant self-exit at ask/spread jitter)
-                if m1_hit and quote_valid:
-                    be_guard = round(buy_p * (1.06 if is_index_trade else 1.10), 2)
-                    if sl_p < be_guard and cur_bid > round(be_guard * 1.01, 2):
+                # Arm Net-Green BE shield safely below live bid (never arm >= bid on same cycle)
+                if m1_hit and quote_valid and cur_bid > round(buy_p * 1.045, 2):
+                    target_be = round(buy_p * (1.06 if is_index_trade else 1.10), 2)
+                    be_guard = max(round(buy_p * 1.03, 2), min(target_be, round(cur_bid * 0.985, 2)))
+                    if sl_p < be_guard:
                         df.at[idx, 'Trailing_SL_INR'] = be_guard
                         sl_p = be_guard
                         print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Net-Green Shield Rs {be_guard:.2f}!")
@@ -1276,8 +1266,7 @@ class AlphaInstitutionalSwappedScreener:
                 exit_price = cur_bid
 
                 spot_sl_limit = spot_t1_limit
-                stk_atr_val = self.get_stock_atr(sym) if (not is_index_trade and spot_entry > 0) else 0.0
-                stk_sl_pct = round(min(0.0100, max(0.0085, 0.45 * (stk_atr_val / max(1.0, spot_entry)))), 4) if stk_atr_val > 0.0 else 0.0085
+                stk_sl_pct = 0.0090
                 is_spot_sl_hit = (
                     (spot_entry > 0 and cur_spot > 0) and
                     ((spot_pts_gain <= -spot_sl_limit) if is_index_trade else (spot_pct_gain <= -stk_sl_pct))
@@ -1307,13 +1296,16 @@ class AlphaInstitutionalSwappedScreener:
                         df_sym_t1 = self.data_feed.get_live_intraday_bars(sym)
                         if df_sym_t1 is not None and len(df_sym_t1) >= 4:
                             cl_s = df_sym_t1.iloc[-4:-1]
-                            h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
-                            r_a = np.maximum(1e-6, h_a - l_a)
-                            clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
-                            w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
-                            slope_t1 = float((clv_a * w_a).sum())
+                            if 'bvc_est_delta' in cl_s.columns and cl_s['bvc_est_delta'].notna().all():
+                                slope_t1 = float(cl_s['bvc_est_delta'].astype(float).sum())
+                            else:
+                                h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
+                                r_a = np.maximum(1e-6, h_a - l_a)
+                                clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
+                                w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
+                                slope_t1 = float((clv_a * w_a).sum())
                             vw_t1 = float(df_sym_t1['vwap'].iloc[-2]) if 'vwap' in df_sym_t1.columns else cur_spot
-                            vwap_broken_t1 = (cur_spot < vw_t1) if (is_call and cur_spot > 0 and vw_t1 > 0) else ((cur_spot > vw_t1) if (not is_call and cur_spot > 0 and vw_t1 > 0) else False)
+                            vwap_broken_t1 = (cur_spot < vw_t1 * 0.999) if (is_call and cur_spot > 0 and vw_t1 > 0) else ((cur_spot > vw_t1 * 1.001) if (not is_call and cur_spot > 0 and vw_t1 > 0) else False)
                             t1_cvd_flip = vwap_broken_t1 and ((slope_t1 < 0.0) if is_call else (slope_t1 > 0.0))
                     except Exception:
                         t1_cvd_flip = False
@@ -1339,20 +1331,25 @@ class AlphaInstitutionalSwappedScreener:
                         # Delta-based loss mark when option quote bid is unavailable (tagged explicitly)
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
                         exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
-                # 4. VWAP-Aware Smart 15m Timeout (after 4m Entry): indices check spot_pts_gain < 35% of T1; stocks check < +0.25%
-                elif entry_elapsed_mins >= 15 and ((not quote_valid) or cur_bid <= buy_p) and ((spot_pts_gain < (spot_t1_limit * 0.35)) if is_index_trade else (spot_pct_gain < 0.0025)):
+                # 4. VWAP-Aware Smart 15m Timeout (after 4m Entry, never kills BE/Profit-armed or holding-VWAP runners):
+                elif (not was_be_armed_prior) and (not was_profit_locked_prior) and entry_elapsed_mins >= 15 and ((not quote_valid) or cur_bid <= buy_p) and ((spot_pts_gain < (spot_t1_limit * 0.35)) if is_index_trade else (spot_pct_gain < 0.0025)):
                     cvd_flipped_live = False
                     holding_vwap = True
                     try:
                         df_sym_live = self.data_feed.get_live_intraday_bars(sym)
                         if df_sym_live is not None and len(df_sym_live) >= 5:
                             cl_s = df_sym_live.iloc[-4:-1]
-                            h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
-                            r_a = np.maximum(1e-6, h_a - l_a)
-                            clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
-                            w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
-                            slope_val = float((clv_a * w_a).sum())
-                            eval_bvc_last = float(clv_a.iloc[-1] * w_a.iloc[-1])
+                            if 'bvc_est_delta' in cl_s.columns and cl_s['bvc_est_delta'].notna().all():
+                                d_s = cl_s['bvc_est_delta'].astype(float)
+                                slope_val = float(d_s.sum())
+                                eval_bvc_last = float(d_s.iloc[-1])
+                            else:
+                                h_a, l_a, c_a = cl_s['high'].astype(float), cl_s['low'].astype(float), cl_s['close'].astype(float)
+                                r_a = np.maximum(1e-6, h_a - l_a)
+                                clv_a = np.clip((2.0 * c_a - h_a - l_a) / r_a, -1.0, 1.0)
+                                w_a = np.maximum(0.0, cl_s['volume'].astype(float)) if (not is_index_trade and 'volume' in cl_s.columns) else r_a
+                                slope_val = float((clv_a * w_a).sum())
+                                eval_bvc_last = float(clv_a.iloc[-1] * w_a.iloc[-1])
                             cvd_flipped_live = (slope_val < 0.0 and eval_bvc_last < 0.0) if is_call else (slope_val > 0.0 and eval_bvc_last > 0.0)
                             cur_vwap = float(df_sym_live['vwap'].iloc[-2]) if 'vwap' in df_sym_live.columns else 0.0
                             chk_spot = cur_spot if cur_spot > 0 else float(df_sym_live['close'].iloc[-2])
@@ -1360,7 +1357,7 @@ class AlphaInstitutionalSwappedScreener:
                                 holding_vwap = (chk_spot >= cur_vwap * 0.999) if is_call else (chk_spot <= cur_vwap * 1.001)
                     except Exception:
                         cvd_flipped_live = False
-                    if cvd_flipped_live and ((not holding_vwap) or entry_elapsed_mins >= 24):
+                    if cvd_flipped_live and (not holding_vwap):
                         exit_reason = '15MIN_SMART_TIMEOUT_CVD_REVERSAL'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
