@@ -112,7 +112,9 @@ CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 # Authoritative Institutional Thresholds (Zero-Lookahead Pessimistic Audited)
 INSTITUTIONAL_STOCK_THRESHOLD = 85.0
 INSTITUTIONAL_INDEX_THRESHOLD = 68.0
-INSTITUTIONAL_INDEX_MAX_SCORE = 82.0
+INSTITUTIONAL_INDEX_MAX_SCORE = 84.0
+ALLOWED_MORNING_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
+ALLOWED_AFTERNOON_INDEX_SYMBOLS = {'NIFTY', 'FINNIFTY'}
 
 
 # =========================================================================
@@ -568,16 +570,16 @@ def evaluate_5pillar_stock_engine(
 
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    breakout_vol_ok = (real_rvol >= 4.70 and rvol_3bar >= 3.25)
+    breakout_vol_ok = (real_rvol >= 4.40 and rvol_3bar >= 3.25)
     if not breakout_vol_ok:
         return None
 
-    # Fail-Closed Direction Selection, Relative Alpha & Open Displacement (eliminates stagnant overnight gap chop)
+    # Fail-Closed Direction Selection, Relative Alpha & Open Displacement (eliminates stagnant chop & late chasing)
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
-    if abs(rel_alpha_pct) < 1.90 or abs(pct_day_open) < 1.30:
+    if abs(rel_alpha_pct) < 1.90 or abs(pct_day_open) < 1.30 or abs(pct_day_open) > 4.60:
         return None
     if eval_mins >= 795 and abs(rel_alpha_pct) < 2.50:
         return None
@@ -779,8 +781,12 @@ def evaluate_5pillar_stock_engine(
             body_rng = abs(eval_close - eval_open)
             body_ratio = round(body_rng / max(0.01, bar_rng), 2)
 
-            # 1. Single-Bar Exhaustion Spike Guard (Never chase > 2.2% single-bar vertical climax)
-            if (bar_rng / max(1.0, eval_close)) > 0.022:
+            # 1. Single-Bar Exhaustion & Parabolic Climax Veto (Never chase > 1.5% bar or > 2.2x prior-3-bar spike)
+            pre3_bars = df_slice.iloc[-5:-2] if len(df_slice) >= 5 else comp_bars
+            pre3_ranges = pre3_bars['high'] - pre3_bars['low']
+            pre3_med_rng = max(0.05, float(pre3_ranges.median())) if len(pre3_ranges) > 0 else bar_rng
+            climax_ratio = bar_rng / pre3_med_rng
+            if (bar_rng / max(1.0, eval_close)) > 0.015 or climax_ratio > 2.20:
                 continue
 
             # 2. High-Volume Compressed-Body Absorption Veto at Day Extremes
@@ -793,7 +799,7 @@ def evaluate_5pillar_stock_engine(
             if not _passes_gate5_candle(
                 direction, eval_open, eval_high, eval_low, eval_close,
                 bar_rng, range_expansion, body_ratio,
-                True, False, (eval_close * 0.0035),
+                True, False, (eval_close * 0.0022),
                 0.995, 1.005
             ):
                 continue
@@ -865,6 +871,12 @@ def evaluate_5pillar_index_engine(
         return None
     if df_slice is None or len(df_slice) < 5:
         return None
+    if hasattr(df_slice.index, 'hour'):
+        live_mins_slot = int(df_slice.index[-1].hour) * 60 + int(df_slice.index[-1].minute)
+        if live_mins_slot < 700 and sym_clean not in ALLOWED_MORNING_INDEX_SYMBOLS:
+            return None
+        if live_mins_slot >= 700 and sym_clean not in ALLOWED_AFTERNOON_INDEX_SYMBOLS:
+            return None
 
     eval_bar = df_slice.iloc[-2]
     live_bar = df_slice.iloc[-1]
@@ -1195,15 +1207,23 @@ def evaluate_5pillar_index_engine(
         eval_low = float(eval_bar['low'])
         bar_rng = max(0.5, eval_high - eval_low)
 
+        pre3_coil_bars = df_slice.iloc[-5:-2]
+        pre3_span_pct = (
+            ((float(pre3_coil_bars['high'].max()) - float(pre3_coil_bars['low'].min())) / max(1.0, eval_close)) * 100.0
+            if len(pre3_coil_bars) >= 2 else 99.0
+        )
+
         idx_gate5_candle_sync_ok = True
         if direction == 'CALL':
             if is_breakout and eval_mins >= 582:
-                idx_gate5_candle_sync_ok = (prev_close >= (vah * 0.999))
+                is_tight_va_coil = (pre3_span_pct <= 0.25 and prev_close >= vwap)
+                idx_gate5_candle_sync_ok = (prev_close >= (vah * 0.999)) or is_tight_va_coil
             elif is_vwap_pullback:
                 idx_gate5_candle_sync_ok = (min(eval_low, prev_low) <= (vwap + idx_buffer))
         else:
             if is_breakout and eval_mins >= 582:
-                idx_gate5_candle_sync_ok = (prev_close <= (val * 1.001))
+                is_tight_va_coil = (pre3_span_pct <= 0.25 and prev_close <= vwap)
+                idx_gate5_candle_sync_ok = (prev_close <= (val * 1.001)) or is_tight_va_coil
             elif is_vwap_pullback:
                 idx_gate5_candle_sync_ok = (max(eval_high, prev_high) >= (vwap - idx_buffer))
 

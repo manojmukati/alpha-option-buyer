@@ -1235,7 +1235,7 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                was_be_armed_prior = (sl_p >= round(buy_p * 1.03, 2))
+                was_be_armed_prior = (sl_p >= round(buy_p * 1.007, 2))
                 was_profit_locked_prior = (sl_p >= round(buy_p * 1.11, 2))
 
                 # Synchronized Calibrated % Milestone Trailing (Index 0.14/0.19%, Stock 0.65/0.85%)
@@ -1246,10 +1246,10 @@ class AlphaInstitutionalSwappedScreener:
                     m1_hit = (spot_pct_gain >= 0.0065) or (opt_pct_gain >= 0.13)
                     m2_hit = (spot_pct_gain >= 0.0085) or (opt_pct_gain >= 0.18)
 
-                # Arm Net-Green BE shield safely below live bid (never arm >= bid on same cycle)
-                if m1_hit and quote_valid and cur_bid > round(buy_p * 1.04, 2):
-                    target_be = round(buy_p * (1.06 if is_index_trade else 1.08), 2)
-                    be_guard = max(round(buy_p * 1.03, 2), min(target_be, round(cur_bid * 0.985, 2)))
+                # Arm Net-Green BE shield safely below live bid (unblocks monthly/high-premium Index contracts)
+                if m1_hit and quote_valid and cur_bid > round(buy_p * 1.015, 2):
+                    target_be = round(buy_p * (1.05 if is_index_trade else 1.08), 2)
+                    be_guard = max(round(buy_p * 1.008, 2), min(target_be, round(cur_bid * 0.99, 2)))
                     if sl_p < be_guard:
                         df.at[idx, 'Trailing_SL_INR'] = be_guard
                         sl_p = be_guard
@@ -1476,10 +1476,27 @@ class AlphaInstitutionalSwappedScreener:
                 print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles.")
                 break
 
-            # 3-Minute Candle-Clock Sync Sleep (Always aligns to next 3m candle close without skipping bars!)
+            # 3-Minute Candle-Clock Sync Sleep with single mid-cycle position guard ONLY when live trades are open
             if sleep_s > 0:
                 print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
-                time.sleep(sleep_s)
+                csv_chk = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
+                has_open = False
+                try:
+                    if os.path.exists(csv_chk):
+                        j_df = pd.read_csv(csv_chk)
+                        has_open = ('Status' in j_df.columns and not j_df[j_df['Status'] == 'SIGNAL_GENERATED_OPEN'].empty)
+                except Exception:
+                    has_open = False
+                if has_open and sleep_s >= 130:
+                    half_s = int(sleep_s // 2)
+                    time.sleep(half_s)
+                    try:
+                        self.update_open_paper_trades()
+                    except Exception as me:
+                        print(f"[MID-CYCLE MONITOR WARNING]: {me}")
+                    time.sleep(max(1, sleep_s - half_s))
+                else:
+                    time.sleep(sleep_s)
             else:
                 print(f">>> [ZERO-SKIP SYNC]: Cycle crossed 3m boundary cleanly (rem_s={rem_s}s); running next bar immediately!")
 

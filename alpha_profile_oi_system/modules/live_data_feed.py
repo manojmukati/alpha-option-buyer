@@ -1631,23 +1631,26 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Institutional Index Option Risk Geometry (scales fairly on monthly/high-premium contracts, positive R:R)
+            # Spot-delta-matched intraday Index Option risk geometry (aligned with ActiveOptionTrade: 0.26% SL, 0.25% T1, 0.55% T2 spot)
+            spot_opt_sl = round(0.50 * 0.0026 * ref_spot, 2)
+            spot_opt_t1 = round(0.50 * 0.0025 * ref_spot, 2)
+            spot_opt_t2 = round(0.50 * 0.0055 * ref_spot, 2)
             if 'BANK' in sym_clean:
-                sl_pts = round(min(95.0, max(40.0, 0.16 * entry_p)), 2)
-                t1_pts = round(max(55.0, sl_pts * 1.25), 2)
-                t2_pts = round(max(100.0, sl_pts * 2.25), 2)
+                sl_pts = round(max(28.0, min(85.0, max(0.11 * entry_p, spot_opt_sl) if entry_p >= 450.0 else min(entry_p * 0.16, spot_opt_sl))), 2)
+                t1_pts = round(max(36.0, min(round(sl_pts * 1.15, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
+                t2_pts = round(max(70.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
             elif 'FIN' in sym_clean:
-                sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
-                t1_pts = round(max(30.0, sl_pts * 1.25), 2)
-                t2_pts = round(max(55.0, sl_pts * 2.25), 2)
+                sl_pts = round(max(18.0, min(55.0, min(entry_p * 0.16, spot_opt_sl))), 2)
+                t1_pts = round(max(24.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
+                t2_pts = round(max(45.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
             elif 'MIDCP' in sym_clean:
-                sl_pts = round(min(45.0, max(18.0, 0.16 * entry_p)), 2)
-                t1_pts = round(max(22.5, sl_pts * 1.25), 2)
-                t2_pts = round(max(42.0, sl_pts * 2.25), 2)
+                sl_pts = round(max(14.0, min(38.0, min(entry_p * 0.16, spot_opt_sl))), 2)
+                t1_pts = round(max(18.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
+                t2_pts = round(max(36.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
             else:
-                sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
-                t1_pts = round(max(30.0, sl_pts * 1.25), 2)
-                t2_pts = round(max(55.0, sl_pts * 2.25), 2)
+                sl_pts = round(max(18.0, min(55.0, min(entry_p * 0.16, spot_opt_sl))), 2)
+                t1_pts = round(max(24.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
+                t2_pts = round(max(45.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
         else:
             # Calibrated Stock Option Risk Geometry (-1.10% spot SL, +0.90% T1 profit lock, +1.85% T2 jackpot)
             spot_sl_pct = 0.0110
