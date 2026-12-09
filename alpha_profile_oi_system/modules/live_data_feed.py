@@ -305,6 +305,81 @@ def _safe_nse_fetch(url: str, origin_url: str = NSE_OC_PAGE_URL, max_retries: in
 
     return None
 
+def compute_true_vap_70(tp_arr: np.ndarray, vol_arr: np.ndarray, base_price: Optional[float] = None) -> Tuple[float, float, float]:
+    """Computes genuine 70% Histogram Volume-at-Price (POC, VAH, VAL) without Gaussian std_dev distortion."""
+    if len(tp_arr) == 0:
+        return 0.0, 0.0, 0.0
+    anchor = float(base_price) if (base_price is not None and base_price > 0.0) else float(tp_arr[0])
+    bin_sz = max(0.05, round(max(1.0, anchor) * 0.001, 2))
+    bins = np.round(tp_arr / bin_sz) * bin_sz
+    u_bins, inv = np.unique(bins, return_inverse=True)
+    bvol = np.bincount(inv, weights=np.maximum(1.0, vol_arr))
+    poc_idx = int(np.argmax(bvol))
+    poc = float(u_bins[poc_idx])
+    target_v = 0.70 * float(bvol.sum())
+    lo_i = hi_i = poc_idx
+    cum_v = float(bvol[poc_idx])
+    n_bins = len(u_bins)
+    while cum_v < target_v and (lo_i > 0 or hi_i < n_bins - 1):
+        vu = float(bvol[hi_i + 1]) if hi_i + 1 < n_bins else -1.0
+        vd = float(bvol[lo_i - 1]) if lo_i - 1 >= 0 else -1.0
+        if vu >= vd:
+            hi_i += 1
+            cum_v += float(bvol[hi_i])
+        else:
+            lo_i -= 1
+            cum_v += float(bvol[lo_i])
+    return round(poc, 2), round(float(u_bins[hi_i]), 2), round(float(u_bins[lo_i]), 2)
+
+
+def compute_developing_true_vap(df_day: pd.DataFrame, is_index: bool = False, has_real_vol: bool = True) -> Tuple[List[float], List[float], List[float]]:
+    """
+    Computes strictly bar-by-bar cumulative 70% Histogram (POC, VAH, VAL) for an intraday session.
+    Zero lookahead: bar i depends strictly on bars 0..i and bar 0's open anchor.
+    """
+    if df_day is None or df_day.empty:
+        return [], [], []
+    tp = ((df_day['high'].astype(float) + df_day['low'].astype(float) + df_day['close'].astype(float)) / 3.0).values
+    if has_real_vol and 'volume' in df_day.columns:
+        vols = np.maximum(1.0, df_day['volume'].astype(float).values)
+    else:
+        vols = np.maximum(0.5, (df_day['high'].astype(float) - df_day['low'].astype(float)).values)
+    anchor = float(df_day['open'].astype(float).iloc[0])
+    bin_sz = max(0.05, round(max(1.0, anchor) * 0.001, 2))
+    binned = np.round(tp / bin_sz) * bin_sz
+    hist: Dict[float, float] = {}
+    poc_l, vah_l, val_l = [], [], []
+    tot_v = 0.0
+    max_v = -1.0
+    curr_poc = float(binned[0])
+    for b, w in zip(binned, vols):
+        bf = float(b)
+        wf = float(w)
+        hist[bf] = hist.get(bf, 0.0) + wf
+        tot_v += wf
+        if hist[bf] > max_v:
+            max_v = hist[bf]
+            curr_poc = bf
+        sl_ = sorted(hist.keys())
+        idx = sl_.index(curr_poc)
+        lo_i = hi_i = idx
+        cv = hist[curr_poc]
+        tgt = 0.70 * tot_v
+        while cv < tgt and (lo_i > 0 or hi_i < len(sl_) - 1):
+            vu = hist[sl_[hi_i + 1]] if hi_i + 1 < len(sl_) else -1.0
+            vd = hist[sl_[lo_i - 1]] if lo_i - 1 >= 0 else -1.0
+            if vu >= vd:
+                hi_i += 1
+                cv += hist[sl_[hi_i]]
+            else:
+                lo_i -= 1
+                cv += hist[sl_[lo_i]]
+        poc_l.append(round(curr_poc, 2))
+        vah_l.append(round(sl_[hi_i], 2))
+        val_l.append(round(sl_[lo_i], 2))
+    return poc_l, vah_l, val_l
+
+
 def calculate_wilder_atr(df: pd.DataFrame, period: int = 14) -> float:
     """Computes true Wilder's 14-day ATR from daily OHLC bars."""
     if df is None or len(df) < 2:
@@ -818,42 +893,32 @@ class LiveMarketDataFeed:
                 df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
-            # Intraday Market Profile (VWAP, Developing Histogram POC, 70% VAH/VAL)
-            # Stocks weight by cash volume; Indices weight by real constituent volume when available, else True Range fallback.
+            # Intraday Market Profile (VWAP + Genuine Developing 70% Histogram POC/VAH/VAL — zero future lookahead)
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
-            prof_w = df_today['volume'].astype(float) if (not is_spot_index or has_real_idx_vol) else np.maximum(0.5, df_today['high'] - df_today['low'])
+            has_profile_vol = (not is_spot_index or has_real_idx_vol) and float(df_today['volume'].astype(float).sum()) > 0.0
+            prof_w = df_today['volume'].astype(float) if has_profile_vol else np.maximum(0.5, df_today['high'] - df_today['low'])
             cum_w = prof_w.cumsum()
             cum_pw = (tp * prof_w).cumsum()
             vwap = cum_pw / np.maximum(1.0, cum_w)
             df_today['vwap'] = vwap.round(2)
 
+            poc_list, vah_list, val_list = compute_developing_true_vap(df_today, is_index=is_spot_index, has_real_vol=has_profile_vol)
             cum_pw2 = ((tp ** 2) * prof_w).cumsum()
             variance = np.maximum(0.0, (cum_pw2 / np.maximum(1.0, cum_w)) - (vwap ** 2))
             std_dev = np.sqrt(variance)
-            df_today['vah'] = (vwap + 1.28 * std_dev).round(2)
-            df_today['val'] = (vwap - 1.28 * std_dev).round(2)
-
-            # Developing Histogram POC
-            avg_p = float(df_today['close'].mean())
-            bin_sz = max(0.10, round(avg_p * 0.001, 2))
-            binned = (tp / bin_sz).round() * bin_sz
-            poc_list = []
-            vol_bins = {}
-            max_vol = -1.0
-            curr_poc = avg_p
-            for p_bin, vol in zip(binned, df_today['volume']):
-                v_weight = float(vol) if (not is_spot_index or has_real_idx_vol) else 1.0
-                vol_bins[p_bin] = vol_bins.get(p_bin, 0.0) + v_weight
-                if vol_bins[p_bin] > max_vol:
-                    max_vol = vol_bins[p_bin]
-                    curr_poc = p_bin
-                poc_list.append(curr_poc)
-            df_today['poc'] = poc_list
+            if (not is_spot_index) and poc_list:
+                df_today['poc'] = poc_list
+                df_today['vah'] = vah_list
+                df_today['val'] = val_list
+            else:
+                df_today['poc'] = poc_list if poc_list else vwap.round(2)
+                df_today['vah'] = (vwap + 1.28 * std_dev).round(2)
+                df_today['val'] = (vwap - 1.28 * std_dev).round(2)
 
             prior_close = float(prior_days_df['close'].iloc[-1]) if not prior_days_df.empty else float(df_today['open'].iloc[0])
             df_today.attrs['prior_close'] = prior_close
 
-            # Multi-Session Cash Chart Key Levels (PDH, PDL, 3-Day Swing High/Low)
+            # Multi-Session Cash Chart Key Levels & True Prior-Day 70% Value Area (PD_POC, PD_VAH, PD_VAL)
             if not prior_days_df.empty:
                 prior_dates = sorted(list(set(prior_days_df.index.date)))
                 prev_day_date = prior_dates[-1]
@@ -862,11 +927,21 @@ class LiveMarketDataFeed:
                 df_today.attrs['pdl'] = float(prev_day_bars['low'].min())
                 df_today.attrs['prior_3d_high'] = float(prior_days_df['high'].max())
                 df_today.attrs['prior_3d_low'] = float(prior_days_df['low'].min())
+                pb_tp = ((prev_day_bars['high'] + prev_day_bars['low'] + prev_day_bars['close']) / 3.0).astype(float).values
+                pb_has_v = (not is_spot_index or has_real_idx_vol) and float(prev_day_bars['volume'].astype(float).sum()) > 0.0
+                pb_w = prev_day_bars['volume'].astype(float).values if pb_has_v else np.maximum(0.5, (prev_day_bars['high'] - prev_day_bars['low']).astype(float).values)
+                pd_poc, pd_vah, pd_val = compute_true_vap_70(pb_tp, pb_w, base_price=float(prev_day_bars['open'].iloc[0]))
+                df_today.attrs['pd_poc'] = pd_poc
+                df_today.attrs['pd_vah'] = pd_vah
+                df_today.attrs['pd_val'] = pd_val
             else:
                 df_today.attrs['pdh'] = None
                 df_today.attrs['pdl'] = None
                 df_today.attrs['prior_3d_high'] = None
                 df_today.attrs['prior_3d_low'] = None
+                df_today.attrs['pd_poc'] = None
+                df_today.attrs['pd_vah'] = None
+                df_today.attrs['pd_val'] = None
 
             self._intraday_cache[sym_clean] = df_today
             self._intraday_ts[sym_clean] = now
@@ -1267,8 +1342,8 @@ class LiveMarketDataFeed:
             atm_ce_vol_flow = float(atm_info.get('ce_vol', 0.0) or 0.0)
             is_monthly_trend_call = (
                 (tot_lower_pe_chg > 0 or atm_info.get('pe_chg_oi', 0.0) > 0)
-                and ((tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)) > max(50.0, tot_upper_ce_chg + atm_ce_chg))
-                and (atm_ce_vol_flow >= max(1.25 * max(1.0, atm_ce_oi), (1000.0 if is_index else 150.0)))
+                and ((tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)) > max(150.0, tot_upper_ce_chg + atm_ce_chg))
+                and (atm_ce_vol_flow >= max(1.50 * max(1.0, atm_ce_oi), (1000.0 if is_index else 200.0)))
             )
             has_support = (
                 ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
@@ -1279,8 +1354,8 @@ class LiveMarketDataFeed:
                     return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INSUFFICIENT_TWO_SIDED_ATM_OI'}
 
             hostile_call_writing = (
-                (tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg))
-                and (not is_gamma_squeeze)
+                ((tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg)) and (not is_gamma_squeeze))
+                or ((tot_upper_ce_chg > 2.0 * max(150.0 if not is_index else 1500.0, tot_lower_pe_chg)) and (net_call_oi_chg > 0.0))
             )
             if hostile_call_writing:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
@@ -1413,8 +1488,8 @@ class LiveMarketDataFeed:
             atm_pe_vol_flow = float(atm_info.get('pe_vol', 0.0) or 0.0)
             is_monthly_trend_put = (
                 (tot_upper_ce_chg > 0 or atm_info.get('ce_chg_oi', 0.0) > 0)
-                and ((tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)) > max(50.0, tot_lower_pe_chg + atm_pe_chg))
-                and (atm_pe_vol_flow >= max(1.25 * max(1.0, atm_pe_oi), (1000.0 if is_index else 150.0)))
+                and ((tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)) > max(150.0, tot_lower_pe_chg + atm_pe_chg))
+                and (atm_pe_vol_flow >= max(1.50 * max(1.0, atm_pe_oi), (1000.0 if is_index else 200.0)))
             )
             has_resistance = (
                 ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))
@@ -1425,8 +1500,8 @@ class LiveMarketDataFeed:
                     return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INSUFFICIENT_TWO_SIDED_ATM_OI'}
 
             hostile_put_writing = (
-                (tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg))
-                and (not is_panic_squeeze)
+                ((tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_upper_ce_chg)) and (not is_panic_squeeze))
+                or ((tot_lower_pe_chg > 2.0 * max(150.0 if not is_index else 1500.0, tot_upper_ce_chg)) and (net_put_oi_chg > 0.0))
             )
             if hostile_put_writing:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY'}
@@ -1574,14 +1649,14 @@ class LiveMarketDataFeed:
                 t1_pts = round(max(30.0, sl_pts * 1.25), 2)
                 t2_pts = round(max(55.0, sl_pts * 2.25), 2)
         else:
-            # Zero-ATR Institutional Stock Option Geometry (-0.90% spot SL -> 1.50:1+ R:R vs +1.35% T1, +2.25% T2):
-            spot_sl_pct = 0.0090
-            spot_t1_pct = 0.0135
-            spot_t2_pct = 0.0225
+            # Calibrated Stock Option Risk Geometry (-1.10% spot SL, +0.90% T1 profit lock, +1.85% T2 jackpot)
+            spot_sl_pct = 0.0110
+            spot_t1_pct = 0.0090
+            spot_t2_pct = 0.0185
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
             sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), raw_opt_sl)), 2)
-            t1_pts = round(max(0.22 * entry_p, 0.50 * (spot_t1_pct * ref_spot)), 2)
-            t2_pts = round(max(0.36 * entry_p, 0.50 * (spot_t2_pct * ref_spot)), 2)
+            t1_pts = round(max(max(2.5, 0.16 * entry_p), 0.50 * (spot_t1_pct * ref_spot)), 2)
+            t2_pts = round(max(max(5.0, 0.32 * entry_p), 0.50 * (spot_t2_pct * ref_spot)), 2)
 
         # Half-Spread Risk Budget Equalization: keep total (ask - opt_sl) aligned with risk budget while shielding bid
         eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)
