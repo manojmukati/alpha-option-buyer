@@ -1,34 +1,12 @@
 {
-  "date": "2026-12-08",
+  "date": "2026-12-09",
   "dispatched": {
-    "dispatched_2026-12-08_morning_BANKINDIA": 1796702533.597481,
-    "dispatched_2026-12-08_morning_BANKINDIA_contract": "BANKINDIA26DEC182.5CE",
-    "BANKINDIA": 1796702533.5974822,
-    "BANKINDIA_contract": "BANKINDIA26DEC182.5CE",
-    "slab_stocks_2026-12-08_morning": [
-      "BANKINDIA",
-      "UNIONBANK",
-      "BAJFINANCE",
-      "MUTHOOTFIN",
-      "ULTRACEMCO"
-    ],
-    "dispatched_2026-12-08_morning_UNIONBANK": 1796702535.2203715,
-    "dispatched_2026-12-08_morning_UNIONBANK_contract": "UNIONBANK26DEC217.5CE",
-    "UNIONBANK": 1796702535.2203739,
-    "UNIONBANK_contract": "UNIONBANK26DEC217.5CE",
-    "dispatched_2026-12-08_morning_BAJFINANCE": 1796702806.152295,
-    "dispatched_2026-12-08_morning_BAJFINANCE_contract": "BAJFINANCE26DEC1100CE",
-    "BAJFINANCE": 1796702806.1522975,
-    "BAJFINANCE_contract": "BAJFINANCE26DEC1100CE",
-    "dispatched_2026-12-08_morning_MUTHOOTFIN": 1796702985.4174697,
-    "dispatched_2026-12-08_morning_MUTHOOTFIN_contract": "MUTHOOTFIN26DEC2600CE",
-    "MUTHOOTFIN": 1796702985.4174712,
-    "MUTHOOTFIN_contract": "MUTHOOTFIN26DEC2600CE",
-    "dispatched_2026-12-08_morning_ULTRACEMCO": 1796705681.018232,
-    "dispatched_2026-12-08_morning_ULTRACEMCO_contract": "ULTRACEMCO26DEC12200CE",
-    "ULTRACEMCO": 1796705681.018234,
-    "ULTRACEMCO_contract": "ULTRACEMCO26DEC12200CE"
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:34 PM IST"
+    "dispatched_2026-12-09_morning_CDSL": 1796788943.907598,
+    "dispatched_2026-12-09_morning_CDSL_contract": "CDSL26DEC1440CE",
+    "CDSL": 1796788943.9076002,
+    "CDSL_contract": "CDSL26DEC1440CE",
+    "slab_stocks_2026-12-09_morning": [
+      "CDSL"
+    ]
+  }
 }
