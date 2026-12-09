@@ -7,6 +7,13 @@
     "CDSL_contract": "CDSL26DEC1440CE",
     "slab_stocks_2026-12-09_morning": [
       "CDSL"
+    ],
+    "dispatched_2026-12-09_afternoon_BANKNIFTY": 1796803238.0189478,
+    "dispatched_2026-12-09_afternoon_BANKNIFTY_contract": "BANKNIFTY26DEC64100PE",
+    "BANKNIFTY": 1796803238.0189497,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC64100PE",
+    "slab_indices_2026-12-09_afternoon": [
+      "BANKNIFTY"
     ]
   }
 }
