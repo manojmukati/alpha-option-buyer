@@ -453,10 +453,74 @@ def fetch_batch_stock_turnover(all_raw_symbols: List[str]) -> Dict[str, float]:
     return t_map
 
 
+def _extract_ticker_df(raw_df: pd.DataFrame, yf_ticker: str, single_ticker: bool = False) -> Optional[pd.DataFrame]:
+    """Safely extracts single-ticker OHLCV DataFrame from yf.download output (MultiIndex or flat)."""
+    if raw_df is None or raw_df.empty:
+        return None
+    try:
+        if isinstance(raw_df.columns, pd.MultiIndex):
+            lvl0 = raw_df.columns.get_level_values(0)
+            if yf_ticker in lvl0:
+                sub = raw_df[yf_ticker].copy()
+            elif 'Close' in lvl0:
+                sub = pd.DataFrame({
+                    c: raw_df[c][yf_ticker]
+                    for c in ['Open', 'High', 'Low', 'Close', 'Volume']
+                    if c in raw_df.columns and yf_ticker in raw_df[c].columns
+                })
+            else:
+                return None
+        elif single_ticker:
+            sub = raw_df.copy()
+        else:
+            return None
+        if sub is None or sub.empty or 'Close' not in sub.columns:
+            return None
+        sub = sub.dropna(subset=['Open', 'High', 'Low', 'Close']).copy()
+        return sub if not sub.empty else None
+    except Exception:
+        return None
+
+
+def _batch_yf_download(yf_tickers: List[str], period: str, interval: str, chunk_size: int = 55) -> Dict[str, pd.DataFrame]:
+    """
+    Chunked, resilient yfinance batch downloader with automatic retry of dropped/Redis-errored tickers.
+    Prevents 200+ concurrent HTTP bursts that cause Yahoo Redis/delisted transient errors in live mode.
+    """
+    unique_tkrs = list(dict.fromkeys([t for t in yf_tickers if t]))
+    out: Dict[str, pd.DataFrame] = {}
+    if not unique_tkrs:
+        return out
+
+    def _run_chunks(tkr_list: List[str], c_sz: int, pause_s: float):
+        for i in range(0, len(tkr_list), c_sz):
+            chunk = tkr_list[i:i + c_sz]
+            try:
+                grp = 'ticker' if len(chunk) > 1 else 'column'
+                raw = yf.download(chunk, period=period, interval=interval, group_by=grp, progress=False, threads=True, auto_adjust=False)
+                for yt in chunk:
+                    df_t = _extract_ticker_df(raw, yt, single_ticker=(len(chunk) == 1))
+                    if df_t is not None and not df_t.empty:
+                        out[yt] = df_t
+            except Exception as e:
+                logger.warning(f"[BATCH YF CHUNK WARNING ({period}/{interval})]: {e}")
+            if i + c_sz < len(tkr_list) and pause_s > 0:
+                time.sleep(pause_s)
+
+    _run_chunks(unique_tkrs, chunk_size, 0.25)
+
+    missing = [t for t in unique_tkrs if t not in out]
+    if missing:
+        time.sleep(0.6)
+        _run_chunks(missing, min(20, max(5, len(missing))), 0.35)
+
+    return out
+
+
 def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[str, float], Dict[str, float]]:
     """
     Computes REAL intraday last-15m Cash Turnover (sum(Close * Volume) over recent 15m 1m bars)
-    and intraday % move from open across F&O stocks in one batch call (Zero Akamai risk).
+    and intraday % move across F&O stocks via chunked resilient batch download (Zero Akamai risk).
     Returns (turnover_15m_map, intraday_pct_map).
     """
     yf_to_sym = {}
@@ -471,45 +535,41 @@ def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[
     t15_map: Dict[str, float] = {}
     pct_map: Dict[str, float] = {}
     try:
-        df_1m = yf.download(list(yf_to_sym.keys()), period='1d', interval='1m', progress=False, threads=True)
-        if df_1m is None or df_1m.empty:
-            return {}, {}
-        closes = df_1m['Close'] if 'Close' in df_1m.columns else None
-        opens = df_1m['Open'] if 'Open' in df_1m.columns else None
-        vols = df_1m['Volume'] if 'Volume' in df_1m.columns else None
-        if closes is None or vols is None:
-            return {}, {}
-        if isinstance(closes, pd.Series):
-            closes = closes.to_frame(name=list(yf_to_sym.keys())[0])
-        if isinstance(vols, pd.Series):
-            vols = vols.to_frame(name=list(yf_to_sym.keys())[0])
-        if isinstance(opens, pd.Series):
-            opens = opens.to_frame(name=list(yf_to_sym.keys())[0])
+        batch_map = _batch_yf_download(list(yf_to_sym.keys()), period='1d', interval='1m', chunk_size=55)
         for yf_t, clean_sym in yf_to_sym.items():
-            if yf_t not in closes.columns or yf_t not in vols.columns:
+            sub = batch_map.get(yf_t)
+            if sub is None or len(sub) < 3 or 'Volume' not in sub.columns:
                 continue
-            c_s = closes[yf_t].dropna()
-            v_s = vols[yf_t].reindex(c_s.index).fillna(0.0)
+            c_s = sub['Close'].dropna()
+            v_s = sub['Volume'].reindex(c_s.index).fillna(0.0)
             if len(c_s) < 3:
                 continue
-            last15_c = c_s.tail(15)
-            last15_v = v_s.tail(15)
-            t15_val = float((last15_c * last15_v).sum())
+            t15_val = float((c_s.tail(15) * v_s.tail(15)).sum())
             if not np.isnan(t15_val) and t15_val > 0.0:
                 t15_map[clean_sym] = t15_val
-            if opens is not None and yf_t in opens.columns:
-                o_s = opens[yf_t].dropna()
-                prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
-                ref_p = prev_c_bulk if prev_c_bulk > 0.0 else (float(o_s.iloc[0]) if not o_s.empty else 0.0)
-                if ref_p > 0.0:
-                    pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - ref_p) / ref_p) * 100.0, 2)
+            prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
+            o_s = sub['Open'].dropna() if 'Open' in sub.columns else c_s
+            ref_p = prev_c_bulk if prev_c_bulk > 0.0 else (float(o_s.iloc[0]) if not o_s.empty else 0.0)
+            if ref_p > 0.0:
+                pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - ref_p) / ref_p) * 100.0, 2)
+
+        # Preserve bulk-turnover visibility for any active liquid stock skipped by transient 1m glitches
+        if _BULK_CACHE and len(t15_map) < len(yf_to_sym):
+            for clean_sym in yf_to_sym.values():
+                if clean_sym not in t15_map:
+                    b_q = _BULK_CACHE.get(clean_sym, {})
+                    b_turn = float(b_q.get('turnover', 0.0) or 0.0)
+                    if b_turn > 0.0:
+                        t15_map[clean_sym] = round(b_turn * 0.04, 2)
+                    if clean_sym not in pct_map and b_q.get('pct_change') is not None:
+                        pct_map[clean_sym] = float(b_q['pct_change'])
     except Exception as e:
         logger.warning(f"[INTRADAY 15M TURNOVER WARNING]: {e}")
     return t15_map, pct_map
 
 
 def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None:
-    """Populates live_spot, previous_close, pct_change, and turnover cleanly via batch yf.download (Zero Akamai risk)."""
+    """Populates live_spot, previous_close, pct_change, and turnover cleanly via chunked yf.download (Zero Akamai risk)."""
     missing_syms = [
         s for s, v in result_map.items()
         if not v.get('live_spot') or v.get('pct_change') is None
@@ -524,22 +584,12 @@ def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None
     if not yf_to_sym:
         return
     try:
-        df_b = yf.download(list(yf_to_sym.keys()), period='5d', interval='1d', progress=False, threads=True)
-        if df_b is None or df_b.empty:
-            return
-        closes = df_b['Close'] if 'Close' in df_b.columns else None
-        opens = df_b['Open'] if 'Open' in df_b.columns else None
-        highs = df_b['High'] if 'High' in df_b.columns else None
-        lows = df_b['Low'] if 'Low' in df_b.columns else None
-        vols = df_b['Volume'] if 'Volume' in df_b.columns else None
-        if closes is None:
-            return
-        if isinstance(closes, pd.Series):
-            closes = closes.to_frame(name=list(yf_to_sym.keys())[0])
+        batch_b = _batch_yf_download(list(yf_to_sym.keys()), period='5d', interval='1d', chunk_size=55)
         for yf_t, s in yf_to_sym.items():
-            if yf_t not in closes.columns:
+            sub = batch_b.get(yf_t)
+            if sub is None or sub.empty:
                 continue
-            s_cl = closes[yf_t].dropna()
+            s_cl = sub['Close'].dropna()
             if s_cl.empty:
                 continue
             last_p = float(s_cl.iloc[-1])
@@ -548,17 +598,18 @@ def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None
                 try:
                     df_mid_15 = yf.Ticker(yf_t).history(period='5d', interval='15m', auto_adjust=False)
                     if df_mid_15 is not None and not df_mid_15.empty:
-                        d_cls = df_mid_15.groupby(df_mid_15.index.date)['Close'].last().dropna()
+                        df_mid_15.columns = [c.lower() for c in df_mid_15.columns]
+                        d_cls = df_mid_15.groupby(df_mid_15.index.date)['close'].last().dropna()
                         if len(d_cls) >= 2:
                             prev_c = float(d_cls.iloc[-2])
                 except Exception:
                     pass
             if last_p <= 0.0:
                 continue
-            op_p = float(opens[yf_t].dropna().iloc[-1]) if (opens is not None and yf_t in opens.columns and not opens[yf_t].dropna().empty) else last_p
-            hi_p = float(highs[yf_t].dropna().iloc[-1]) if (highs is not None and yf_t in highs.columns and not highs[yf_t].dropna().empty) else last_p
-            lo_p = float(lows[yf_t].dropna().iloc[-1]) if (lows is not None and yf_t in lows.columns and not lows[yf_t].dropna().empty) else last_p
-            vol_v = float(vols[yf_t].dropna().iloc[-1]) if (vols is not None and yf_t in vols.columns and not vols[yf_t].dropna().empty) else 0.0
+            op_p = float(sub['Open'].dropna().iloc[-1]) if ('Open' in sub.columns and not sub['Open'].dropna().empty) else last_p
+            hi_p = float(sub['High'].dropna().iloc[-1]) if ('High' in sub.columns and not sub['High'].dropna().empty) else last_p
+            lo_p = float(sub['Low'].dropna().iloc[-1]) if ('Low' in sub.columns and not sub['Low'].dropna().empty) else last_p
+            vol_v = float(sub['Volume'].dropna().iloc[-1]) if ('Volume' in sub.columns and not sub['Volume'].dropna().empty) else 0.0
             pct_chg = round(((last_p - prev_c) / max(1.0, prev_c)) * 100.0, 2) if prev_c > 0.0 else 0.0
             result_map[s].update({
                 'live_spot': round(last_p, 2),
@@ -778,58 +829,59 @@ class LiveMarketDataFeed:
             return bulk_entry
         return None
 
-    def get_live_intraday_bars(self, symbol: str) -> Optional[pd.DataFrame]:
-        """
-        Fetches session-isolated 3-minute bars:
-        1. Uses thread-safe yf.Ticker(ticker).history(period='5d', interval='1m', auto_adjust=False).
-        2. Converts index to Asia/Kolkata timezone.
-        3. Groups by df.index.date BEFORE resampling to 3-minute bars so prior days never mix into today's OHLC.
-        4. Computes hist_slot_vol from prior 3-4 sessions' median volume for each 3m slot.
-        5. Computes Market Profile (VWAP, POC, 70% VAH/VAL) and Order Flow BVC Delta.
-        6. Slices strictly to the latest trading session before returning.
-        """
-        now = time.time()
-        sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
-        if sym_clean in self._intraday_cache and (now - self._intraday_ts.get(sym_clean, 0.0) < 45.0):
-            return self._intraday_cache[sym_clean]
-
-        ticker = self._resolve_yf_symbol(sym_clean)
-        is_spot_index = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NSEI', 'NSEBANK']
-
-        df_1m = None
-        for attempt in range(2):
+    def _aggregate_constituent_flow(self, constituents: List[str], df_map: Dict[str, pd.DataFrame]) -> Optional[pd.DataFrame]:
+        """Aggregates 1m OHLCV for index constituent stocks into 3m volume, rupee delta, and rupee turnover."""
+        parts = []
+        for s in constituents:
+            ys = f"{s}.NS"
+            sub = df_map.get(ys)
+            if sub is None or sub.empty:
+                continue
             try:
-                t = yf.Ticker(ticker)
-                df_1m = t.history(period='7d', interval='1m', auto_adjust=False)
-                if df_1m is not None and not df_1m.empty and len(df_1m) >= 10:
-                    break
+                sub = sub.copy()
+                sub.columns = [c.lower() for c in sub.columns]
+                if sub.index.tz is not None:
+                    sub.index = sub.index.tz_convert('Asia/Kolkata')
+                else:
+                    sub.index = sub.index.tz_localize(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+                r_1 = np.maximum(0.01, sub['high'] - sub['low'])
+                clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
+                sub['turn'] = sub['close'] * sub['volume']
+                sub['delta'] = clv_1 * sub['turn']
+                day_res = []
+                for _, s_day in sub.groupby(sub.index.date):
+                    day_res.append(s_day[['volume', 'delta', 'turn']].resample('3min', label='left', closed='left').sum())
+                if day_res:
+                    parts.append(pd.concat(day_res))
             except Exception:
-                time.sleep(0.3)
-
-        if df_1m is None or df_1m.empty:
+                continue
+        if not parts:
             return None
+        return pd.concat(parts).groupby(level=0).sum().sort_index()
 
+    def _build_3m_bars_from_1m(self, sym_clean: str, df_1m_raw: pd.DataFrame) -> Optional[pd.DataFrame]:
+        """
+        Resamples 7d/5d 1m bars into session-isolated 3m bars, computes hist_slot_vol,
+        BVC delta, Developing 70% Histogram VAP, prior-day levels, and syncs live closed-bar boundary
+        against current IST wall clock so `iloc[-2]` is always the just-closed bar.
+        """
+        if df_1m_raw is None or df_1m_raw.empty:
+            return None
+        is_spot_index = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NSEI', 'NSEBANK']
         try:
+            df_1m = df_1m_raw.copy()
             df_1m.columns = [c.lower() for c in df_1m.columns]
-            
-            # Convert timezone to Asia/Kolkata
             if df_1m.index.tz is not None:
                 df_1m.index = df_1m.index.tz_convert('Asia/Kolkata')
             else:
-                ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-                df_1m.index = df_1m.index.tz_localize(ist_tz)
+                df_1m.index = df_1m.index.tz_localize(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
 
-            # Compute 1m delta
             rng_1m = np.maximum(0.01, df_1m['high'] - df_1m['low'])
             clv_1m = (2.0 * df_1m['close'] - (df_1m['high'] + df_1m['low'])) / rng_1m
-            if is_spot_index:
-                df_1m['delta'] = rng_1m * clv_1m
-            else:
-                df_1m['delta'] = df_1m['volume'] * clv_1m
+            df_1m['delta'] = (rng_1m * clv_1m) if is_spot_index else (df_1m['volume'] * clv_1m)
 
-            # Group by session date BEFORE resampling to 3-minute bars (Session Isolation)
             resampled_days = []
-            for s_date, s_df in df_1m.groupby(df_1m.index.date):
+            for _, s_df in df_1m.groupby(df_1m.index.date):
                 if len(s_df) == 0:
                     continue
                 d_3m = s_df.resample('3min', label='left', closed='left').agg({
@@ -849,7 +901,6 @@ class LiveMarketDataFeed:
             df_all_3m = pd.concat(resampled_days).sort_index()
             has_real_idx_vol = False
             if is_spot_index:
-                # Populate 5-day real constituent stock volume & rupee-weighted signed cash flow across all prior sessions (for exact live hist_slot_vol + constituent CVD parity)
                 c_vols, c_deltas, c_turns = self._compute_index_constituent_3m_flow(sym_clean, df_all_3m.index)
                 if c_vols is not None and float(c_vols.sum()) > 0.0:
                     has_real_idx_vol = True
@@ -860,24 +911,20 @@ class LiveMarketDataFeed:
             latest_date = df_all_3m.index[-1].date()
             prior_days_df = df_all_3m[df_all_3m.index.date < latest_date]
 
-            # Compute historical slot baseline volume (median per HH:MM slot from prior sessions)
             slot_vol_map = {}
             if not prior_days_df.empty:
                 prior_days_df = prior_days_df.copy()
                 prior_days_df['time_slot'] = prior_days_df.index.strftime('%H:%M')
                 slot_vol_map = prior_days_df.groupby('time_slot')['volume'].median().to_dict()
 
-            # Slice strictly to today's trading session
             df_today = df_all_3m[df_all_3m.index.date == latest_date].copy()
             if df_today.empty or len(df_today) < 2:
                 return None
 
-            # Add hist_slot_vol (strictly real prior median volume; zero synthetic 100.0 floor)
             df_today['time_slot'] = df_today.index.strftime('%H:%M')
             overall_prior_median = float(prior_days_df['volume'].median()) if not prior_days_df.empty else 0.0
             df_today['hist_slot_vol'] = df_today['time_slot'].map(slot_vol_map).fillna(overall_prior_median).fillna(0.0)
 
-            # Order Flow BVC Delta and CVD
             rng_3m = np.maximum(0.01, df_today['high'] - df_today['low'])
             clv_3m = (2.0 * df_today['close'] - (df_today['high'] + df_today['low'])) / rng_3m
             df_today['bar_delta_ratio'] = clv_3m.round(4)
@@ -893,7 +940,6 @@ class LiveMarketDataFeed:
                 df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
-            # Intraday Market Profile (VWAP + Genuine Developing 70% Histogram POC/VAH/VAL — zero future lookahead)
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
             has_profile_vol = (not is_spot_index or has_real_idx_vol) and float(df_today['volume'].astype(float).sum()) > 0.0
             prof_w = df_today['volume'].astype(float) if has_profile_vol else np.maximum(0.5, df_today['high'] - df_today['low'])
@@ -915,10 +961,37 @@ class LiveMarketDataFeed:
                 df_today['vah'] = (vwap + 1.28 * std_dev).round(2)
                 df_today['val'] = (vwap - 1.28 * std_dev).round(2)
 
+            # Wall-Clock Live Forming-Bar Sync: if Yahoo hasn't streamed a tick yet in the current 3m bucket,
+            # ensure `df_today.index[-1]` is the forming bucket so `iloc[-2]` evaluates the just-closed bar!
+            ist_now = get_ist_time()
+            ist_m = ist_now.hour * 60 + ist_now.minute
+            if latest_date == ist_now.date() and (558 <= ist_m <= 930):
+                cur_3m_dt = ist_now.replace(minute=(ist_now.minute // 3) * 3, second=0, microsecond=0)
+                cur_3m_ts = pd.Timestamp(cur_3m_dt)
+                if cur_3m_ts.tzinfo is None and df_today.index.tz is not None:
+                    cur_3m_ts = cur_3m_ts.tz_localize(df_today.index.tz)
+                elif cur_3m_ts.tzinfo is not None and df_today.index.tz is not None:
+                    cur_3m_ts = cur_3m_ts.tz_convert(df_today.index.tz)
+                last_bar_ts = df_today.index[-1]
+                lag_secs = (cur_3m_ts - last_bar_ts).total_seconds()
+                if 180.0 <= lag_secs <= 600.0:
+                    last_row = df_today.iloc[-1].copy()
+                    lc = float(last_row['close'])
+                    last_row['open'] = lc
+                    last_row['high'] = lc
+                    last_row['low'] = lc
+                    last_row['close'] = lc
+                    last_row['volume'] = 0.0
+                    last_row['delta'] = 0.0
+                    last_row['bvc_est_delta'] = 0.0
+                    last_row['bar_delta_ratio'] = 0.0
+                    last_row['hist_slot_vol'] = 0.0
+                    last_row['time_slot'] = cur_3m_ts.strftime('%H:%M')
+                    df_today.loc[cur_3m_ts] = last_row
+
             prior_close = float(prior_days_df['close'].iloc[-1]) if not prior_days_df.empty else float(df_today['open'].iloc[0])
             df_today.attrs['prior_close'] = prior_close
 
-            # Multi-Session Cash Chart Key Levels & True Prior-Day 70% Value Area (PD_POC, PD_VAH, PD_VAL)
             if not prior_days_df.empty:
                 prior_dates = sorted(list(set(prior_days_df.index.date)))
                 prev_day_date = prior_dates[-1]
@@ -943,18 +1016,96 @@ class LiveMarketDataFeed:
                 df_today.attrs['pd_vah'] = None
                 df_today.attrs['pd_val'] = None
 
-            self._intraday_cache[sym_clean] = df_today
-            self._intraday_ts[sym_clean] = now
             return df_today
-
         except Exception:
             return None
+
+    def prefetch_intraday_batch(self, symbols: List[str]) -> Dict[str, pd.DataFrame]:
+        """
+        Pre-fetches and caches session-isolated 3m bars for all requested symbols + index constituents
+        in controlled chunked yf.download batches (eliminating concurrent yf.Ticker thread races).
+        """
+        now = time.time()
+        clean_syms = list(dict.fromkeys([s.upper().replace('.NS', '').replace('^', '').strip() for s in symbols if s]))
+        needed_syms = [
+            s for s in clean_syms
+            if (s not in self._intraday_cache) or ((now - self._intraday_ts.get(s, 0.0)) >= 45.0)
+        ]
+        if not needed_syms:
+            return {s: self._intraday_cache[s] for s in clean_syms if s in self._intraday_cache}
+
+        idx_needed = [s for s in needed_syms if s in _INDEX_CONSTITUENTS]
+        const_syms = [c for s in idx_needed for c in _INDEX_CONSTITUENTS.get(s, [])]
+        all_fetch_syms = list(dict.fromkeys(needed_syms + const_syms))
+        tkr_map = {self._resolve_yf_symbol(s): s for s in all_fetch_syms}
+
+        batch_1m = _batch_yf_download(list(tkr_map.keys()), period='7d', interval='1m', chunk_size=50)
+
+        # Fallback retry with period='5d' for any symbol whose 7d Redis key glitched
+        missing_tkrs = [t for t in tkr_map.keys() if t not in batch_1m]
+        if missing_tkrs:
+            retry_5d = _batch_yf_download(missing_tkrs, period='5d', interval='1m', chunk_size=20)
+            batch_1m.update(retry_5d)
+
+        # Populate index constituent flows from the exact same batch before building index 3m frames
+        for idx_s in idx_needed:
+            agg_df = self._aggregate_constituent_flow(_INDEX_CONSTITUENTS[idx_s], batch_1m)
+            if agg_df is not None and not agg_df.empty:
+                self._const_cache[idx_s] = (agg_df, now)
+
+        # Build & cache all requested frames (single-threaded safe reuse for any missing symbol)
+        for s in needed_syms:
+            tkr = self._resolve_yf_symbol(s)
+            raw_1m = batch_1m.get(tkr)
+            if raw_1m is None or len(raw_1m) < 10:
+                df_built = self.get_live_intraday_bars(s)
+            else:
+                df_built = self._build_3m_bars_from_1m(s, raw_1m)
+                if df_built is not None and not df_built.empty:
+                    self._intraday_cache[s] = df_built
+                    self._intraday_ts[s] = time.time()
+
+        return {s: self._intraday_cache[s] for s in clean_syms if s in self._intraday_cache}
+
+    def get_live_intraday_bars(self, symbol: str) -> Optional[pd.DataFrame]:
+        """
+        Fetches session-isolated 3-minute bars with automatic backoff and 5d fallback:
+        1. Reuses fresh (<45s) cached frame from prefetch_intraday_batch().
+        2. On cache miss, tries period='7d' then period='5d' with backoff on empty Redis responses.
+        """
+        now = time.time()
+        sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
+        if sym_clean in self._intraday_cache and (now - self._intraday_ts.get(sym_clean, 0.0) < 45.0):
+            return self._intraday_cache[sym_clean]
+
+        ticker = self._resolve_yf_symbol(sym_clean)
+        df_1m = None
+        for idx_try, req_period in enumerate(['7d', '7d', '5d']):
+            try:
+                t = yf.Ticker(ticker)
+                cand_1m = t.history(period=req_period, interval='1m', auto_adjust=False)
+                if cand_1m is not None and not cand_1m.empty and len(cand_1m) >= 10:
+                    df_1m = cand_1m
+                    break
+            except Exception:
+                pass
+            if idx_try < 2:
+                time.sleep(0.45 * (idx_try + 1))
+
+        if df_1m is None or df_1m.empty:
+            return None
+
+        df_today = self._build_3m_bars_from_1m(sym_clean, df_1m)
+        if df_today is not None and not df_today.empty:
+            self._intraday_cache[sym_clean] = df_today
+            self._intraday_ts[sym_clean] = time.time()
+            return df_today
+        return None
 
     def _compute_index_constituent_3m_flow(self, sym_clean: str, target_index: pd.DatetimeIndex) -> Tuple[Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]:
         """
         Fetches real 5-day 1m bars for the underlying Index heavyweight constituent stocks
-        to supply genuine traded volume, rupee turnover, and rupee-weighted CLV delta aligned to 3m bars
-        (gives exact prior-day slot medians for live hist_slot_vol and genuine constituent CVD).
+        to supply genuine traded volume, rupee turnover, and rupee-weighted CLV delta aligned to 3m bars.
         Zero Akamai impact (batch yfinance, 45s cached).
         """
         constituents = _INDEX_CONSTITUENTS.get(sym_clean)
@@ -967,40 +1118,12 @@ class LiveMarketDataFeed:
                 df_agg = cached[0]
             else:
                 yf_syms = [f"{s}.NS" for s in constituents]
-                df_c = yf.download(yf_syms, period='5d', interval='1m', progress=False, threads=True)
-                if df_c is None or df_c.empty:
+                batch_c = _batch_yf_download(yf_syms, period='5d', interval='1m', chunk_size=15)
+                if not batch_c:
                     return None, None, None
-                if df_c.index.tz is not None:
-                    df_c.index = df_c.index.tz_convert('Asia/Kolkata')
-                else:
-                    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-                    df_c.index = df_c.index.tz_localize(ist_tz)
-                parts = []
-                for ys in yf_syms:
-                    try:
-                        hi = df_c['High'][ys] if 'High' in df_c.columns and ys in df_c['High'].columns else None
-                        lo = df_c['Low'][ys] if 'Low' in df_c.columns and ys in df_c['Low'].columns else None
-                        cl = df_c['Close'][ys] if 'Close' in df_c.columns and ys in df_c['Close'].columns else None
-                        vo = df_c['Volume'][ys] if 'Volume' in df_c.columns and ys in df_c['Volume'].columns else None
-                        if hi is None or lo is None or cl is None or vo is None:
-                            continue
-                        sub = pd.DataFrame({'high': hi, 'low': lo, 'close': cl, 'volume': vo}).dropna()
-                        if sub.empty:
-                            continue
-                        r_1 = np.maximum(0.01, sub['high'] - sub['low'])
-                        clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
-                        sub['turn'] = sub['close'] * sub['volume']
-                        sub['delta'] = clv_1 * sub['turn']
-                        day_res = []
-                        for _, s_day in sub.groupby(sub.index.date):
-                            day_res.append(s_day[['volume', 'delta', 'turn']].resample('3min', label='left', closed='left').sum())
-                        if day_res:
-                            parts.append(pd.concat(day_res))
-                    except Exception:
-                        continue
-                if not parts:
+                df_agg = self._aggregate_constituent_flow(constituents, batch_c)
+                if df_agg is None or df_agg.empty:
                     return None, None, None
-                df_agg = pd.concat(parts).groupby(level=0).sum().sort_index()
                 self._const_cache[sym_clean] = (df_agg, now_ts)
 
             tot_v = df_agg['volume'].reindex(target_index).fillna(0.0)
@@ -1631,39 +1754,30 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Spot-delta-matched intraday Index Option risk geometry (aligned with ActiveOptionTrade: 0.26% SL, 0.25% T1, 0.55% T2 spot)
-            spot_opt_sl = round(0.50 * 0.0026 * ref_spot, 2)
-            spot_opt_t1 = round(0.50 * 0.0025 * ref_spot, 2)
-            spot_opt_t2 = round(0.50 * 0.0055 * ref_spot, 2)
+            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.22% Nifty/Fin/Midcp, 0.24% BankNifty spot 1R)
+            idx_sl_pct = 0.0024 if 'BANK' in sym_clean else 0.0022
+            spot_opt_sl = round(0.50 * idx_sl_pct * ref_spot, 2)
             if 'BANK' in sym_clean:
-                sl_pts = round(max(28.0, min(85.0, max(0.11 * entry_p, spot_opt_sl) if entry_p >= 450.0 else min(entry_p * 0.16, spot_opt_sl))), 2)
-                t1_pts = round(max(36.0, min(round(sl_pts * 1.15, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
-                t2_pts = round(max(70.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
+                sl_pts = round(max(22.0, min(68.0, min(entry_p * 0.14, spot_opt_sl) if entry_p >= 350.0 else min(entry_p * 0.16, spot_opt_sl))), 2)
             elif 'FIN' in sym_clean:
-                sl_pts = round(max(18.0, min(55.0, min(entry_p * 0.16, spot_opt_sl))), 2)
-                t1_pts = round(max(24.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
-                t2_pts = round(max(45.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
+                sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
             elif 'MIDCP' in sym_clean:
-                sl_pts = round(max(14.0, min(38.0, min(entry_p * 0.16, spot_opt_sl))), 2)
-                t1_pts = round(max(18.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
-                t2_pts = round(max(36.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
+                sl_pts = round(max(10.0, min(30.0, min(entry_p * 0.15, spot_opt_sl))), 2)
             else:
-                sl_pts = round(max(18.0, min(55.0, min(entry_p * 0.16, spot_opt_sl))), 2)
-                t1_pts = round(max(24.0, min(round(sl_pts * 1.25, 2), min(spot_opt_t1, 0.28 * entry_p))), 2)
-                t2_pts = round(max(45.0, min(spot_opt_t2, 0.55 * entry_p)), 2)
+                sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
         else:
-            # Calibrated Stock Option Risk Geometry (-1.10% spot SL, +0.90% T1 profit lock, +1.85% T2 jackpot)
-            spot_sl_pct = 0.0110
-            spot_t1_pct = 0.0090
-            spot_t2_pct = 0.0185
+            # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.65% spot 1R -> 2R T1 = +1.30%, 4R T2 = +2.60%)
+            spot_sl_pct = 0.0065
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
-            sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), raw_opt_sl)), 2)
-            t1_pts = round(max(max(2.5, 0.16 * entry_p), 0.50 * (spot_t1_pct * ref_spot)), 2)
-            t2_pts = round(max(max(5.0, 0.32 * entry_p), 0.50 * (spot_t2_pct * ref_spot)), 2)
+            sl_pts = round(max(max(1.5, 0.09 * entry_p), min(max(3.0, 0.16 * entry_p), raw_opt_sl)), 2)
 
-        # Half-Spread Risk Budget Equalization: keep total (ask - opt_sl) aligned with risk budget while shielding bid
+        # Half-Spread Risk Budget Equalization: true executable 1R risk = (ask - opt_sl); strict 1:2 (T1) & 1:4 (T2)
         eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)
         opt_sl = round(max(0.5, bid - eff_sl_pts), 2)
+        risk_rs = round(max(1.0, entry_p - opt_sl), 2)
+        sl_pts = risk_rs
+        t1_pts = round(2.0 * risk_rs, 2)
+        t2_pts = round(4.0 * risk_rs, 2)
         opt_t1 = round(entry_p + t1_pts, 2)
         opt_t2 = round(entry_p + t2_pts, 2)
 
@@ -1710,27 +1824,28 @@ class LiveMarketDataFeed:
         if contract_identifier:
             c_str = str(contract_identifier).strip()
             for item in oc_data['records']['data']:
+                item_strike = clean_num(item.get('strikePrice', 0.0))
                 for s in ['CE', 'PE']:
                     side_dict = item.get(s)
                     if side_dict and side_dict.get('identifier') == c_str:
-                        ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
-                        bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
-                        ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
-                        vol = int(side_dict.get('totalTradedVolume', 0) or 0)
+                        ltp = clean_num(side_dict.get('lastPrice', 0.0))
+                        bid = clean_num(side_dict.get('buyPrice1', side_dict.get('bidprice', 0.0)))
+                        ask = clean_num(side_dict.get('sellPrice1', side_dict.get('askPrice', 0.0)))
+                        vol = int(clean_num(side_dict.get('totalTradedVolume', 0.0)))
                         return {
                             'contract': side_dict.get('identifier', c_str),
                             'symbol': sym_clean,
-                            'strike': float(side_dict.get('strikePrice', 0.0)),
+                            'strike': clean_num(side_dict.get('strikePrice', item_strike)),
                             'side': s,
                             'ltp': ltp,
                             'bid': bid,
                             'ask': ask,
                             'volume': vol,
-                            'oi': int(side_dict.get('openInterest', 0) or 0),
-                            'change_oi': int(side_dict.get('changeinOpenInterest', 0) or 0),
-                            'iv': float(side_dict.get('impliedVolatility', 0.0) or 0.0),
+                            'oi': int(clean_num(side_dict.get('openInterest', 0.0))),
+                            'change_oi': int(clean_num(side_dict.get('changeinOpenInterest', 0.0))),
+                            'iv': clean_num(side_dict.get('impliedVolatility', 0.0)),
                             'timestamp': time.time(),
-                            'valid': (ltp >= 2.0 and bid > 0 and ask >= bid and vol > 0)
+                            'valid': (ltp >= 1.0 and bid > 0 and ask >= bid and vol > 0)
                         }
 
             m_after = re.search(r'(CE|PE)(\d+(?:\.\d+)?)$', c_str, re.IGNORECASE)
@@ -1763,6 +1878,7 @@ class LiveMarketDataFeed:
 
         for require_exp in ([True, False] if target_ym else [False]):
             for item in oc_data['records']['data']:
+                item_strike = clean_num(item.get('strikePrice', 0.0))
                 side_dict = item.get(target_side)
                 if not side_dict:
                     continue
@@ -1770,25 +1886,26 @@ class LiveMarketDataFeed:
                     item_exp = str(side_dict.get('expiryDate', item.get('expiryDate', '')) or '')
                     if target_ym.upper() not in item_exp.upper():
                         continue
-                if abs(float(side_dict.get('strikePrice', 0.0)) - target_strike) < 0.1:
-                    ltp = float(side_dict.get('lastPrice', 0.0) or 0.0)
-                    bid = float(side_dict.get('buyPrice1', 0.0) or 0.0)
-                    ask = float(side_dict.get('sellPrice1', 0.0) or 0.0)
-                    vol = int(side_dict.get('totalTradedVolume', 0) or 0)
+                row_strike = clean_num(side_dict.get('strikePrice', item_strike))
+                if row_strike > 0.0 and abs(row_strike - target_strike) < 0.1:
+                    ltp = clean_num(side_dict.get('lastPrice', 0.0))
+                    bid = clean_num(side_dict.get('buyPrice1', side_dict.get('bidprice', 0.0)))
+                    ask = clean_num(side_dict.get('sellPrice1', side_dict.get('askPrice', 0.0)))
+                    vol = int(clean_num(side_dict.get('totalTradedVolume', 0.0)))
                     return {
                         'contract': side_dict.get('identifier', contract_identifier or f"{sym_clean}_{int(target_strike or 0)}_{target_side}"),
                         'symbol': sym_clean,
-                        'strike': float(side_dict.get('strikePrice', 0.0)),
+                        'strike': row_strike,
                         'side': target_side,
                         'ltp': ltp,
                         'bid': bid,
                         'ask': ask,
                         'volume': vol,
-                        'oi': int(side_dict.get('openInterest', 0) or 0),
-                        'change_oi': int(side_dict.get('changeinOpenInterest', 0) or 0),
-                        'iv': float(side_dict.get('impliedVolatility', 0.0) or 0.0),
+                        'oi': int(clean_num(side_dict.get('openInterest', 0.0))),
+                        'change_oi': int(clean_num(side_dict.get('changeinOpenInterest', 0.0))),
+                        'iv': clean_num(side_dict.get('impliedVolatility', 0.0)),
                         'timestamp': time.time(),
-                        'valid': (ltp >= 2.0 and bid > 0 and ask >= bid and vol > 0)
+                        'valid': (ltp >= 1.0 and bid > 0 and ask >= bid and vol > 0)
                     }
 
         return None

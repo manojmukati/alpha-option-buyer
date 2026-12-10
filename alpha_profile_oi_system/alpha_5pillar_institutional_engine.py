@@ -110,9 +110,9 @@ from alpha_profile_oi_system.alpha_institutional_swapped_screener import (
 CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 
 # Authoritative Institutional Thresholds (Zero-Lookahead Pessimistic Audited)
-INSTITUTIONAL_STOCK_THRESHOLD = 85.0
+INSTITUTIONAL_STOCK_THRESHOLD = 75.0
 INSTITUTIONAL_INDEX_THRESHOLD = 68.0
-INSTITUTIONAL_INDEX_MAX_SCORE = 84.0
+INSTITUTIONAL_INDEX_MAX_SCORE = 100.0
 ALLOWED_MORNING_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
 ALLOWED_AFTERNOON_INDEX_SYMBOLS = {'NIFTY', 'FINNIFTY'}
 
@@ -324,24 +324,30 @@ def build_nifty_macro_regime(
     ref_base = float(n_prior_close) if (n_prior_close is not None and float(n_prior_close) > 0.0) else n_open
     move_pts = n_eval_close - ref_base
     n_pct = round((move_pts / max(1.0, ref_base)) * 100.0, 2)
+    n_from_open = round(((n_eval_close - n_open) / max(1.0, n_open)) * 100.0, 2)
+    n_above_vwap = bool(n_eval_close > n_vwap)
+    n_below_vwap = bool(n_eval_close < n_vwap)
+    n_cvd_pos = bool(n_cvd.get('session_cvd', 0.0) > 0.0 and (n_cvd.get('cvd_slope3', 0.0) > 0.0 or n_pct >= 0.40))
+    n_cvd_neg = bool(n_cvd.get('session_cvd', 0.0) < 0.0 and (n_cvd.get('cvd_slope3', 0.0) < 0.0 or n_pct <= -0.40))
     reason = 'NIFTY_UPTREND' if n_pct >= 0.30 else ('NIFTY_DOWNTREND' if n_pct <= -0.30 else 'NIFTY_NEUTRAL_CHOP')
     reg = dict(base_regime) if base_regime else {}
     reg.update({
-        'allow_stock_call': bool(n_pct >= -0.45),
-        'allow_stock_put': bool(n_pct <= 0.45),
-        'allow_call': bool(n_pct >= -0.25),
-        'allow_put': bool(n_pct <= 0.25),
+        'allow_stock_call': bool(n_pct >= -0.55 or (n_above_vwap and n_cvd.get('session_cvd', 0.0) > 0.0)),
+        'allow_stock_put': bool(n_pct <= 0.55 or (n_below_vwap and n_cvd.get('session_cvd', 0.0) < 0.0)),
+        'allow_call': bool(n_pct >= -0.35 or (n_above_vwap and n_from_open >= 0.10)),
+        'allow_put': bool(n_pct <= 0.35 or (n_below_vwap and n_from_open <= -0.10)),
         'reason': reason,
         'move_pts': round(move_pts, 1),
         'nifty_pct': n_pct,
+        'nifty_from_open': n_from_open,
         'nifty_spot': round(n_eval_close, 2),
         'nifty_15m_range': round(n_rng_15m, 1),
         'is_nifty_frozen': bool(n_rng_15m < 15.0),
         'nifty_vwap': round(n_vwap, 2),
-        'nifty_above_vwap': bool(n_eval_close > n_vwap),
-        'nifty_below_vwap': bool(n_eval_close < n_vwap),
-        'nifty_cvd_pos': bool(n_cvd.get('session_cvd', 0.0) > 0.0 and (n_cvd.get('cvd_slope3', 0.0) > 0.0 or n_pct >= 0.40)),
-        'nifty_cvd_neg': bool(n_cvd.get('session_cvd', 0.0) < 0.0 and (n_cvd.get('cvd_slope3', 0.0) < 0.0 or n_pct <= -0.40)),
+        'nifty_above_vwap': n_above_vwap,
+        'nifty_below_vwap': n_below_vwap,
+        'nifty_cvd_pos': n_cvd_pos,
+        'nifty_cvd_neg': n_cvd_neg,
     })
     return reg
 
@@ -354,43 +360,68 @@ def _compute_graduated_p3_score(
     level_clear: bool,
     vwap_dist_pct: float,
     rel_strength_pct: float,
-    poc_aligned: bool
+    poc_aligned: bool,
+    is_prebreakout: bool = False,
+    coil_span_pct: float = 0.0
 ) -> float:
-    """Graduated Market Profile Pillar-3 score (12.0-25.0) rewarding clean structure & sweet-spot extension."""
-    score = 14.0 if is_breakout else 13.0
-    score += 4.0 if level_clear else 1.0
+    """Graduated Market Profile Pillar-3 score (12.0-25.0) rewarding tight pre-breakout structure & sweet-spot extension."""
+    score = 15.0 if is_prebreakout else (14.0 if is_breakout else 13.0)
+    score += 3.5 if level_clear else 1.5
     av = abs(float(vwap_dist_pct))
-    if 0.25 <= av <= 1.25:
-        score += 4.0
-    elif av <= 1.65:
-        score += 2.5
-    elif av <= 2.00:
-        score += 1.0
-    if poc_aligned and abs(float(rel_strength_pct)) >= 1.50:
-        score += 3.0
+    if is_prebreakout:
+        if 0.08 <= av <= 1.00:
+            score += 3.5
+        elif av <= 1.35:
+            score += 2.0
+        else:
+            score += 0.5
+        if 0.0 < coil_span_pct <= 0.45:
+            score += 1.5
+        elif coil_span_pct > 0.0:
+            score += 0.5
+    else:
+        if 0.25 <= av <= 1.25:
+            score += 4.0
+        elif av <= 1.65:
+            score += 2.5
+        elif av <= 2.00:
+            score += 1.0
+    if poc_aligned and abs(float(rel_strength_pct)) >= 1.20:
+        score += 2.0
     elif poc_aligned:
-        score += 1.5
+        score += 1.0
     return round(min(25.0, max(12.0, score)), 2)
 
 
 def _compute_graduated_p4_score(oi_score: float, fut_bonus: float = 0.0) -> float:
-    """Graduated Option Chain Pillar-4 score (5.0-25.0) with zero artificial floor inflation."""
-    return round(min(25.0, max(5.0, (float(oi_score) - 3.5) * 1.52 + float(fut_bonus))), 2)
+    """Graduated Option Chain Pillar-4 score (5.0-25.0) scaled linearly from verified Gate-4 OI score (6-20)."""
+    return round(min(25.0, max(5.0, 8.0 + max(0.0, float(oi_score) - 5.0) * 1.15 + float(fut_bonus))), 2)
 
 
 def _passes_gate5_candle(
     direction: str, eval_open: float, eval_high: float, eval_low: float, eval_close: float,
     bar_rng: float, range_expansion: float, body_ratio: float,
     is_breakout: bool, is_vwap_pullback: bool, min_impulse_rng: float,
-    collapse_mult: float, spike_mult: float
+    collapse_mult: float, spike_mult: float,
+    is_prebreakout: bool = False, coil_mid: float = 0.0
 ) -> bool:
-    """Shared Gate 5 Candle-Last check: blocks adverse collapses and confirms solid bar impulse."""
+    """Shared Gate 5 Candle-Last check: blocks adverse collapses/wick rejections and confirms coil/impulse structure."""
     if direction == 'CALL':
         if (eval_close <= (eval_low + 0.15 * bar_rng)) and (eval_close < eval_open * collapse_mult):
             return False
     else:
         if (eval_close >= (eval_high - 0.15 * bar_rng)) and (eval_close > eval_open * spike_mult):
             return False
+    if is_prebreakout:
+        close_pos = ((eval_close - eval_low) / max(0.01, bar_rng)) if direction == 'CALL' else ((eval_high - eval_close) / max(0.01, bar_rng))
+        if close_pos < 0.45:
+            return False
+        if coil_mid > 0.0:
+            if direction == 'CALL' and eval_close < coil_mid:
+                return False
+            if direction == 'PUT' and eval_close > coil_mid:
+                return False
+        return True
     if is_breakout:
         if body_ratio < 0.55:
             return False
@@ -411,12 +442,12 @@ def _is_rs_leader(direction: str, rvol: float, rel_alpha: float, pct_day_open: f
     """Institutional Relative-Strength leader decoupling check (immune to mild Nifty chop)."""
     if direction == 'CALL':
         return (
-            (rvol >= 4.50 and rel_alpha >= 1.85 and pct_day_open >= 1.25 and nifty_pct >= -0.75) or
-            (rvol >= 6.00 and rel_alpha >= 3.00 and pct_day_open >= 1.80 and nifty_pct >= -1.25)
+            (rvol >= 3.50 and rel_alpha >= 2.00 and pct_day_open >= 0.50 and nifty_pct >= -0.85) or
+            (rvol >= 5.00 and rel_alpha >= 2.80 and pct_day_open >= 1.00 and nifty_pct >= -1.25)
         )
     return (
-        (rvol >= 4.50 and rel_alpha <= -1.85 and pct_day_open <= -1.25 and nifty_pct <= 0.75) or
-        (rvol >= 6.00 and rel_alpha <= -3.00 and pct_day_open <= -1.80 and nifty_pct <= 1.25)
+        (rvol >= 3.50 and rel_alpha <= -2.00 and pct_day_open <= -0.50 and nifty_pct <= 0.85) or
+        (rvol >= 5.00 and rel_alpha <= -2.80 and pct_day_open <= -1.00 and nifty_pct <= 1.25)
     )
 
 
@@ -540,12 +571,29 @@ def evaluate_5pillar_stock_engine(
         ]
         turnover_15m = float(sum(bars_5_turnover)) if bars_5_turnover else turnover_cr
 
-    if eval_close >= 3500.0:
-        min_turnover_15m, min_turnover_bar, tier_p1_base = 28.0, 7.0, 28.0
+    # Pre-Breakout 15m Closed Compression Coil Window (used in P3 structure & P5 coil hold)
+    if hasattr(df_slice.index, 'date') and len(today_bars) > 2:
+        closed_coil_src = today_bars.iloc[:-1]
     else:
-        min_turnover_15m, min_turnover_bar, tier_p1_base = 38.0, 9.5, 38.0
+        closed_coil_src = closed_for_t15
+    if hasattr(closed_coil_src.index, 'hour') and len(closed_coil_src) > 0:
+        coil_cutoff = df_slice.index[-2] - pd.Timedelta(minutes=14)
+        coil_bars = closed_coil_src[closed_coil_src.index >= coil_cutoff]
+    else:
+        coil_bars = closed_coil_src.tail(5)
+    if len(coil_bars) < 3:
+        return None
+    coil_high = float(coil_bars['high'].max())
+    coil_low = float(coil_bars['low'].min())
+    coil_mid = (coil_high + coil_low) / 2.0
+    coil_span_pct = ((coil_high - coil_low) / max(1.0, eval_close)) * 100.0
 
-    # Hard Gate 1A: Strict High-Conviction Institutional Cash Turnover Floor
+    if eval_close >= 3500.0:
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 12.0, 2.5, 12.0
+    else:
+        min_turnover_15m, min_turnover_bar, tier_p1_base = 15.0, 3.0, 15.0
+
+    # Hard Gate 1A: Institutional Pre-Breakout Cash Turnover Floor
     if turnover_15m < min_turnover_15m:
         return None
 
@@ -570,42 +618,45 @@ def evaluate_5pillar_stock_engine(
 
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    breakout_vol_ok = (real_rvol >= 4.40 and rvol_3bar >= 3.25)
-    if not breakout_vol_ok:
+    coil_vol_ok = (real_rvol >= 1.60) or (rvol_3bar >= 1.36)
+    if not coil_vol_ok:
         return None
 
-    # Fail-Closed Direction Selection, Relative Alpha & Open Displacement (eliminates stagnant chop & late chasing)
+    # Fail-Closed Direction Selection, Pre-Breakout Rel-Alpha & Anti-Top-Chase Open Cap
     if nifty_regime.get('nifty_pct') is None:
         return None
     nifty_pct = float(nifty_regime['nifty_pct'])
     rel_alpha_pct = pct_change - nifty_pct
-    if abs(rel_alpha_pct) < 1.90 or abs(pct_day_open) < 1.30 or abs(pct_day_open) > 4.60:
-        return None
-    if eval_mins >= 795 and abs(rel_alpha_pct) < 2.50:
-        return None
+
+    min_alpha = 0.90
+    max_open_ext = 1.55
+    min_open_disp = 0.25
 
     is_rs_leader_call = _is_rs_leader('CALL', real_rvol, rel_alpha_pct, pct_day_open, nifty_pct)
     is_rs_leader_put = _is_rs_leader('PUT', real_rvol, rel_alpha_pct, pct_day_open, nifty_pct)
 
+    call_p1_ok = (min_open_disp <= pct_day_open <= max_open_ext) and (rel_alpha_pct >= min_alpha) and (nifty_regime.get('allow_stock_call', False) or is_rs_leader_call)
+    put_p1_ok = (-max_open_ext <= pct_day_open <= -min_open_disp) and (rel_alpha_pct <= -min_alpha) and (nifty_regime.get('allow_stock_put', False) or is_rs_leader_put)
+
     if target_direction:
+        if target_direction == 'CALL' and not call_p1_ok:
+            return None
+        if target_direction == 'PUT' and not put_p1_ok:
+            return None
         directions_to_test = [target_direction]
     else:
         directions_to_test = []
-        if (rel_alpha_pct >= 1.90 and pct_day_open >= 1.30) and (nifty_regime.get('allow_stock_call', False) or is_rs_leader_call):
+        if call_p1_ok:
             directions_to_test.append('CALL')
-        if (rel_alpha_pct <= -1.90 and pct_day_open <= -1.30) and (nifty_regime.get('allow_stock_put', False) or is_rs_leader_put):
+        if put_p1_ok:
             directions_to_test.append('PUT')
 
-    if target_direction == 'CALL' and (rel_alpha_pct < 1.90 or pct_day_open < 1.30):
-        return None
-    if target_direction == 'PUT' and (rel_alpha_pct > -1.90 or pct_day_open > -1.30):
-        return None
     if not directions_to_test:
         return None
 
     # Pillar 1 Score (0 - 25 pts)
-    rvol_component = min(15.0, max(8.0, real_rvol * 5.0))
-    turnover_component = min(10.0, max(4.0, (turnover_15m / tier_p1_base) * 5.0))
+    rvol_component = min(14.0, 10.0 + max(0.0, max(real_rvol, rvol_3bar) - 1.35) * 2.2)
+    turnover_component = min(11.0, 7.0 + max(0.0, (turnover_15m / tier_p1_base) - 1.0) * 2.0)
     p1_score = round(min(25.0, rvol_component + turnover_component), 2)
 
     # =========================================================================
@@ -655,82 +706,93 @@ def evaluate_5pillar_stock_engine(
                 val_aft = vwap_aft - 0.50 * std_a
     chk_vwap_ref = vwap_aft if (eval_mins >= 795 and vwap_aft is not None and vwap_aft > 0.0) else vwap
     live_vwap_pct = ((live_spot - chk_vwap_ref) / max(1.0, chk_vwap_ref)) * 100.0
+    chk_vwap_pct = vwap_aft_dist_pct if (eval_mins >= 795 and vwap_aft_dist_pct is not None) else vwap_dist_pct
 
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
-        # GATE 2 DIRECTIONAL FLOW VALIDATION (Strict BVC >= 0.25, 3-bar Cum BVC >= 0.30, Aligned CVD Extreme)
+        # GATE 2 DIRECTIONAL FLOW VALIDATION (Strict Directional CVD, 3-bar BVC & Session Flow inside Coil)
         # ---------------------------------------------------------------------
-        pullback_rev_flow_only = False
-        pb_cvd_bypass_only = False
+        rel_alpha_dir = rel_alpha_pct
         if direction == 'CALL':
             if (eval_close >= (day_high_prior * 0.999)) and (cvd_slope3 <= 0.0) and (bvc_3bar_sum <= 0.0):
                 continue
-            if eval_bvc < 0.25 or bvc_cum_ratio < 0.30 or cvd_slope3 <= 0.0 or bvc_3bar_sum <= 0.0 or session_cvd <= 0.0 or (not near_cvd_high):
+            if eval_bvc < 0.0 or bvc_cum_ratio < 0.05 or cvd_slope3 <= 0.0 or bvc_3bar_sum <= 0.20 or session_cvd <= 0.0:
                 continue
-            p2_score = round(min(25.0, 6.0 + (eval_bvc * 14.0) + (max(0.0, delta_inflection) * 6.0) + (max(0.0, bvc_cum_ratio) * 10.0)), 2)
+            p2_score = round(min(25.0, 14.0 + min(5.0, eval_bvc * 7.0) + min(3.5, bvc_3bar_sum * 1.8) + min(2.5, bvc_cum_ratio * 5.0 + max(0.0, delta_inflection) * 2.0)), 2)
         else:  # PUT
             if (eval_close <= (day_low_prior * 1.001)) and (cvd_slope3 >= 0.0) and (bvc_3bar_sum >= 0.0):
                 continue
-            if eval_bvc > -0.25 or bvc_cum_ratio > -0.30 or cvd_slope3 >= 0.0 or bvc_3bar_sum >= 0.0 or session_cvd >= 0.0 or (not near_cvd_low):
+            if eval_bvc > 0.0 or bvc_cum_ratio > -0.05 or cvd_slope3 >= 0.0 or bvc_3bar_sum >= -0.20 or session_cvd >= 0.0:
                 continue
-            p2_score = round(min(25.0, 6.0 + ((-eval_bvc) * 14.0) + (max(0.0, -delta_inflection) * 6.0) + (max(0.0, -bvc_cum_ratio) * 10.0)), 2)
+            p2_score = round(min(25.0, 14.0 + min(5.0, (-eval_bvc) * 7.0) + min(3.5, (-bvc_3bar_sum) * 1.8) + min(2.5, (-bvc_cum_ratio) * 5.0 + max(0.0, -delta_inflection) * 2.0)), 2)
 
         # ---------------------------------------------------------------------
-        # GATE 3 (100% DATA): TRUE 70% VAP IMBALANCE (TODAY + PRIOR DAY VA & POC SEPARATION)
-        # Symmetrical CE & PE Breakouts, Zero Gaussian VAH distortion, Zero PDH wall self-sabotage
+        # GATE 3 (100% DATA): PRE-BREAKOUT COMPRESSION COIL + KEY LEVEL PROXIMITY + NIFTY VWAP SYNC
+        # Symmetrical CE & PE Inside-Coil Pre-Breakout Setup before the 4m blast!
         # ---------------------------------------------------------------------
+        if coil_span_pct < 0.10 or coil_span_pct > 0.70:
+            continue
+
+        is_prebreakout = True
         is_breakout = False
         is_vwap_pullback = False
         is_reversal = False
         poc_sep_pct = ((eval_close - poc) / max(1.0, eval_close) * 100.0) if direction == 'CALL' else ((poc - eval_close) / max(1.0, eval_close) * 100.0)
-        if poc_sep_pct < 0.40:
+        if poc_sep_pct < -0.15:
             continue
+
+        max_vwap_ext = 1.25
+        max_slab_fuel = 3.20
 
         if direction == 'CALL':
             if not (is_rs_leader_call or nifty_regime.get('nifty_above_vwap', False)):
                 continue
-            if abs(vwap_dist_pct) < 0.20 or vwap_dist_pct > 2.20:
+            if chk_vwap_pct < 0.05 or chk_vwap_pct > max_vwap_ext:
                 continue
-            out_td_va = (eval_close > vah)
-            out_pd_va = (eval_close > float(pd_vah)) if (pd_vah is not None and float(pd_vah) > 0.0) else True
-            if not (out_td_va and out_pd_va):
+            dist_to_dh_pct = ((day_high_prior - eval_close) / max(1.0, eval_close)) * 100.0
+            dist_to_pdh_pct = ((float(pdh) - eval_close) / max(1.0, eval_close)) * 100.0 if (pdh is not None and float(pdh) > 0.0) else 99.0
+            near_res = (0.0 <= dist_to_dh_pct <= 0.55) or (-0.15 <= dist_to_pdh_pct <= 0.55)
+            if not near_res:
                 continue
-            if slab_fuel_pct > 5.50 or live_spot < (eval_close * 0.9965) or live_vwap_pct > 2.35:
+            if slab_fuel_pct > max_slab_fuel or live_spot < (eval_close * 0.9965) or live_spot > (eval_close * 1.008) or live_vwap_pct > 1.40:
                 continue
-            is_breakout = True
-            pdh_clear = (pdh is not None and float(pdh) > 0.0 and eval_close >= (float(pdh) * 0.999))
+            level_clear = (coil_span_pct <= 0.45) or (0.0 <= dist_to_dh_pct <= 0.25)
             p3_score = _compute_graduated_p3_score(
-                is_breakout=True,
-                level_clear=pdh_clear,
-                vwap_dist_pct=vwap_dist_pct,
-                rel_strength_pct=rel_alpha_pct,
-                poc_aligned=True
+                is_breakout=False,
+                level_clear=level_clear,
+                vwap_dist_pct=chk_vwap_pct,
+                rel_strength_pct=rel_alpha_dir,
+                poc_aligned=(poc_sep_pct >= 0.0),
+                is_prebreakout=True,
+                coil_span_pct=coil_span_pct
             )
         else:  # PUT
             if not (is_rs_leader_put or nifty_regime.get('nifty_below_vwap', False)):
                 continue
-            if vwap_dist_pct > -0.20 or vwap_dist_pct < -2.20:
+            if chk_vwap_pct > -0.05 or chk_vwap_pct < -max_vwap_ext:
                 continue
-            out_td_va = (eval_close < val)
-            out_pd_va = (eval_close < float(pd_val)) if (pd_val is not None and float(pd_val) > 0.0) else True
-            if not (out_td_va and out_pd_va):
+            dist_to_dl_pct = ((eval_close - day_low_prior) / max(1.0, eval_close)) * 100.0
+            dist_to_pdl_pct = ((eval_close - float(pdl)) / max(1.0, eval_close)) * 100.0 if (pdl is not None and float(pdl) > 0.0) else 99.0
+            near_sup = (0.0 <= dist_to_dl_pct <= 0.55) or (-0.15 <= dist_to_pdl_pct <= 0.55)
+            if not near_sup:
                 continue
-            if slab_fuel_pct > 5.50 or live_spot > (eval_close * 1.0035) or live_vwap_pct < -2.35:
+            if slab_fuel_pct > max_slab_fuel or live_spot > (eval_close * 1.0035) or live_spot < (eval_close * 0.992) or live_vwap_pct < -1.40:
                 continue
-            is_breakout = True
-            pdl_clear = (pdl is not None and float(pdl) > 0.0 and eval_close <= (float(pdl) * 1.001))
+            level_clear = (coil_span_pct <= 0.45) or (0.0 <= dist_to_dl_pct <= 0.25)
             p3_score = _compute_graduated_p3_score(
-                is_breakout=True,
-                level_clear=pdl_clear,
-                vwap_dist_pct=vwap_dist_pct,
-                rel_strength_pct=rel_alpha_pct,
-                poc_aligned=True
+                is_breakout=False,
+                level_clear=level_clear,
+                vwap_dist_pct=chk_vwap_pct,
+                rel_strength_pct=rel_alpha_dir,
+                poc_aligned=(poc_sep_pct >= 0.0),
+                is_prebreakout=True,
+                coil_span_pct=coil_span_pct
             )
 
         # ---------------------------------------------------------------------
-        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
+        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
         # ---------------------------------------------------------------------
-        target_dist = round(eval_close * 0.0135, 2)
+        target_dist = round(eval_close * 0.0130, 2)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
 
         if opt_override is not None:
@@ -761,51 +823,49 @@ def evaluate_5pillar_stock_engine(
         p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt.get('oi_score', 10.0)))
 
         # ---------------------------------------------------------------------
-        # GATE 5 (CANDLE STRICTLY LAST!): PRICE ACTION, CANDLE STRUCTURE & ADVERSE GUARD
-        # Zero prev_close >= vah bug & zero <09:42 bypass!
+        # GATE 5 (CANDLE STRICTLY LAST!): COIL HOLD, ANTI-CLIMAX & ANTI-REJECTION GUARD
+        # Zero lookahead & zero Phase-1 bypass so Gate 5 pre-filters bad candles!
         # ---------------------------------------------------------------------
-        if skip_gate4:
-            p5_score = 0.0
-        else:
-            eval_open = float(eval_bar['open'])
-            eval_high = float(eval_bar['high'])
-            eval_low = float(eval_bar['low'])
-            bar_rng = max(0.01, eval_high - eval_low)
+        eval_open = float(eval_bar['open'])
+        eval_high = float(eval_bar['high'])
+        eval_low = float(eval_bar['low'])
+        bar_rng = max(0.01, eval_high - eval_low)
 
-            comp_ranges = comp_bars['high'] - comp_bars['low']
-            median_bar_rng = float(comp_ranges.median()) if len(comp_ranges) > 0 else bar_rng
-            median_bar_rng = max(0.05, median_bar_rng)
-            range_expansion = round(bar_rng / median_bar_rng, 2)
-            comp_rng_med = median_bar_rng
+        comp_ranges = comp_bars['high'] - comp_bars['low']
+        median_bar_rng = float(comp_ranges.median()) if len(comp_ranges) > 0 else bar_rng
+        median_bar_rng = max(0.05, median_bar_rng)
+        range_expansion = round(bar_rng / median_bar_rng, 2)
+        comp_rng_med = median_bar_rng
 
-            body_rng = abs(eval_close - eval_open)
-            body_ratio = round(body_rng / max(0.01, bar_rng), 2)
+        body_rng = abs(eval_close - eval_open)
+        body_ratio = round(body_rng / max(0.01, bar_rng), 2)
 
-            # 1. Single-Bar Exhaustion & Parabolic Climax Veto (Never chase > 1.5% bar or > 2.2x prior-3-bar spike)
-            pre3_bars = df_slice.iloc[-5:-2] if len(df_slice) >= 5 else comp_bars
-            pre3_ranges = pre3_bars['high'] - pre3_bars['low']
-            pre3_med_rng = max(0.05, float(pre3_ranges.median())) if len(pre3_ranges) > 0 else bar_rng
-            climax_ratio = bar_rng / pre3_med_rng
-            if (bar_rng / max(1.0, eval_close)) > 0.015 or climax_ratio > 2.20:
-                continue
+        # 1. Single-Bar Exhaustion & Parabolic Climax Veto (Never chase > 1.15% bar or > 2.2x prior-3-bar spike)
+        pre3_bars = df_slice.iloc[-5:-2] if len(df_slice) >= 5 else comp_bars
+        pre3_ranges = pre3_bars['high'] - pre3_bars['low']
+        pre3_med_rng = max(0.05, float(pre3_ranges.median())) if len(pre3_ranges) > 0 else bar_rng
+        climax_ratio = bar_rng / pre3_med_rng
+        if (bar_rng / max(1.0, eval_close)) > 0.0115 or climax_ratio > 2.20:
+            continue
 
-            # 2. High-Volume Compressed-Body Absorption Veto at Day Extremes
-            is_absorption_bar = (real_rvol >= 1.50 and body_rng < (0.25 * bar_rng) and bar_rng <= comp_rng_med)
-            if direction == 'CALL' and is_absorption_bar and eval_close >= (day_high * 0.995):
-                continue
-            if direction == 'PUT' and is_absorption_bar and eval_close <= (day_low * 1.005):
-                continue
+        # 2. High-Volume Compressed-Body Absorption Veto at Day Extremes
+        is_absorption_bar = (real_rvol >= 2.20 and body_rng < (0.20 * bar_rng) and bar_rng <= comp_rng_med)
+        if direction == 'CALL' and is_absorption_bar and eval_close >= (day_high * 0.995):
+            continue
+        if direction == 'PUT' and is_absorption_bar and eval_close <= (day_low * 1.005):
+            continue
 
-            if not _passes_gate5_candle(
-                direction, eval_open, eval_high, eval_low, eval_close,
-                bar_rng, range_expansion, body_ratio,
-                True, False, (eval_close * 0.0022),
-                0.995, 1.005
-            ):
-                continue
+        if not _passes_gate5_candle(
+            direction, eval_open, eval_high, eval_low, eval_close,
+            bar_rng, range_expansion, body_ratio,
+            False, False, (eval_close * 0.0018),
+            0.996, 1.004,
+            is_prebreakout=True, coil_mid=coil_mid
+        ):
+            continue
 
-            is_clean_impulse = (range_expansion >= 1.40 and body_ratio >= 0.65)
-            p5_score = 5.0 if is_clean_impulse else (4.0 if body_ratio >= 0.60 else 3.0)
+        is_tight_coil_bar = (coil_span_pct <= 0.45 and body_ratio >= 0.45)
+        p5_score = 5.0 if is_tight_coil_bar else (4.0 if body_ratio >= 0.35 else 3.0)
 
         # =====================================================================
         # TOTAL 5-PILLAR INSTITUTIONAL SCORE CALCULATION
@@ -814,7 +874,7 @@ def evaluate_5pillar_stock_engine(
         min_req_score = (INSTITUTIONAL_STOCK_THRESHOLD - 25.0) if skip_gate4 else INSTITUTIONAL_STOCK_THRESHOLD
 
         if total_score >= min_req_score:
-            setup_lbl = ("VWAP_PULLBACK_RECLAIM" if is_vwap_pullback else ("REVERSAL_SPRING" if (direction == 'CALL' and is_reversal) else ("REVERSAL_UPTHRUST" if is_reversal else "BASE_BREAKOUT")))
+            setup_lbl = "PREBREAKOUT_COIL"
             return {
                 'symbol': sym_clean,
                 'is_index': False,
@@ -822,6 +882,8 @@ def evaluate_5pillar_stock_engine(
                 'spot_price': round(eval_close, 2),
                 'entry_price': round(float(live_spot), 2),
                 'score': total_score,
+                'risk_pct': 0.0065,
+                'coil_span_pct': round(coil_span_pct, 2),
                 'pillar_scores': {
                     'p1_volume': p1_score,
                     'p2_delta': p2_score,
@@ -934,8 +996,22 @@ def evaluate_5pillar_index_engine(
             prior_3d_high = float(prior_slice['high'].max())
             prior_3d_low = float(prior_slice['low'].min())
 
+    # Pre-Breakout 15m Closed Compression Coil Window
+    closed_coil_src = today_bars.iloc[:-1] if (hasattr(df_slice.index, 'date') and len(today_bars) > 2) else df_slice.iloc[:-1]
+    if hasattr(closed_coil_src.index, 'hour') and len(closed_coil_src) > 0:
+        coil_cutoff = df_slice.index[-2] - pd.Timedelta(minutes=14)
+        coil_bars = closed_coil_src[closed_coil_src.index >= coil_cutoff]
+    else:
+        coil_bars = closed_coil_src.tail(5)
+    if len(coil_bars) < 3:
+        return None
+    coil_high = float(coil_bars['high'].max())
+    coil_low = float(coil_bars['low'].min())
+    coil_mid = (coil_high + coil_low) / 2.0
+    coil_span_pct = ((coil_high - coil_low) / max(1.0, eval_close)) * 100.0
+
     # =========================================================================
-    # GATE 1 (100% DATA): INDEX CONSTITUENT VOLUME RVOL (RANGE FALLBACK ONLY WHEN VOL=0)
+    # GATE 1 (100% DATA): INDEX CONSTITUENT VOLUME RVOL + 15M SPOT DISPLACEMENT
     # =========================================================================
     comp_clean = df_slice.iloc[1:-2].tail(20) if len(df_slice) > 3 else df_slice.iloc[:-2]
     eval_idx_vol = float(eval_bar.get('volume', 0.0) or 0.0)
@@ -945,24 +1021,28 @@ def evaluate_5pillar_index_engine(
 
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
-    min_idx_rvol = 2.25 if eval_mins < 582 else 1.25
+    min_idx_rvol = 1.80 if eval_mins < 582 else 1.15
+
+    # Compute 15m spot displacement ratio alongside constituent volume RVOL (fixes low-vol trending index blindspot)
+    cl_series = df_slice.iloc[:-1]['close'].astype(float)
+    spot_disp_15m = abs(eval_close - float(cl_series.iloc[-6 if len(cl_series) >= 6 else 0]))
+    prior_disps = cl_series.diff(5).abs().dropna()
+    med_disp = float(prior_disps.median()) if len(prior_disps) > 0 else (65.0 if sym_clean == 'BANKNIFTY' else (15.0 if sym_clean == 'MIDCPNIFTY' else 25.0))
+    disp_floor = 25.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
+    disp_rvol = round(spot_disp_15m / max(disp_floor, med_disp), 2)
 
     if eval_idx_vol > 0.0 and base_idx_vol > 0.0:
         idx_rvol = round(eval_idx_vol / base_idx_vol, 2)
-        if idx_rvol < min_idx_rvol:
+        vol_or_disp_ok = (idx_rvol >= min_idx_rvol) or (eval_mins >= 582 and idx_rvol >= 0.65 and disp_rvol >= 1.15)
+        if not vol_or_disp_ok:
             return None
-        p1_score = round(min(25.0, 10.0 + min(15.0, idx_rvol * 5.0)), 2)
+        eff_rvol = max(idx_rvol, 0.90 * disp_rvol)
+        p1_score = round(min(25.0, 12.5 + min(12.5, eff_rvol * 5.0)), 2)
     else:
-        # Zero single-candle fallback in Gate 1: use multi-bar (15m) closing spot displacement when constituent volume is absent
-        cl_series = df_slice.iloc[:-1]['close'].astype(float)
-        spot_disp_15m = abs(eval_close - float(cl_series.iloc[-6 if len(cl_series) >= 6 else 0]))
-        prior_disps = cl_series.diff(5).abs().dropna()
-        med_disp = float(prior_disps.median()) if len(prior_disps) > 0 else (65.0 if sym_clean == 'BANKNIFTY' else (15.0 if sym_clean == 'MIDCPNIFTY' else 25.0))
-        disp_floor = 25.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
-        idx_rvol = round(spot_disp_15m / max(disp_floor, med_disp), 2)
+        idx_rvol = disp_rvol
         if idx_rvol < min_idx_rvol:
             return None
-        p1_score = round(min(25.0, 10.0 + min(15.0, idx_rvol * 5.0)), 2)
+        p1_score = round(min(25.0, 12.5 + min(12.5, idx_rvol * 5.0)), 2)
 
     # =========================================================================
     # GATE 2 (100% DATA): TRUE RANGE SESSION CVD & BANKING HEAVYWEIGHT CONFLUENCE
@@ -1041,43 +1121,44 @@ def evaluate_5pillar_index_engine(
     idx_std_dev = float(prof.get('std_dev', 0.0))
 
     vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
-    # Index Runway Thresholds matched to Balanced T1 (BN 110, FN 50, NIFTY 45, MIDCP 30)
-    min_idx_runway = 110.0 if sym_clean == 'BANKNIFTY' else (50.0 if sym_clean == 'FINNIFTY' else (30.0 if sym_clean == 'MIDCPNIFTY' else 45.0))
+    # Index 1R:2R:4R Runway Thresholds (0.22% NIFTY/FIN/MIDCP, 0.24% BANKNIFTY 1R -> 2R Target)
+    idx_1r_pct = 0.0024 if sym_clean == 'BANKNIFTY' else 0.0022
+    min_idx_runway = round(eval_close * idx_1r_pct, 2)
+    max_idx_open_ext = 0.70 if eval_mins < 795 else 1.25
 
     for direction in directions_to_test:
         # ---------------------------------------------------------------------
         # GATE 2 DIRECTIONAL FLOW VALIDATION (Strict High-Conviction Dual-Flow: Session HOD OR 30m Rolling Flow)
-        # Empirically verified on 191-day Index backtest: prevents choppy VWAP whipsaws (+Rs 1.27L, 65.8% WinRate)
         # ---------------------------------------------------------------------
         if direction == 'CALL':
             if (eval_close >= (day_high_prior * 0.999)) and (cvd_slope3 <= 0.0) and (bvc_3bar_sum <= 0.0):
                 continue
-            if eval_bvc < 0.15 or eval_bvc <= 0.0 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum <= 0.0 or cvd_slope3 <= 0.0:
-                continue
-            if delta_inflection < 0.05 and bvc_cum_ratio < 0.05 and eval_bvc < 0.35:
+            if eval_bvc < 0.05 or bvc_cum_ratio <= 0.0 or bvc_3bar_sum < 0.10 or cvd_slope3 <= 0.0:
                 continue
             session_hod_ok = (session_cvd > 0.0 and near_cvd_high)
-            rolling_30m_ok = (cvd_30m > 0.0 and eval_bvc >= 0.25 and bvc_cum_ratio >= 0.15)
+            rolling_30m_ok = (cvd_30m > 0.0 and eval_bvc >= 0.15 and bvc_cum_ratio >= 0.08)
             if not (session_hod_ok or rolling_30m_ok):
                 continue
-            p2_score = round(min(25.0, 6.0 + (eval_bvc * 14.0) + (max(0.0, delta_inflection) * 6.0) + (max(0.0, bvc_cum_ratio) * 10.0)), 2)
+            p2_score = round(min(25.0, 12.5 + min(5.0, eval_bvc * 9.0) + min(3.5, max(0.0, delta_inflection) * 4.5) + min(4.0, bvc_cum_ratio * 8.0)), 2)
         else:  # PUT
             if (eval_close <= (day_low_prior * 1.001)) and (cvd_slope3 >= 0.0) and (bvc_3bar_sum >= 0.0):
                 continue
-            if eval_bvc > -0.15 or eval_bvc >= 0.0 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum >= 0.0 or cvd_slope3 >= 0.0:
-                continue
-            if delta_inflection > -0.05 and bvc_cum_ratio > -0.05 and eval_bvc > -0.35:
+            if eval_bvc > -0.05 or bvc_cum_ratio >= 0.0 or bvc_3bar_sum > -0.10 or cvd_slope3 >= 0.0:
                 continue
             session_lod_ok = (session_cvd < 0.0 and near_cvd_low)
-            rolling_30m_ok = (cvd_30m < 0.0 and eval_bvc <= -0.25 and bvc_cum_ratio <= -0.15)
+            rolling_30m_ok = (cvd_30m < 0.0 and eval_bvc <= -0.15 and bvc_cum_ratio <= -0.08)
             if not (session_lod_ok or rolling_30m_ok):
                 continue
-            p2_score = round(min(25.0, 6.0 + ((-eval_bvc) * 14.0) + (max(0.0, -delta_inflection) * 6.0) + (max(0.0, -bvc_cum_ratio) * 10.0)), 2)
+            p2_score = round(min(25.0, 12.5 + min(5.0, (-eval_bvc) * 9.0) + min(3.5, max(0.0, -delta_inflection) * 4.5) + min(4.0, (-bvc_cum_ratio) * 8.0)), 2)
 
         # ---------------------------------------------------------------------
-        # GATE 3 (100% DATA): PURE NUMERICAL LEVELS, VWAP BAND & WALL CLEARANCE
-        # ZERO candle checks (no eval_open/high/low, no prev_close/high/low, no ATR)
+        # GATE 3 (100% DATA): PRE-BREAKOUT COIL + VWAP PULLBACK + WALL CLEARANCE (ANTI-TOP-CHASE CAP)
+        # ZERO candle checks
         # ---------------------------------------------------------------------
+        if abs(pct_change) > max_idx_open_ext:
+            continue
+
+        is_prebreakout = False
         is_breakout = False
         is_vwap_pullback = False
         is_reversal = False
@@ -1098,23 +1179,30 @@ def evaluate_5pillar_index_engine(
             if wall_blocked:
                 continue
 
+            dist_dh_pct = ((day_high - eval_close) / max(1.0, eval_close)) * 100.0
+            dist_pdh_pct = ((float(pdh) - eval_close) / max(1.0, eval_close)) * 100.0 if (pdh is not None and pdh > 0) else 99.0
+            if (0.04 <= coil_span_pct <= 0.28) and (0.03 <= vwap_dist_pct <= 0.55) and ((0.0 <= dist_dh_pct <= 0.22) or (-0.08 <= dist_pdh_pct <= 0.22)):
+                is_prebreakout = True
+
             vah_idx_data_ok = (eval_close >= (vwap + 0.50 * idx_std_dev)) if eval_mins < 582 else (eval_close >= vah)
-            if (0.20 <= vwap_dist_pct <= 1.50) and vah_idx_data_ok:
+            if (not is_prebreakout) and (0.15 <= vwap_dist_pct <= 0.65) and vah_idx_data_ok:
                 is_breakout = True
 
-            if (not is_breakout) and (eval_mins >= 585) and ((day_high_prior - eval_close) >= (min_idx_runway * 0.45)):
+            if (not is_prebreakout) and (not is_breakout) and (eval_mins >= 585) and ((day_high_prior - eval_close) >= (min_idx_runway * 0.45)):
                 if (-0.10 <= vwap_dist_pct <= 0.35) and (eval_close >= (vwap * 0.9995)):
-                    if (eval_bvc >= 0.30) and (delta_inflection >= 0.10):
+                    if (eval_bvc >= 0.25) and (delta_inflection >= 0.08):
                         is_vwap_pullback = True
 
-            if not (is_breakout or is_vwap_pullback):
+            if not (is_prebreakout or is_breakout or is_vwap_pullback):
                 continue
             p3_score = _compute_graduated_p3_score(
                 is_breakout=is_breakout,
-                level_clear=(pdh is not None and pdh > 0 and eval_close >= (pdh * 0.9995)),
+                level_clear=(pdh is not None and pdh > 0 and eval_close >= (pdh * 0.9995)) or (coil_span_pct <= 0.18),
                 vwap_dist_pct=vwap_dist_pct,
                 rel_strength_pct=pct_change,
-                poc_aligned=(eval_close >= (poc * 0.998))
+                poc_aligned=(eval_close >= (poc * 0.998)),
+                is_prebreakout=is_prebreakout,
+                coil_span_pct=coil_span_pct
             )
         else:  # PUT
             sup_walls = []
@@ -1131,29 +1219,36 @@ def evaluate_5pillar_index_engine(
             if wall_blocked:
                 continue
 
+            dist_dl_pct = ((eval_close - day_low) / max(1.0, eval_close)) * 100.0
+            dist_pdl_pct = ((eval_close - float(pdl)) / max(1.0, eval_close)) * 100.0 if (pdl is not None and pdl > 0) else 99.0
+            if (0.04 <= coil_span_pct <= 0.28) and (-0.55 <= vwap_dist_pct <= -0.03) and ((0.0 <= dist_dl_pct <= 0.22) or (-0.08 <= dist_pdl_pct <= 0.22)):
+                is_prebreakout = True
+
             val_idx_data_ok = (eval_close <= (vwap - 0.50 * idx_std_dev)) if eval_mins < 582 else (eval_close <= val)
-            if (-1.50 <= vwap_dist_pct <= -0.20) and val_idx_data_ok:
+            if (not is_prebreakout) and (-0.65 <= vwap_dist_pct <= -0.15) and val_idx_data_ok:
                 is_breakout = True
 
-            if (not is_breakout) and (eval_mins >= 585) and ((eval_close - day_low_prior) >= (min_idx_runway * 0.45)):
+            if (not is_prebreakout) and (not is_breakout) and (eval_mins >= 585) and ((eval_close - day_low_prior) >= (min_idx_runway * 0.45)):
                 if (-0.35 <= vwap_dist_pct <= 0.10) and (eval_close <= (vwap * 1.0005)):
-                    if (eval_bvc <= -0.30) and (delta_inflection <= -0.10):
+                    if (eval_bvc <= -0.25) and (delta_inflection <= -0.08):
                         is_vwap_pullback = True
 
-            if not (is_breakout or is_vwap_pullback):
+            if not (is_prebreakout or is_breakout or is_vwap_pullback):
                 continue
             p3_score = _compute_graduated_p3_score(
                 is_breakout=is_breakout,
-                level_clear=(pdl is not None and pdl > 0 and eval_close <= (pdl * 1.0005)),
+                level_clear=(pdl is not None and pdl > 0 and eval_close <= (pdl * 1.0005)) or (coil_span_pct <= 0.18),
                 vwap_dist_pct=vwap_dist_pct,
                 rel_strength_pct=pct_change,
-                poc_aligned=(eval_close <= (poc * 1.002))
+                poc_aligned=(eval_close <= (poc * 1.002)),
+                is_prebreakout=is_prebreakout,
+                coil_span_pct=coil_span_pct
             )
 
         # ---------------------------------------------------------------------
-        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & RUNWAY
+        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
         # ---------------------------------------------------------------------
-        target_dist = 110.0 if sym_clean == 'BANKNIFTY' else (50.0 if sym_clean == 'FINNIFTY' else (30.0 if sym_clean == 'MIDCPNIFTY' else 45.0))
+        target_dist = round(eval_close * (2.0 * idx_1r_pct), 2)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
 
         if opt_override is not None:
@@ -1240,16 +1335,19 @@ def evaluate_5pillar_index_engine(
         idx_body_ratio = round(idx_body_rng / max(0.5, bar_rng), 2)
 
         min_impulse_pts = 35.0 if sym_clean == 'BANKNIFTY' else (8.0 if sym_clean == 'MIDCPNIFTY' else 15.0)
+        if is_prebreakout and ((bar_rng / max(1.0, eval_close)) > 0.0038):
+            continue
         if not _passes_gate5_candle(
             direction, eval_open, eval_high, eval_low, eval_close,
             bar_rng, idx_range_expansion, idx_body_ratio,
             is_breakout, is_vwap_pullback, min_impulse_pts,
-            0.997, 1.003
+            0.997, 1.003,
+            is_prebreakout=is_prebreakout, coil_mid=coil_mid
         ):
             continue
 
-        is_clean_idx_impulse = (idx_range_expansion >= 1.35 and idx_body_ratio >= 0.65)
-        p5_score = 5.0 if is_clean_idx_impulse else (4.0 if idx_body_ratio >= 0.60 else 3.0)
+        is_clean_idx_impulse = (coil_span_pct <= 0.18 and idx_body_ratio >= 0.45) if is_prebreakout else (idx_range_expansion >= 1.35 and idx_body_ratio >= 0.65)
+        p5_score = 5.0 if is_clean_idx_impulse else (4.0 if idx_body_ratio >= 0.45 else 3.0)
 
         # =====================================================================
         # TOTAL 5-PILLAR INSTITUTIONAL SCORE CALCULATION
@@ -1257,6 +1355,7 @@ def evaluate_5pillar_index_engine(
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
 
         if INSTITUTIONAL_INDEX_THRESHOLD <= total_score <= INSTITUTIONAL_INDEX_MAX_SCORE:
+            idx_setup_lbl = "PREBREAKOUT_COIL" if is_prebreakout else ("VWAP_PULLBACK_RECLAIM" if is_vwap_pullback else ("REVERSAL_SPRING" if (direction == 'CALL' and is_reversal) else ("REVERSAL_UPTHRUST" if is_reversal else "BASE_BREAKOUT")))
             return {
                 'symbol': sym_clean,
                 'is_index': True,
@@ -1264,6 +1363,8 @@ def evaluate_5pillar_index_engine(
                 'spot_price': round(eval_close, 2),
                 'entry_price': round(float(live_spot), 2),
                 'score': total_score,
+                'risk_pct': idx_1r_pct,
+                'coil_span_pct': round(coil_span_pct, 2),
                 'pillar_scores': {
                     'p1_volume': p1_score,
                     'p2_delta': p2_score,
@@ -1279,8 +1380,8 @@ def evaluate_5pillar_index_engine(
                 'pct_change': pct_change,
                 'verified_opt': opt,
                 'passed': True,
-                'setup_mode': ("VWAP_PULLBACK_RECLAIM" if is_vwap_pullback else ("REVERSAL_SPRING" if (direction == 'CALL' and is_reversal) else ("REVERSAL_UPTHRUST" if is_reversal else "BASE_BREAKOUT"))),
-                'tier_reason': f'ALPHA_5PILLAR_INDEX_{direction}_{("VWAP_PULLBACK_RECLAIM" if is_vwap_pullback else ("REVERSAL_SPRING" if (direction == "CALL" and is_reversal) else ("REVERSAL_UPTHRUST" if is_reversal else "BASE_BREAKOUT")))}_CONFIRMED'
+                'setup_mode': idx_setup_lbl,
+                'tier_reason': f'ALPHA_5PILLAR_INDEX_{direction}_{idx_setup_lbl}_CONFIRMED'
             }
 
     return None
@@ -1419,28 +1520,58 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             return
 
         bulk = fetch_bulk_nse_snapshot(force_refresh=True)
+
+        def _sync_live_q_from_1m(raw_q, df_bars):
+            if df_bars is not None and not df_bars.empty:
+                c_1m = float(df_bars['close'].iloc[-1])
+                raw_dict = dict(raw_q) if isinstance(raw_q, dict) else {}
+                if raw_dict.get('quote_source') == 'nse_live' and float(raw_dict.get('live_spot', 0.0) or 0.0) > 0.0:
+                    return raw_dict
+                p_c = float(df_bars.attrs.get('prior_close') or raw_dict.get('previous_close', 0.0) or float(df_bars['open'].iloc[0]))
+                raw_dict['live_spot'] = round(c_1m, 2)
+                if p_c > 0.0:
+                    raw_dict['previous_close'] = round(p_c, 2)
+                    raw_dict['pct_change'] = round(((c_1m - p_c) / p_c) * 100.0, 2)
+                raw_dict.setdefault('quote_source', 'yf_1m_synced')
+                return raw_dict
+            return raw_q
+
+        cur_idx_slab = self.get_slab_index_dispatched_count(ist_now)
+        cur_stk_slab = self.get_slab_stock_dispatched_count(ist_now)
+        rem_total_slab = max(0, MAX_SLAB_TRADES - (cur_idx_slab + cur_stk_slab))
+        allow_idx_window = (ignore_window or is_in_index_fresh_signal_window(ist_now))
+        rem_stk_slots = min(rem_total_slab, max(0, MAX_STOCKS_PER_SLAB - cur_stk_slab))
+        allow_stock_runway = (ignore_window or is_in_stock_fresh_signal_window(ist_now)) and (rem_stk_slots > 0 or ignore_window)
+
+        all_candidate_symbols = [
+            sym for sym in [
+                item['symbol'] if isinstance(item, dict) else item
+                for item in self.universe
+            ]
+            if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
+        ]
+        symbols_to_scan = [
+            s for s in self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45)
+            if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
+        ] if allow_stock_runway else []
+
+        # Synchronized Chunked Batch Prefetch (ONE clean fetch for Indices + Constituents + Top-45 Stocks; zero 14-thread YF race)
+        prefetch_targets = list(INDEX_NAMES) + (symbols_to_scan if allow_stock_runway else [])
+        self.data_feed.prefetch_intraday_batch(prefetch_targets)
+
         regime = self.get_nifty_market_regime(force_refresh=True)
         print(f"[MACRO REGIME]: {regime['reason']} | Nifty Move: {regime.get('move_pts', 0.0):+.1f} pts")
 
-        def _sync_live_q_from_1m(raw_q, df_bars):
-            if isinstance(raw_q, dict) and raw_q.get('quote_source') == 'yf_1d' and df_bars is not None and not df_bars.empty:
-                c_1m = float(df_bars['close'].iloc[-1])
-                p_c = float(df_bars.attrs.get('prior_close') or raw_q.get('previous_close', 0.0) or float(df_bars['open'].iloc[0]))
-                synced_q = dict(raw_q)
-                synced_q['live_spot'] = round(c_1m, 2)
-                if p_c > 0.0:
-                    synced_q['previous_close'] = round(p_c, 2)
-                    synced_q['pct_change'] = round(((c_1m - p_c) / p_c) * 100.0, 2)
-                return synced_q
-            return raw_q
-
         # 1. Evaluate 4 Indices with 5-Pillar Index Engine (Golden Window: 09:45-10:45 / 13:15-13:35)
         index_candidates = []
-        if ignore_window or is_in_index_fresh_signal_window(ist_now):
+        idx_loaded = 0
+        if allow_idx_window:
             for idx in INDEX_NAMES:
                 if (not ignore_window) and self.is_already_dispatched(idx, ist_now):
                     continue
                 df = self.data_feed.get_live_intraday_bars(idx)
+                if df is not None and not df.empty:
+                    idx_loaded += 1
                 res = evaluate_5pillar_index_engine(
                     symbol=idx,
                     df_slice=df,
@@ -1452,31 +1583,22 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 if res and res.get('passed', False):
                     index_candidates.append(res)
 
-        # 2. Two-Phase Dynamic Top-45 Stock Scan (Phase 1 fast parallel Gates 1-3+5 -> Phase 2 serialized top-N NSE Gate 4; zero 14-thread lock contention!)
-        all_candidate_symbols = [
-            sym for sym in [
-                item['symbol'] if isinstance(item, dict) else item
-                for item in self.universe
-            ]
-            if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
-        ]
-        cur_idx_slab = self.get_slab_index_dispatched_count(ist_now)
-        cur_stk_slab = self.get_slab_stock_dispatched_count(ist_now)
-        rem_total_slab = max(0, MAX_SLAB_TRADES - (cur_idx_slab + cur_stk_slab))
+        # Recompute remaining stock slots after verified index candidates
         rem_after_idx = max(0, rem_total_slab - min(len(index_candidates), max(0, MAX_INDEX_PER_SLAB - cur_idx_slab)))
         rem_stk_slots = min(rem_after_idx, max(0, MAX_STOCKS_PER_SLAB - cur_stk_slab))
-        allow_stock_runway = (ignore_window or is_in_stock_fresh_signal_window(ist_now)) and (rem_stk_slots > 0 or ignore_window)
-        symbols_to_scan = [
-            s for s in self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=45)
-            if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
-        ] if allow_stock_runway else []
+        allow_stock_runway = allow_stock_runway and (rem_stk_slots > 0 or ignore_window)
+
+        # 2. Two-Phase Dynamic Top-45 Stock Scan (Phase 1 Gates 1-3+5 from synced cache -> Phase 2 serialized NSE Gate 4)
+        stk_loaded = 0
 
         def scan_stock_phase1(sym):
+            nonlocal stk_loaded
             try:
                 sym_clean = sym.upper().replace('.NS', '').replace('^', '').strip()
                 df = self.data_feed.get_live_intraday_bars(sym_clean)
                 if df is None or len(df) < 5:
                     return None
+                stk_loaded += 1
                 live_q = _sync_live_q_from_1m(bulk.get(sym_clean), df)
                 sig = evaluate_5pillar_stock_engine(
                     symbol=sym_clean,
@@ -1495,7 +1617,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         stock_candidates = []
         phase1_hits = []
         if allow_stock_runway and symbols_to_scan:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=14) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
                 phase1_hits = [r for r in executor.map(scan_stock_phase1, symbols_to_scan) if r is not None]
             phase1_hits.sort(key=lambda item: float(item[0].get('score', 0.0)), reverse=True)
             target_cap = rem_stk_slots if not ignore_window else MAX_STOCKS_PER_SLAB
@@ -1520,7 +1642,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         else:
             symbols_to_scan = []
 
-        print(f"[5-PILLAR SCAN COMPLETE]: Scanned {len(INDEX_NAMES)} Indices & {len(symbols_to_scan)} Stocks.")
+        print(f"[5-PILLAR SCAN COMPLETE]: Scanned {len(INDEX_NAMES)} Indices ({idx_loaded} loaded) & {len(symbols_to_scan)} Stocks ({stk_loaded} loaded).")
         print(f"[5-PILLAR DISCOVERY]: {len(index_candidates)} Index candidate(s), {len(stock_candidates)} Stock candidate(s).")
 
         all_candidates = []
@@ -1871,29 +1993,24 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_12'}
                 entry_p = round(bhav_ltp, 2)
                 if is_index:
+                    idx_sl_pct = 0.0024 if 'BANK' in sym_c else 0.0022
+                    spot_opt_sl = round(0.50 * idx_sl_pct * spot_price, 2)
                     if 'BANK' in sym_c:
-                        sl_pts = round(min(95.0, max(40.0, 0.16 * entry_p)), 2)
-                        t1_pts = round(max(55.0, sl_pts * 1.25), 2)
-                        t2_pts = round(max(100.0, sl_pts * 2.25), 2)
+                        sl_pts = round(max(22.0, min(68.0, min(entry_p * 0.14, spot_opt_sl) if entry_p >= 350.0 else min(entry_p * 0.16, spot_opt_sl))), 2)
                     elif 'FIN' in sym_c:
-                        sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
-                        t1_pts = round(max(30.0, sl_pts * 1.25), 2)
-                        t2_pts = round(max(55.0, sl_pts * 2.25), 2)
+                        sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
                     elif 'MIDCP' in sym_c:
-                        sl_pts = round(min(45.0, max(18.0, 0.16 * entry_p)), 2)
-                        t1_pts = round(max(22.5, sl_pts * 1.25), 2)
-                        t2_pts = round(max(42.0, sl_pts * 2.25), 2)
+                        sl_pts = round(max(10.0, min(30.0, min(entry_p * 0.15, spot_opt_sl))), 2)
                     else:
-                        sl_pts = round(min(65.0, max(24.0, 0.16 * entry_p)), 2)
-                        t1_pts = round(max(30.0, sl_pts * 1.25), 2)
-                        t2_pts = round(max(55.0, sl_pts * 2.25), 2)
+                        sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
                 else:
-                    dyn_sl_pct = 0.0110
-                    dyn_t2_pct = 0.0185
-                    sl_pts = round(max(max(2.0, 0.12 * entry_p), min(max(3.5, 0.24 * entry_p), 0.50 * dyn_sl_pct * spot_price)), 2)
-                    t1_pts = round(max(max(2.5, 0.16 * entry_p), 0.50 * 0.0090 * spot_price), 2)
-                    t2_pts = round(max(max(5.0, 0.32 * entry_p), 0.50 * dyn_t2_pct * spot_price), 2)
+                    spot_sl_pct = 0.0065
+                    raw_opt_sl = 0.50 * (spot_sl_pct * spot_price)
+                    sl_pts = round(max(max(1.5, 0.09 * entry_p), min(max(3.0, 0.16 * entry_p), raw_opt_sl)), 2)
                 sl_val = round(max(0.5, entry_p - sl_pts), 2)
+                risk_rs = round(max(1.0, entry_p - sl_val), 2)
+                t1_pts = round(2.0 * risk_rs, 2)
+                t2_pts = round(4.0 * risk_rs, 2)
                 return {
                     'is_live_chain_verified': True,
                     'is_liquid': True,

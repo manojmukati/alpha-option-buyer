@@ -117,11 +117,13 @@ def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
 
 def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Morning Institutional Stock Fresh Signal Window (09:30 AM to 10:35 AM IST, 570 to 635 mins):
-    Captures 10:25-10:35 follow-through winners (+Rs 7.4k, 53.2% WR in 60d Top-45) while leaving >=15m runway before 10:50 close.
+    Institutional Stock Pre-Breakout Fresh Signal Window:
+    Morning Prime Only: 09:42 AM to 10:35 AM IST (582 to 635 mins).
+    Skips opening 27m opening-range noise (09:15-09:41) and afternoon stock chop;
+    Afternoon slab (13:15-13:35) is reserved strictly for Index confluence.
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (570 <= tot_m <= 635)
+    return (582 <= tot_m <= 635)
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
@@ -449,34 +451,34 @@ class ActiveOptionTrade:
 
         v_opt = self.cand.get('verified_opt', {}) or {}
         if self.is_idx:
-            # Mean-Reversion-Protected Index Scalp Geometry (-0.28% SL, +0.14%/+0.08% BE Shield, +0.24% T1, +0.55% T2)
-            self.spot_be = round(self.spot_entry * 0.0014, 2)
-            self.spot_be_lock = round(self.spot_entry * 0.0008, 2)
-            self.spot_lock_trig = round(self.spot_entry * 0.0019, 2)
-            self.spot_lock_floor = round(self.spot_entry * 0.0012, 2)
-            self.spot_sl = round(self.spot_entry * 0.0028, 2)
-            self.spot_t1 = round(self.spot_entry * 0.0024, 2)
-            self.spot_t2 = round(self.spot_entry * 0.0055, 2)
+            # Pre-Breakout Index 1R : 2R : 4R Geometry (0.22% Nifty/Fin/Midcp, 0.24% BankNifty spot 1R)
+            idx_sl_pct = 0.0024 if self.sym == 'BANKNIFTY' else 0.0022
+            self.spot_sl = round(self.spot_entry * idx_sl_pct, 2)
+            self.spot_be = round(self.spot_sl * 1.65, 2)
+            self.spot_be_lock = round(self.spot_sl * 0.15, 2)
+            self.spot_lock_trig = round(self.spot_sl * 2.00, 2)
+            self.spot_lock_floor = round(self.spot_sl * 1.00, 2)
+            self.spot_t1 = round(self.spot_sl * 2.00, 2)
+            self.spot_t2 = round(self.spot_sl * 4.00, 2)
         else:
-            # Calibrated Stock Option Geometry (-1.10% SL, +0.65%/+0.40% Net-Green BE Shield, +0.90% T1, +1.85% T2)
-            dyn_sl_pct = 0.0110
-            dyn_t2_pct = 0.0185
-            self.spot_be = round(self.spot_entry * 0.0065, 2)
-            self.spot_be_lock = round(self.spot_entry * 0.0040, 2)
-            self.spot_lock_trig = round(self.spot_entry * 0.0085, 2)
-            self.spot_lock_floor = round(self.spot_entry * 0.0055, 2)
+            # Pre-Breakout Stock 1R : 2R : 4R Geometry (0.65% spot 1R -> 2R T1 = +1.30%, 4R T2 = +2.60%)
+            dyn_sl_pct = float(self.cand.get('risk_pct', 0.0065) or 0.0065)
             self.spot_sl = round(self.spot_entry * dyn_sl_pct, 2)
-            self.spot_t1 = round(self.spot_entry * 0.0090, 2)
-            self.spot_t2 = round(self.spot_entry * dyn_t2_pct, 2)
+            self.spot_be = round(self.spot_sl * 1.65, 2)
+            self.spot_be_lock = round(self.spot_sl * 0.15, 2)
+            self.spot_lock_trig = round(self.spot_sl * 2.00, 2)
+            self.spot_lock_floor = round(self.spot_sl * 1.00, 2)
+            self.spot_t1 = round(self.spot_sl * 2.00, 2)
+            self.spot_t2 = round(self.spot_sl * 4.00, 2)
 
         v_ep = float(v_opt.get('entry_price', 0.0) or 0.0)
         v_sl = float(v_opt.get('sl_price', 0.0) or 0.0)
         if v_ep > 0.0 and v_sl > 0.0 and v_ep > v_sl:
             self.opt_sl_pts = round(v_ep - v_sl, 2)
         else:
-            self.opt_sl_pts = round(max(2.0, self.spot_sl * 0.50), 2)
-        self.opt_t1_pts = round(max(2.5, self.spot_t1 * 0.50), 2)
-        self.opt_t2_pts = round(max(5.0, self.spot_t2 * 0.50), 2)
+            self.opt_sl_pts = round(max(1.5, self.spot_sl * 0.50), 2)
+        self.opt_t1_pts = round(2.0 * self.opt_sl_pts, 2)
+        self.opt_t2_pts = round(4.0 * self.opt_sl_pts, 2)
 
         step_sz = 100.0 if self.sym == 'BANKNIFTY' else (50.0 if self.is_idx else (20.0 if self.spot_entry >= 1000.0 else 10.0))
         self.atm_strike = round(self.spot_entry / step_sz) * step_sz
@@ -509,7 +511,7 @@ class ActiveOptionTrade:
 
         # Strict Zero-Lookahead Order 1: Prior Trailing Shields checked against worst_gain (intrabar low/high) FIRST
         if self.t1_hit:
-            lock_pts = round(max(self.spot_t1 * 0.65, prev_max_fav * 0.72), 2)
+            lock_pts = round(max(self.spot_sl * 1.00, prev_max_fav * 0.65), 2)
             if worst_gain <= lock_pts:
                 self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
@@ -559,7 +561,7 @@ class ActiveOptionTrade:
 
         # Strict Order 2: Favorable Milestones + Pessimistic Same-Bar Wick Reversal Guard
         if fav_move >= self.spot_t1:
-            t1_floor = round(self.spot_t1 * 0.65, 2)
+            t1_floor = round(self.spot_sl * 1.00, 2)
             if cur_gain <= t1_floor:
                 self.spot_exit = (self.spot_entry + t1_floor) if self.direction == 'CALL' else (self.spot_entry - t1_floor)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
@@ -1095,24 +1097,26 @@ class AlphaInstitutionalSwappedScreener:
         opt_tgt1 = float(opt['target_1'])
         opt_tgt2 = float(opt['target_2'])
         opt_sl_pts = round(max(0.0, opt_entry - opt_sl), 2)
+        setup_lbl = cand.get('setup_mode', 'PREBREAKOUT_COIL')
         if is_idx:
-            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts / -0.28% Spot"
+            idx_sl_str = "-0.24% Spot" if sym == 'BANKNIFTY' else "-0.22% Spot"
+            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / {idx_sl_str}"
         else:
-            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts / -1.10% Spot"
+            fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / -0.65% Spot"
 
         pure_signal_msg = (
-            f"🚀 <b>ALPHA 5-PILLAR INSTITUTIONAL TRADE (SWAPPED)</b>\n"
+            f"🚀 <b>ALPHA 5-PILLAR PRE-BREAKOUT ENGINE ({setup_lbl})</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>INSTRUMENT:</b> <b>{sym} ({direction})</b>\n"
             f"⚡ <b>ACTION:</b> <b>{opt_action}</b>\n"
             f"📌 <b>CONTRACT:</b> <code>{contract}</code>\n"
             f"💵 <b>BUYING PRICE:</b> <b>Rs. {opt_entry:,.2f}</b>\n"
-            f"🛡️ <b>STOP LOSS:</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
-            f"🎯 <b>TARGET 1 (Lock Profit):</b> <b>Rs. {opt_tgt1:,.2f}</b>\n"
-            f"🏆 <b>TARGET 2 (Jackpot):</b> <b>Rs. {opt_tgt2:,.2f}</b>\n"
-            f"⏱️ <b>SMART TIMEOUT SL:</b> <b>{time_sl_time} (VWAP Break + CVD Reversal)</b>\n"
+            f"🛡️ <b>STOP LOSS (1R):</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
+            f"🎯 <b>TARGET 1 (2R | Lock +1R):</b> <b>Rs. {opt_tgt1:,.2f} (+{2.0*opt_sl_pts:.1f} pts)</b>\n"
+            f"🏆 <b>TARGET 2 (4R | Jackpot):</b> <b>Rs. {opt_tgt2:,.2f} (+{4.0*opt_sl_pts:.1f} pts)</b>\n"
+            f"⏱️ <b>COIL EXPANSION WINDOW:</b> <b>{time_sl_time}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏳ <b>4-MIN BUFFER VALID TILL:</b> <b>{buffer_end_time}</b>\n"
+            f"⏳ <b>4-MIN PRE-BLAST BUFFER TILL:</b> <b>{buffer_end_time}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
 
@@ -1235,39 +1239,41 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                was_be_armed_prior = (sl_p >= round(buy_p * 1.007, 2))
-                was_profit_locked_prior = (sl_p >= round(buy_p * 1.11, 2))
+                init_sl_p = float(row.get('Stop_Loss_INR', sl_p) or sl_p)
+                risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                idx_sl_pct = 0.0024 if sym == 'BANKNIFTY' else 0.0022
+                stk_sl_pct = 0.0065
+                spot_1r_pct = idx_sl_pct if is_index_trade else stk_sl_pct
 
-                # Synchronized Calibrated % Milestone Trailing (Index 0.14/0.19%, Stock 0.65/0.85%)
-                if is_index_trade:
-                    m1_hit = (spot_pct_gain >= 0.0014) or (opt_pct_gain >= 0.08)
-                    m2_hit = (spot_pct_gain >= 0.0019) or (opt_pct_gain >= 0.12)
-                else:
-                    m1_hit = (spot_pct_gain >= 0.0065) or (opt_pct_gain >= 0.13)
-                    m2_hit = (spot_pct_gain >= 0.0085) or (opt_pct_gain >= 0.18)
+                was_be_armed_prior = (sl_p >= round(buy_p + 0.10 * risk_1r_opt, 2))
+                was_profit_locked_prior = (sl_p >= round(buy_p + 0.90 * risk_1r_opt, 2))
 
-                # Arm Net-Green BE shield safely below live bid (unblocks monthly/high-premium Index contracts)
-                if m1_hit and quote_valid and cur_bid > round(buy_p * 1.015, 2):
-                    target_be = round(buy_p * (1.05 if is_index_trade else 1.08), 2)
-                    be_guard = max(round(buy_p * 1.008, 2), min(target_be, round(cur_bid * 0.99, 2)))
-                    if sl_p < be_guard:
+                # Synchronized 1R:2R:4R Non-Choking Milestones (BE at +1.65R, +1.0R Lock at 2R T1)
+                m1_hit = (spot_pct_gain >= 1.65 * spot_1r_pct) or (opt_pts_gain >= 1.65 * risk_1r_opt)
+                m2_hit = (spot_pct_gain >= 2.00 * spot_1r_pct) or (opt_pts_gain >= 2.00 * risk_1r_opt)
+
+                # Arm soft +0.15R BE shield at +1.65R without choking early 2R/4R blasts
+                if m1_hit and quote_valid and cur_bid > round(buy_p + 0.30 * risk_1r_opt, 2):
+                    target_be = round(buy_p + 0.15 * risk_1r_opt, 2)
+                    be_guard = min(target_be, round(cur_bid * 0.99, 2))
+                    if sl_p < be_guard and be_guard > buy_p:
                         df.at[idx, 'Trailing_SL_INR'] = be_guard
                         sl_p = be_guard
-                        print(f"[MILESTONE 1 - BREAKEVEN SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Net-Green Shield Rs {be_guard:.2f}!")
+                        print(f"[MILESTONE 1 - +1.65R SHIELD]: {contract} +{spot_pct_gain*100:.2f}% spot / +{opt_pts_gain:.1f} opt pts. SL moved to Rs {be_guard:.2f}!")
 
                 if m2_hit and quote_valid:
-                    profit_sl = round(buy_p * (1.12 if is_index_trade else 1.14), 2)
-                    if sl_p < profit_sl and cur_bid > round(profit_sl * 1.02, 2):
+                    profit_sl = round(buy_p + 1.00 * risk_1r_opt, 2)
+                    if sl_p < profit_sl and cur_bid > round(profit_sl + 0.25 * risk_1r_opt, 2):
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         sl_p = profit_sl
-                        print(f"[MILESTONE 2 - PROFIT LOCK +{12 if is_index_trade else 14}%]: {contract} +{spot_pct_gain*100:.2f}% spot. SL trailed to Rs {profit_sl:.2f}!")
+                        print(f"[MILESTONE 2 - 2R HIT (+1R LOCK)]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at +1R Rs {profit_sl:.2f}!")
 
                 # End-of-Slab Early Profit Lock: only pre-lock at 10:45/14:10 for indices, or at 15:10+ true EOD for all
                 now_m = now_ist.hour * 60 + now_ist.minute
                 if (is_index_trade and ((645 <= now_m <= 650) or (850 <= now_m <= 855))) or (now_m >= 910):
-                    if quote_valid and (spot_pct_gain >= 0.0055 or opt_pct_gain >= 0.11):
-                        slab_guard = round(buy_p * 1.05, 2)
-                        if sl_p < slab_guard and cur_bid > round(buy_p * 1.07, 2):
+                    if quote_valid and (spot_pct_gain >= 1.30 * spot_1r_pct or opt_pts_gain >= 1.30 * risk_1r_opt):
+                        slab_guard = round(buy_p + 0.25 * risk_1r_opt, 2)
+                        if sl_p < slab_guard and cur_bid > round(buy_p + 0.50 * risk_1r_opt, 2):
                             df.at[idx, 'Trailing_SL_INR'] = slab_guard
                             sl_p = slab_guard
                             print(f"[END-OF-SLAB EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
@@ -1275,32 +1281,30 @@ class AlphaInstitutionalSwappedScreener:
                 exit_reason = None
                 exit_price = cur_bid
 
-                idx_sl_pct = 0.0028
-                stk_sl_pct = 0.0110
                 is_spot_sl_hit = (
                     (spot_entry > 0 and cur_spot > 0) and
-                    ((spot_pct_gain <= -idx_sl_pct) if is_index_trade else (spot_pct_gain <= -stk_sl_pct))
+                    (spot_pct_gain <= -spot_1r_pct)
                 )
                 spot_adverse_confirm = (
                     (spot_entry <= 0 or cur_spot <= 0) or
-                    ((spot_pct_gain <= -(idx_sl_pct * 0.75)) if is_index_trade else (spot_pct_gain <= -(stk_sl_pct * 0.75))) or
-                    (cur_bid <= round(sl_p * 0.88, 2))
+                    (spot_pct_gain <= -(spot_1r_pct * 0.75)) or
+                    (cur_bid <= round(sl_p * 0.90, 2))
                 )
                 shield_ready_for_exit = was_be_armed_prior or was_profit_locked_prior or (cur_bid < buy_p) or (sl_p < buy_p)
 
-                # 1. Target 2 Hit (Jackpot)
+                # 1. Target 2 Hit (4R Jackpot)
                 if quote_valid and cur_bid >= t2_p:
                     exit_reason = 'TARGET_2_JACKPOT_HIT'
                     exit_price = t2_p
-                # 2. Target 1 Hit -> Lock +65% of T1 gain initially, escalating cleanly to 72% of peak gain as runner climbs toward T2
+                # 2. Target 1 (2R) Hit -> Lock +1.0R initially, escalating to 65% of peak gain as runner climbs toward 4R
                 elif quote_valid and cur_bid >= t1_p:
-                    base_t1_sl = round(buy_p + 0.65 * (t1_p - buy_p), 2)
-                    prog_sl = round(buy_p + 0.72 * (cur_bid - buy_p), 2) if cur_bid > round(buy_p + 1.15 * (t1_p - buy_p), 2) else base_t1_sl
+                    base_t1_sl = round(buy_p + 1.00 * risk_1r_opt, 2)
+                    prog_sl = round(buy_p + 0.65 * (cur_bid - buy_p), 2) if cur_bid > round(buy_p + 2.30 * risk_1r_opt, 2) else base_t1_sl
                     new_sl = max(base_t1_sl, prog_sl)
                     if new_sl > sl_p:
                         df.at[idx, 'Trailing_SL_INR'] = new_sl
                         sl_p = new_sl
-                        print(f"[TRAILING SL]: {contract} T1 reached. SL trailed to Rs {new_sl:.2f}")
+                        print(f"[TRAILING SL]: {contract} 2R T1 reached. SL trailed to Rs {new_sl:.2f}")
                     t1_cvd_flip = False
                     try:
                         df_sym_t1 = self.data_feed.get_live_intraday_bars(sym)
@@ -1324,9 +1328,9 @@ class AlphaInstitutionalSwappedScreener:
                         exit_price = cur_bid
                 # 3. Spot-Anchored Dual Stop Loss / Trailing Shield Hit (zero same-cycle self-liquidation)
                 elif quote_valid and cur_bid <= sl_p and shield_ready_for_exit and (sl_p >= buy_p or spot_adverse_confirm):
-                    if sl_p >= round(buy_p + 0.60 * (t1_p - buy_p), 2):
+                    if sl_p >= round(buy_p + 0.90 * risk_1r_opt, 2):
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
-                    elif sl_p >= round(buy_p * 1.12, 2):
+                    elif sl_p >= round(buy_p + 0.50 * risk_1r_opt, 2):
                         exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'
                     elif sl_p >= buy_p:
                         exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
@@ -1465,10 +1469,10 @@ class AlphaInstitutionalSwappedScreener:
             cur_bucket = cur_ts // 180
             rem_s = 180 - (cur_ts % 180)
             if (cur_bucket > cycle_start_bucket) and (rem_s >= 150):
-                # Cycle finished right after a new 3m candle close (within 30s): scan immediately instead of sleeping 150-180s
-                sleep_s = max(0, 4 - (cur_ts % 180))
+                # Cycle finished right after a new 3m candle close (within 30s): wait only until :15s for 1m bar settlement
+                sleep_s = max(0, 15 - (cur_ts % 180))
             else:
-                sleep_s = (rem_s + 4) if rem_s >= 3 else (180 + rem_s + 4)
+                sleep_s = (rem_s + 15) if rem_s >= 3 else (180 + rem_s + 15)
 
             ist_next = get_ist_time() + datetime.timedelta(seconds=sleep_s)
             next_m = ist_next.hour * 60 + ist_next.minute
