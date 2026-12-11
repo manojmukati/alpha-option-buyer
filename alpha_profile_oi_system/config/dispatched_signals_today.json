@@ -1,14 +1,12 @@
 {
-  "date": "2026-12-10",
+  "date": "2026-12-11",
   "dispatched": {
-    "dispatched_2026-12-10_afternoon_NIFTY": 1796888925.844446,
-    "dispatched_2026-12-10_afternoon_NIFTY_contract": "NIFTY26DEC25800PE",
-    "NIFTY": 1796888925.844447,
-    "NIFTY_contract": "NIFTY26DEC25800PE",
-    "slab_indices_2026-12-10_afternoon": [
-      "NIFTY"
+    "dispatched_2026-12-11_morning_BANKNIFTY": 1796963650.4613261,
+    "dispatched_2026-12-11_morning_BANKNIFTY_contract": "BANKNIFTY26DEC63600PE",
+    "BANKNIFTY": 1796963650.4613283,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC63600PE",
+    "slab_indices_2026-12-11_morning": [
+      "BANKNIFTY"
     ]
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:43 PM IST"
+  }
 }
