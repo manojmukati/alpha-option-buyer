@@ -1122,7 +1122,9 @@ class AlphaInstitutionalSwappedScreener:
         else:
             self.mark_slab_stock_dispatched(ist_now, sym)
         self._record_signal_to_excel(ist_now, cand, opt, opt_action, contract, opt_entry, opt_sl, opt_tgt1, opt_tgt2, time_sl_time, buffer_end_time)
-        self.notifier.send_broadcast_message(pure_signal_msg, is_trade_signal=True)
+        tg_res = self.notifier.send_broadcast_message(pure_signal_msg, is_trade_signal=True)
+        if not tg_res.get('group_ok', True):
+            print(f"[TELEGRAM GROUP WARNING]: Signal {contract} delivered to owner={tg_res.get('owner_ok')} but failed for group after retries.")
 
     def _record_signal_to_excel(self, ist_now, cand, opt, opt_action, contract, opt_entry, opt_sl, opt_tgt1, opt_tgt2, time_sl_time, buffer_end_time):
         sym = cand['symbol']
@@ -1384,7 +1386,7 @@ class AlphaInstitutionalSwappedScreener:
                         'Strike_Contract': contract,
                         'Exit_Time': now_ist.strftime('%I:%M:%S %p IST'),
                         'Holding_Mins': f"{elapsed_mins}m",
-                        'Spot_Move': f"{pts:+.2f} pts",
+                        'Spot_Move': f"{spot_pts_gain:+.2f} pts" if (spot_entry > 0 and cur_spot > 0) else "N/A",
                         'Option_Exit_Price': exit_price,
                         'Option_Move_Pts': f"{pts:+.2f} pts",
                         'Option_Move_Pct': f"{((exit_price - buy_p)/buy_p)*100:+.1f}%",

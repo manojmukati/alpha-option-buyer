@@ -175,6 +175,52 @@ class TelegramNotifier:
             print(f"[TELEGRAM ERROR send_document for owner {self.owner_chat_id}]: {e}")
             return {"ok": False, "error": str(e)}
 
+    def _send_to_single_chat(self, url, cid, text, parse_mode="HTML", max_attempts=3):
+        """Posts a message to a single Telegram chat ID with 429 retry_after, HTML fallback, and transient network retries."""
+        res = {"ok": False}
+        cur_text = text
+        cur_mode = parse_mode
+        for attempt in range(1, max_attempts + 1):
+            try:
+                payload = {"chat_id": cid, "text": cur_text}
+                if cur_mode:
+                    payload["parse_mode"] = cur_mode
+                resp = requests.post(url, json=payload, timeout=12)
+                try:
+                    res = resp.json()
+                except Exception:
+                    res = {"ok": False, "description": f"HTTP {resp.status_code}"}
+                if res.get("ok"):
+                    print(f"[TELEGRAM DISPATCH SUCCESS for {cid}]")
+                    return res
+
+                warn_desc = str(res.get("description", ""))
+                if cur_mode and ("can't parse entities" in warn_desc.lower() or "bad request" in warn_desc.lower()):
+                    cur_text = re.sub(r"<[^>]+>", "", text)
+                    cur_mode = None
+                    continue
+
+                retry_after = (res.get("parameters") or {}).get("retry_after")
+                if resp.status_code == 429 or retry_after is not None or "too many requests" in warn_desc.lower():
+                    wait_s = min(15.0, max(1.0, float(retry_after or 2.0) + 0.3))
+                    print(f"[TELEGRAM 429 RATE LIMIT for {cid}]: sleeping {wait_s:.1f}s (attempt {attempt}/{max_attempts})")
+                    if attempt < max_attempts:
+                        time.sleep(wait_s)
+                        continue
+                elif resp.status_code >= 500 and attempt < max_attempts:
+                    wait_s = 1.5 * attempt
+                    print(f"[TELEGRAM HTTP {resp.status_code} RETRY for {cid}]: sleeping {wait_s:.1f}s (attempt {attempt}/{max_attempts})")
+                    time.sleep(wait_s)
+                    continue
+
+                print(f"[TELEGRAM DISPATCH WARNING for {cid}]: {warn_desc or res}")
+                return res
+            except Exception as e:
+                print(f"[TELEGRAM ERROR for {cid} (attempt {attempt}/{max_attempts})]: {e}")
+                if attempt < max_attempts:
+                    time.sleep(1.5 * attempt)
+        return res
+
     def send_broadcast_message(self, text, parse_mode="HTML", is_trade_signal=False):
         if not self.is_configured():
             print("[TELEGRAM SIMULATED ALERT]:")
@@ -183,38 +229,38 @@ class TelegramNotifier:
             except UnicodeEncodeError:
                 print(text.encode(sys.stdout.encoding or 'ascii', errors='replace').decode(sys.stdout.encoding or 'ascii'))
             print("-" * 50)
-            return {"ok": True, "simulated": True}
+            return {"ok": True, "simulated": True, "owner_ok": True, "group_ok": True}
 
         # User Rule: Trade signals broadcast to Group AND Chatbot.
         # Routine status/heartbeats/scan updates go strictly to Chatbot ONLY (Never spam the group).
         if is_trade_signal:
-            all_recipients = [self.owner_chat_id] + self.group_chat_ids
+            all_recipients = [self.owner_chat_id] + [g for g in self.group_chat_ids if g and str(g) != str(self.owner_chat_id)]
         else:
             all_recipients = [self.owner_chat_id]
 
         url = f"{self.base_url}/sendMessage"
-        res = {"ok": False}
-        for cid in all_recipients:
-            try:
-                resp = requests.post(url, json={"chat_id": cid, "text": text, "parse_mode": parse_mode}, timeout=10)
-                res = resp.json()
-                if res.get("ok"):
-                    print(f"[TELEGRAM DISPATCH SUCCESS for {cid}]")
-                else:
-                    warn_desc = str(res.get('description', ''))
-                    if "can't parse entities" in warn_desc.lower() or "bad request" in warn_desc.lower():
-                        clean_plain = re.sub(r'<[^>]+>', '', text)
-                        retry_resp = requests.post(url, json={"chat_id": cid, "text": clean_plain}, timeout=10)
-                        res = retry_resp.json()
-                        if res.get("ok"):
-                            print(f"[TELEGRAM PLAIN-TEXT FALLBACK SUCCESS for {cid}]")
-                        else:
-                            print(f"[TELEGRAM DISPATCH WARNING for {cid}]: {res.get('description', res)}")
-                    else:
-                        print(f"[TELEGRAM DISPATCH WARNING for {cid}]: {res.get('description', res)}")
-            except Exception as e:
-                print(f"[TELEGRAM ERROR for {cid}]: {e}")
-        return res
+        owner_ok = False
+        group_ok = (not is_trade_signal) or (len(all_recipients) <= 1)
+        last_res = {"ok": False}
+
+        for idx_r, cid in enumerate(all_recipients):
+            if idx_r > 0:
+                time.sleep(0.35)
+            last_res = self._send_to_single_chat(url, cid, text, parse_mode=parse_mode, max_attempts=3)
+            ok_now = bool(last_res.get("ok"))
+            if str(cid) == str(self.owner_chat_id):
+                owner_ok = ok_now
+            else:
+                group_ok = bool(ok_now) if idx_r == 1 else (group_ok and ok_now)
+
+        if is_trade_signal and self.group_chat_ids and not group_ok:
+            print("[TELEGRAM GROUP ALERT FAILURE]: Message delivered to owner but FAILED for group after retries!")
+
+        out = dict(last_res)
+        out["owner_ok"] = owner_ok
+        out["group_ok"] = group_ok
+        out["ok"] = bool(owner_ok or group_ok)
+        return out
 
     def send_pre_alert(self, signal):
         """Dispatched at T_sig: Gives human trader 4 full minutes to prepare."""
@@ -294,9 +340,23 @@ class TelegramNotifier:
         opt_move = trade.get("Option_Move_Pts") or f"{pts_cap:+.2f} pts"
         opt_pct = trade.get("Option_Move_Pct") or "0.0%"
         
-        header = "🎯 <b>MOMENTUM TARGET HIT — BIG WIN CAPTURED</b>" if "TARGET" in str(reason) else (
-            "⚡ <b>MOMENTUM STALL EXIT — PROFIT SECURED</b>" if "STALL" in str(reason) else "🛑 <b>CAPITAL DEFENSE EXIT (SL TRIGGERED)</b>"
-        )
+        reason_u = str(reason).upper()
+        pnl_clean = str(net_pnl).replace(",", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
+        try:
+            pnl_positive = float(pnl_clean) > 0.0
+        except Exception:
+            pnl_positive = float(pts_cap or 0.0) > 0.0
+
+        if "TARGET" in reason_u or "JACKPOT" in reason_u:
+            header = "🎯 <b>MOMENTUM TARGET HIT — BIG WIN CAPTURED</b>"
+        elif any(k in reason_u for k in ("T1_PROFIT", "PROFIT_LOCKED", "BREAKEVEN", "SHIELD")):
+            header = "🛡️ <b>PROFIT SHIELD / TRAILING LOCK EXIT</b>" if pnl_positive else "🛡️ <b>BREAKEVEN / SHIELD EXIT</b>"
+        elif "STALL" in reason_u or "TIMEOUT" in reason_u:
+            header = "⚡ <b>MOMENTUM STALL EXIT — PROFIT SECURED</b>" if pnl_positive else "⚡ <b>TIME-STOP / STALL EXIT</b>"
+        elif any(k in reason_u for k in ("EOD", "SQUAREOFF", "SLAB")):
+            header = "🔔 <b>SLAB / EOD SQUAREOFF EXIT — PROFIT BOOKED</b>" if pnl_positive else "🔔 <b>SLAB / EOD SQUAREOFF EXIT</b>"
+        else:
+            header = "🛑 <b>CAPITAL DEFENSE EXIT (SL TRIGGERED)</b>"
         
         lines = [
             header,
