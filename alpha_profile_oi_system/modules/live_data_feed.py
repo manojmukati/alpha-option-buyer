@@ -992,7 +992,9 @@ class LiveMarketDataFeed:
                     cur_3m_ts = cur_3m_ts.tz_convert(df_today.index.tz)
                 last_bar_ts = df_today.index[-1]
                 lag_secs = (cur_3m_ts - last_bar_ts).total_seconds()
-                if 180.0 <= lag_secs <= 600.0:
+                df_today.attrs['stale_lag_secs'] = round(max(0.0, lag_secs - 180.0), 1)
+                df_today.attrs['is_stale_lag'] = bool(lag_secs > 240.0)
+                if 180.0 <= lag_secs <= 240.0:
                     last_row = df_today.iloc[-1].copy()
                     lc = float(last_row['close'])
                     last_row['open'] = lc
@@ -1278,7 +1280,8 @@ class LiveMarketDataFeed:
         3. Enforces symmetric Hard Vetoes on Call Resistance Walls, Put Support Walls, and OTM Ambush.
         """
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
-        ref_spot = float(cur_spot_or_strike or 0.0)
+        eval_spot_in = float(cur_spot_or_strike or 0.0)
+        ref_spot = eval_spot_in
         if ref_spot <= 0.0:
             q = self.get_live_asset_quote(sym_clean)
             ref_spot = float(q.get('live_spot', 0.0)) if q else 0.0
@@ -1287,6 +1290,7 @@ class LiveMarketDataFeed:
 
         active_expiry = None
         strike_data = {}
+        nse_spot_val = 0.0
 
         # 1. Try Live NSE Option Chain API first
         oc_data = self.fetch_live_option_chain_data(sym_clean)
@@ -1307,6 +1311,7 @@ class LiveMarketDataFeed:
                     pe = item.get('PE', {})
                     nse_spot = clean_num(ce.get('underlyingValue') or pe.get('underlyingValue', 0.0))
                     if nse_spot > 0.0:
+                        nse_spot_val = nse_spot
                         ref_spot = nse_spot
 
                     strike_data[stk] = {
@@ -1338,6 +1343,22 @@ class LiveMarketDataFeed:
         # 2. Strict Fail-Closed Rule: Never generate live trading signals on offline stale Bhavcopy cache!
         if not strike_data:
             return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LIVE_NSE_OPTION_CHAIN_UNAVAILABLE_FAIL_CLOSED'}
+
+        # 2B. Eval-Close vs Live NSE Spot Drift Guard (prevents entering extended/diverged spot from stale feed)
+        if eval_spot_in > 0.0 and nse_spot_val > 0.0:
+            _dir_u = direction.upper()
+            _max_fav_chase = 0.0040 if is_index else 0.0080
+            _max_adv_slip = 0.0030 if is_index else 0.0060
+            if _dir_u == 'CALL':
+                if (nse_spot_val > eval_spot_in * (1.0 + _max_fav_chase)) or (nse_spot_val < eval_spot_in * (1.0 - _max_adv_slip)):
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'SPOT_MISMATCH_NSE_VS_EVAL_CLOSE'}
+                if target_price is not None and float(target_price) > 0.0 and nse_spot_val >= float(target_price):
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'SPOT_ALREADY_AT_TARGET_BEFORE_ENTRY'}
+            else:
+                if (nse_spot_val < eval_spot_in * (1.0 - _max_fav_chase)) or (nse_spot_val > eval_spot_in * (1.0 + _max_adv_slip)):
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'SPOT_MISMATCH_NSE_VS_EVAL_CLOSE'}
+                if target_price is not None and float(target_price) > 0.0 and nse_spot_val <= float(target_price):
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'SPOT_ALREADY_AT_TARGET_BEFORE_ENTRY'}
 
         sorted_strikes = sorted(strike_data.keys())
         if len(sorted_strikes) < 9:
@@ -1400,6 +1421,12 @@ class LiveMarketDataFeed:
         norm_static_ce = max(static_wall_oi, 1.80 * float(avg_ce_oi)) if float(avg_ce_oi) > 0.0 else static_wall_oi
         norm_static_pe = max(static_wall_oi, 1.80 * float(avg_pe_oi)) if float(avg_pe_oi) > 0.0 else static_wall_oi
 
+        # Session-time-scaled cumulative Vol/OI multipliers so 09:42-10:15 early pre-breakout isn't penalized against full-day OI
+        _ist_oc_now = get_ist_time()
+        _mins_from_open = max(30, min(375, (_ist_oc_now.hour * 60 + _ist_oc_now.minute) - 555))
+        _trend_vol_mult = min(1.50, max(0.45, round(1.50 * (_mins_from_open / 120.0), 2)))
+        _squeeze_vol_mult = min(2.00, max(0.65, round(2.00 * (_mins_from_open / 120.0), 2)))
+
         if direction.upper() == 'CALL':
             tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0) for s in upper_4)
 
@@ -1442,8 +1469,8 @@ class LiveMarketDataFeed:
             is_stock_buying_squeeze_call = (
                 (not is_index)
                 and (
-                    (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
-                    or (tot_upper_ce_vol >= 1.5 * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 250.0)
+                    (atm_ce_vol_chk >= _squeeze_vol_mult * max(1.0, atm_ce_oi_chk))
+                    or (tot_upper_ce_vol >= _trend_vol_mult * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 250.0)
                 )
                 and (
                     (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))
@@ -1484,7 +1511,7 @@ class LiveMarketDataFeed:
             is_monthly_trend_call = (
                 (tot_lower_pe_chg > 0 or atm_info.get('pe_chg_oi', 0.0) > 0)
                 and ((tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)) > max(150.0, tot_upper_ce_chg + atm_ce_chg))
-                and (atm_ce_vol_flow >= max(1.50 * max(1.0, atm_ce_oi), (1000.0 if is_index else 200.0)))
+                and (atm_ce_vol_flow >= max(_trend_vol_mult * max(1.0, atm_ce_oi), (1000.0 if is_index else 200.0)))
             )
             has_support = (
                 ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
@@ -1588,8 +1615,8 @@ class LiveMarketDataFeed:
             is_stock_buying_squeeze_put = (
                 (not is_index)
                 and (
-                    (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
-                    or (tot_lower_pe_vol >= 1.5 * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 250.0)
+                    (atm_pe_vol_chk >= _squeeze_vol_mult * max(1.0, atm_pe_oi_chk))
+                    or (tot_lower_pe_vol >= _trend_vol_mult * max(1.0, tot_lower_pe_oi) and tot_lower_pe_vol >= 250.0)
                 )
                 and (
                     (tot_upper_ce_chg > max(50.0, tot_lower_pe_chg))
@@ -1630,7 +1657,7 @@ class LiveMarketDataFeed:
             is_monthly_trend_put = (
                 (tot_upper_ce_chg > 0 or atm_info.get('ce_chg_oi', 0.0) > 0)
                 and ((tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)) > max(150.0, tot_lower_pe_chg + atm_pe_chg))
-                and (atm_pe_vol_flow >= max(1.50 * max(1.0, atm_pe_oi), (1000.0 if is_index else 200.0)))
+                and (atm_pe_vol_flow >= max(_trend_vol_mult * max(1.0, atm_pe_oi), (1000.0 if is_index else 200.0)))
             )
             has_resistance = (
                 ((tot_upper_ce_chg >= min_write or tot_upper_ce_chg >= min_write_shares) and tot_upper_ce_chg >= max(50.0, tot_lower_pe_chg))

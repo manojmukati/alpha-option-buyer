@@ -542,6 +542,8 @@ def evaluate_5pillar_stock_engine(
         return None
     if df_slice is None or len(df_slice) < 5:
         return None
+    if hasattr(df_slice, 'attrs') and df_slice.attrs.get('is_stale_lag', False):
+        return None
 
     eval_bar = df_slice.iloc[-2]
     live_bar = df_slice.iloc[-1]
@@ -686,7 +688,7 @@ def evaluate_5pillar_stock_engine(
     eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
     eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
     is_aft = (eval_mins >= 795)
-    coil_vol_ok = ((real_rvol >= 1.80) or (rvol_3bar >= 1.53)) if is_aft else ((real_rvol >= 1.60) or (rvol_3bar >= 1.36))
+    coil_vol_ok = ((real_rvol >= 1.60) or (rvol_3bar >= 1.35)) if is_aft else ((real_rvol >= 1.35) or (rvol_3bar >= 1.20))
     if not coil_vol_ok:
         return None
 
@@ -826,12 +828,12 @@ def evaluate_5pillar_stock_engine(
                 continue
             dist_to_dh_pct = ((day_high_prior - eval_close) / max(1.0, eval_close)) * 100.0
             dist_to_pdh_pct = ((float(pdh) - eval_close) / max(1.0, eval_close)) * 100.0 if (pdh is not None and float(pdh) > 0.0) else 99.0
-            near_res = (0.0 <= dist_to_dh_pct <= 0.55) or (-0.15 <= dist_to_pdh_pct <= 0.55)
+            near_res = (-0.15 <= dist_to_dh_pct <= 0.55) or (-0.15 <= dist_to_pdh_pct <= 0.55)
             if not near_res:
                 continue
             if slab_fuel_pct > max_slab_fuel or live_spot < (eval_close * 0.9965) or live_spot > (eval_close * 1.008) or live_vwap_pct > 1.40:
                 continue
-            level_clear = (coil_span_pct <= 0.55) or (0.0 <= dist_to_dh_pct <= 0.25)
+            level_clear = (coil_span_pct <= 0.55) or (-0.15 <= dist_to_dh_pct <= 0.25)
             p3_score = _compute_graduated_p3_score(
                 is_breakout=False,
                 level_clear=level_clear,
@@ -849,12 +851,12 @@ def evaluate_5pillar_stock_engine(
                 continue
             dist_to_dl_pct = ((eval_close - day_low_prior) / max(1.0, eval_close)) * 100.0
             dist_to_pdl_pct = ((eval_close - float(pdl)) / max(1.0, eval_close)) * 100.0 if (pdl is not None and float(pdl) > 0.0) else 99.0
-            near_sup = (0.0 <= dist_to_dl_pct <= 0.55) or (-0.15 <= dist_to_pdl_pct <= 0.55)
+            near_sup = (-0.15 <= dist_to_dl_pct <= 0.55) or (-0.15 <= dist_to_pdl_pct <= 0.55)
             if not near_sup:
                 continue
             if slab_fuel_pct > max_slab_fuel or live_spot > (eval_close * 1.0035) or live_spot < (eval_close * 0.992) or live_vwap_pct < -1.40:
                 continue
-            level_clear = (coil_span_pct <= 0.55) or (0.0 <= dist_to_dl_pct <= 0.25)
+            level_clear = (coil_span_pct <= 0.55) or (-0.15 <= dist_to_dl_pct <= 0.25)
             p3_score = _compute_graduated_p3_score(
                 is_breakout=False,
                 level_clear=level_clear,
@@ -889,7 +891,7 @@ def evaluate_5pillar_stock_engine(
 
         if not opt or not opt.get('is_liquid', False):
             continue
-        if (not skip_gate4) and float(opt.get('oi_score', 0.0) or 0.0) < 9.5:
+        if (not skip_gate4) and float(opt.get('oi_score', 0.0) or 0.0) < 7.5:
             continue
 
         # Market Maker Straddle Pinning Check (only when BOTH CE & PE writers build equilibrium OI)
@@ -1009,6 +1011,8 @@ def evaluate_5pillar_index_engine(
         return None
     if df_slice is None or len(df_slice) < 5:
         return None
+    if hasattr(df_slice, 'attrs') and df_slice.attrs.get('is_stale_lag', False):
+        return None
     if hasattr(df_slice.index, 'hour'):
         live_mins_slot = int(df_slice.index[-1].hour) * 60 + int(df_slice.index[-1].minute)
         if live_mins_slot < 700 and sym_clean not in ALLOWED_MORNING_INDEX_SYMBOLS:
@@ -1109,7 +1113,7 @@ def evaluate_5pillar_index_engine(
 
     if eval_idx_vol > 0.0 and base_idx_vol > 0.0:
         idx_rvol = round(eval_idx_vol / base_idx_vol, 2)
-        vol_or_disp_ok = (idx_rvol >= min_idx_rvol) or (eval_mins >= 582 and idx_rvol >= 0.65 and disp_rvol >= 1.15)
+        vol_or_disp_ok = (idx_rvol >= min_idx_rvol) or (eval_mins >= 582 and idx_rvol >= 0.65 and disp_rvol >= 1.15) or (eval_mins >= 582 and 0.04 <= coil_span_pct <= 0.28 and idx_rvol >= 0.80)
         if not vol_or_disp_ok:
             return None
         eff_rvol = max(idx_rvol, 0.90 * disp_rvol)
