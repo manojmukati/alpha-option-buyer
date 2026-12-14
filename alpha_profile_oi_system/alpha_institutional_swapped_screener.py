@@ -95,14 +95,11 @@ def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
 
 def is_in_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Overall Fresh Signal Entry Window (permits Morning Stocks from 09:30 and Afternoon Index till 13:35):
-    Morning: 09:30 AM to 10:45 AM IST (570 to 645 mins)
-    Afternoon: 01:15 PM to 01:35 PM IST (795 to 815 mins, skips post-13:35 theta/chop decay)
+    Overall Fresh Signal Entry Window (Index or Stock fresh window):
+    Morning: 09:42 AM to 10:45 AM IST (582 to 645 mins)
+    Afternoon: 01:15 PM to 01:45 PM IST (795 to 825 mins; Indices lock at 13:35 inside index check)
     """
-    tot_m = ist_dt.hour * 60 + ist_dt.minute
-    is_m_fresh = (570 <= tot_m <= 645)
-    is_a_fresh = (795 <= tot_m <= 815)
-    return is_m_fresh or is_a_fresh
+    return is_in_index_fresh_signal_window(ist_dt) or is_in_stock_fresh_signal_window(ist_dt)
 
 
 def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
@@ -118,12 +115,11 @@ def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
 def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
     Institutional Stock Pre-Breakout Fresh Signal Window:
-    Morning Prime Only: 09:42 AM to 10:35 AM IST (582 to 635 mins).
-    Skips opening 27m opening-range noise (09:15-09:41) and afternoon stock chop;
-    Afternoon slab (13:15-13:35) is reserved strictly for Index confluence.
+    Morning Prime: 09:42 AM to 10:35 AM IST (582 to 635 mins).
+    Afternoon Prime: 01:15 PM to 01:45 PM IST (795 to 825 mins, anchored on 12:30 base + 13:15 vwap_aft).
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (582 <= tot_m <= 635)
+    return (582 <= tot_m <= 635) or (795 <= tot_m <= 825)
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:

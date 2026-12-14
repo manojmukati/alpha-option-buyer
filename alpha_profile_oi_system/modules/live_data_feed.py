@@ -517,11 +517,11 @@ def _batch_yf_download(yf_tickers: List[str], period: str, interval: str, chunk_
     return out
 
 
-def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[str, float], Dict[str, float]]:
+def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float], Dict[str, float]]:
     """
-    Computes REAL intraday last-15m Cash Turnover (sum(Close * Volume) over recent 15m 1m bars)
-    and intraday % move across F&O stocks via chunked resilient batch download (Zero Akamai risk).
-    Returns (turnover_15m_map, intraday_pct_map).
+    Computes REAL intraday last-15m Cash Turnover, intraday % move, intraday high-low range %,
+    and recent 15m volume expansion ratio across F&O stocks via chunked batch download (Zero Akamai risk).
+    Returns (turnover_15m_map, intraday_pct_map, intraday_range_map, intraday_rvol_map).
     """
     yf_to_sym = {}
     for s in all_raw_symbols:
@@ -530,10 +530,12 @@ def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[
             continue
         yf_to_sym[f"{su}.NS"] = su
     if not yf_to_sym:
-        return {}, {}
+        return {}, {}, {}, {}
 
     t15_map: Dict[str, float] = {}
     pct_map: Dict[str, float] = {}
+    rng_map: Dict[str, float] = {}
+    rv_map: Dict[str, float] = {}
     try:
         batch_map = _batch_yf_download(list(yf_to_sym.keys()), period='1d', interval='1m', chunk_size=55)
         for yf_t, clean_sym in yf_to_sym.items():
@@ -547,11 +549,21 @@ def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[
             t15_val = float((c_s.tail(15) * v_s.tail(15)).sum())
             if not np.isnan(t15_val) and t15_val > 0.0:
                 t15_map[clean_sym] = t15_val
-            prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
             o_s = sub['Open'].dropna() if 'Open' in sub.columns else c_s
-            ref_p = prev_c_bulk if prev_c_bulk > 0.0 else (float(o_s.iloc[0]) if not o_s.empty else 0.0)
+            op0 = float(o_s.iloc[0]) if not o_s.empty else float(c_s.iloc[0])
+            prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
+            ref_p = prev_c_bulk if prev_c_bulk > 0.0 else op0
             if ref_p > 0.0:
                 pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - ref_p) / ref_p) * 100.0, 2)
+            if op0 > 0.0 and 'High' in sub.columns and 'Low' in sub.columns:
+                hi_v = float(sub['High'].reindex(c_s.index).max())
+                lo_v = float(sub['Low'].reindex(c_s.index).min())
+                rng_map[clean_sym] = round(((hi_v - lo_v) / op0) * 100.0, 2)
+            if len(v_s) >= 30:
+                base_m_vol = float(v_s.iloc[:-15].mean())
+                cur_m_vol = float(v_s.tail(15).mean())
+                if base_m_vol > 0.0:
+                    rv_map[clean_sym] = round(cur_m_vol / base_m_vol, 2)
 
         # Preserve bulk-turnover visibility for any active liquid stock skipped by transient 1m glitches
         if _BULK_CACHE and len(t15_map) < len(yf_to_sym):
@@ -565,6 +577,12 @@ def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[
                         pct_map[clean_sym] = float(b_q['pct_change'])
     except Exception as e:
         logger.warning(f"[INTRADAY 15M TURNOVER WARNING]: {e}")
+    return t15_map, pct_map, rng_map, rv_map
+
+
+def fetch_batch_intraday_15m_turnover(all_raw_symbols: List[str]) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Backward-compatible 2-tuple wrapper returning (turnover_15m_map, intraday_pct_map)."""
+    t15_map, pct_map, _, _ = fetch_batch_intraday_15m_metrics(all_raw_symbols)
     return t15_map, pct_map
 
 
