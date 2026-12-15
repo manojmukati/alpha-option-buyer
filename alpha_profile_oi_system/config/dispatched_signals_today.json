@@ -11,7 +11,19 @@
     ],
     "dispatched_2026-12-15_morning_NIFTY": 1797308718.8607364,
     "dispatched_2026-12-15_morning_NIFTY_contract": "NIFTY26DEC25850PE",
-    "NIFTY": 1797308718.8607392,
-    "NIFTY_contract": "NIFTY26DEC25850PE"
+    "NIFTY": 1797320792.278268,
+    "NIFTY_contract": "NIFTY26DEC26000CE",
+    "dispatched_2026-12-15_afternoon_NIFTY": 1797320792.278265,
+    "dispatched_2026-12-15_afternoon_NIFTY_contract": "NIFTY26DEC26000CE",
+    "slab_indices_2026-12-15_afternoon": [
+      "NIFTY"
+    ],
+    "dispatched_2026-12-15_afternoon_BHARATFORG": 1797322018.152616,
+    "dispatched_2026-12-15_afternoon_BHARATFORG_contract": "BHARATFORG26DEC1980CE",
+    "BHARATFORG": 1797322018.152622,
+    "BHARATFORG_contract": "BHARATFORG26DEC1980CE",
+    "slab_stocks_2026-12-15_afternoon": [
+      "BHARATFORG"
+    ]
   }
 }
