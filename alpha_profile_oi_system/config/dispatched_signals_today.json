@@ -1,21 +1,17 @@
 {
-  "date": "2026-12-14",
+  "date": "2026-12-15",
   "dispatched": {
-    "dispatched_2026-12-14_morning_SBIN": 1797222288.3416996,
-    "dispatched_2026-12-14_morning_SBIN_contract": "SBIN26DEC1130PE",
-    "SBIN": 1797222288.341701,
-    "SBIN_contract": "SBIN26DEC1130PE",
-    "slab_stocks_2026-12-14_morning": [
-      "SBIN"
+    "dispatched_2026-12-15_morning_BANKNIFTY": 1797308532.8287227,
+    "dispatched_2026-12-15_morning_BANKNIFTY_contract": "BANKNIFTY26DEC64500PE",
+    "BANKNIFTY": 1797308532.828725,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC64500PE",
+    "slab_indices_2026-12-15_morning": [
+      "BANKNIFTY",
+      "NIFTY"
     ],
-    "dispatched_2026-12-14_morning_BANKNIFTY": 1797222843.1610417,
-    "dispatched_2026-12-14_morning_BANKNIFTY_contract": "BANKNIFTY26DEC64300PE",
-    "BANKNIFTY": 1797222843.1610441,
-    "BANKNIFTY_contract": "BANKNIFTY26DEC64300PE",
-    "slab_indices_2026-12-14_morning": [
-      "BANKNIFTY"
-    ]
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:36:18 PM IST"
+    "dispatched_2026-12-15_morning_NIFTY": 1797308718.8607364,
+    "dispatched_2026-12-15_morning_NIFTY_contract": "NIFTY26DEC25850PE",
+    "NIFTY": 1797308718.8607392,
+    "NIFTY_contract": "NIFTY26DEC25850PE"
+  }
 }
