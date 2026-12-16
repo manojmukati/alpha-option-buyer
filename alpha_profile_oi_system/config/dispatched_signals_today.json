@@ -25,5 +25,7 @@
     "dispatched_2026-12-16_morning_LTM_contract": "LTM26DEC4300PE",
     "LTM": 1797395504.2675729,
     "LTM_contract": "LTM26DEC4300PE"
-  }
+  },
+  "eod_journal_dispatched": true,
+  "eod_dispatched_time": "03:35:47 PM IST"
 }
