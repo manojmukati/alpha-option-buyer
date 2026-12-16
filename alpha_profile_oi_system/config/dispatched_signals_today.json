@@ -1,31 +1,29 @@
 {
-  "date": "2026-12-15",
+  "date": "2026-12-16",
   "dispatched": {
-    "dispatched_2026-12-15_morning_BANKNIFTY": 1797308532.8287227,
-    "dispatched_2026-12-15_morning_BANKNIFTY_contract": "BANKNIFTY26DEC64500PE",
-    "BANKNIFTY": 1797308532.828725,
-    "BANKNIFTY_contract": "BANKNIFTY26DEC64500PE",
-    "slab_indices_2026-12-15_morning": [
+    "dispatched_2026-12-16_morning_BANKNIFTY": 1797394604.0106273,
+    "dispatched_2026-12-16_morning_BANKNIFTY_contract": "BANKNIFTY26DEC63400PE",
+    "BANKNIFTY": 1797394604.010629,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC63400PE",
+    "slab_indices_2026-12-16_morning": [
       "BANKNIFTY",
       "NIFTY"
     ],
-    "dispatched_2026-12-15_morning_NIFTY": 1797308718.8607364,
-    "dispatched_2026-12-15_morning_NIFTY_contract": "NIFTY26DEC25850PE",
-    "NIFTY": 1797320792.278268,
-    "NIFTY_contract": "NIFTY26DEC26000CE",
-    "dispatched_2026-12-15_afternoon_NIFTY": 1797320792.278265,
-    "dispatched_2026-12-15_afternoon_NIFTY_contract": "NIFTY26DEC26000CE",
-    "slab_indices_2026-12-15_afternoon": [
-      "NIFTY"
+    "dispatched_2026-12-16_morning_NIFTY": 1797394605.6513789,
+    "dispatched_2026-12-16_morning_NIFTY_contract": "NIFTY26DEC25750PE",
+    "NIFTY": 1797394605.6513817,
+    "NIFTY_contract": "NIFTY26DEC25750PE",
+    "dispatched_2026-12-16_morning_TCS": 1797394607.0552478,
+    "dispatched_2026-12-16_morning_TCS_contract": "TCS26DEC2580PE",
+    "TCS": 1797394607.0552511,
+    "TCS_contract": "TCS26DEC2580PE",
+    "slab_stocks_2026-12-16_morning": [
+      "TCS",
+      "LTM"
     ],
-    "dispatched_2026-12-15_afternoon_BHARATFORG": 1797322018.152616,
-    "dispatched_2026-12-15_afternoon_BHARATFORG_contract": "BHARATFORG26DEC1980CE",
-    "BHARATFORG": 1797322018.152622,
-    "BHARATFORG_contract": "BHARATFORG26DEC1980CE",
-    "slab_stocks_2026-12-15_afternoon": [
-      "BHARATFORG"
-    ]
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:36:24 PM IST"
+    "dispatched_2026-12-16_morning_LTM": 1797395504.2675705,
+    "dispatched_2026-12-16_morning_LTM_contract": "LTM26DEC4300PE",
+    "LTM": 1797395504.2675729,
+    "LTM_contract": "LTM26DEC4300PE"
+  }
 }
