@@ -104,22 +104,22 @@ def is_in_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
 
 def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Golden High-Accuracy Index Window (75.6% Win-Rate verified on 191-Day Index):
-    Morning: 09:45 AM to 10:45 AM IST (585 to 645 mins, skips 09:30-09:45 opening whipsaw chop)
+    Golden High-Accuracy Index Window (skips 09:42-09:47 opening flush trap):
+    Morning: 09:48 AM to 10:45 AM IST (588 to 645 mins)
     Afternoon: 01:15 PM to 01:35 PM IST (795 to 815 mins, skips post-13:35 theta/chop decay)
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (585 <= tot_m <= 645) or (795 <= tot_m <= 815)
+    return (588 <= tot_m <= 645) or (795 <= tot_m <= 815)
 
 
 def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Institutional Stock Pre-Breakout Fresh Signal Window:
-    Morning Prime: 09:42 AM to 10:35 AM IST (582 to 635 mins).
+    Institutional Stock Pre-Breakout Fresh Signal Window (skips 09:42-09:47 opening flush trap):
+    Morning Prime: 09:48 AM to 10:35 AM IST (588 to 635 mins).
     Afternoon Prime: 01:15 PM to 01:45 PM IST (795 to 825 mins, anchored on 12:30 base + 13:15 vwap_aft).
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (582 <= tot_m <= 635) or (795 <= tot_m <= 825)
+    return (588 <= tot_m <= 635) or (795 <= tot_m <= 825)
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
@@ -599,6 +599,15 @@ class ActiveOptionTrade:
         elif (self.is_idx and ((645 <= tot_m < 650) or (850 <= tot_m < 855))) or (tot_m >= 910):
             if cur_gain >= (self.spot_entry * 0.0055):
                 self.breakeven_armed = True
+
+        # Conditional Momentum Time-Stop (prevents dead stagnant options bleeding theta all day)
+        stall_bars_req = 6 if self.is_idx else 9
+        if (self.step >= stall_bars_req) and (not self.t1_hit) and (not self.breakeven_armed) and (cur_gain <= self.spot_sl * 0.10):
+            self.spot_exit = b_close
+            self.exit_reason = "MOMENTUM_STALL_TIMEOUT_EXIT"
+            self.exit_time = ts
+            self.is_closed = True
+            return
 
         if fav_move > self.max_fav_pts:
             self.max_fav_pts = fav_move
@@ -1343,15 +1352,32 @@ class AlphaInstitutionalSwappedScreener:
                         # Delta-based loss mark when option quote bid is unavailable (tagged explicitly)
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
                         exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
-                # 4. End-of-Slab Handling: Hold active non-SL stocks past 10:50/14:15 toward 15:15 EOD; close Index/EOD cleanly
+                # 4. Conditional Momentum Stall Time-Stop (Indices >= 30m / Stocks >= 45m post-buffer when flat/stalled <= +0.10R)
+                elif (
+                    (entry_elapsed_mins >= (30 if is_index_trade else 45))
+                    and (not was_be_armed_prior)
+                    and (not was_profit_locked_prior)
+                    and (spot_entry > 0 and cur_spot > 0)
+                    and (spot_pct_gain <= 0.10 * spot_1r_pct)
+                ):
+                    exit_reason = 'MOMENTUM_STALL_TIMEOUT_EXIT'
+                    if quote_valid and cur_bid > 0.0:
+                        exit_price = cur_bid
+                    elif quote and float(quote.get('ltp', 0.0) or 0.0) > 0.0:
+                        exit_price = float(quote.get('ltp'))
+                    else:
+                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
+                        exit_reason = 'MOMENTUM_STALL_TIMEOUT_EXIT (EST_DELTA_NO_BID_QUOTE)'
+                # 5. End-of-Slab Clean Exit: hold morning profitable runners only up to 14:15 (845m), NEVER past 15:30 close!
                 if (not exit_reason) and force_slab_close:
                     is_active_stock_hold = (
                         (not is_index_trade)
-                        and (now_m < 912)
+                        and (now_m < 845)
                         and (not is_spot_sl_hit)
+                        and (was_be_armed_prior or was_profit_locked_prior or (spot_entry > 0 and cur_spot > 0 and spot_pct_gain >= 0.40 * spot_1r_pct))
                     )
                     if is_active_stock_hold:
-                        print(f"[SLAB HOLD STOCK -> 15:15 EOD]: {contract} {spot_pct_gain*100:+.2f}% spot held cleanly past slab boundary (SL active).")
+                        print(f"[SLAB HOLD WINNING STOCK -> 14:15]: {contract} {spot_pct_gain*100:+.2f}% spot held cleanly past morning slab (SL/profit active).")
                     else:
                         exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
                         if quote_valid and cur_bid > 0.0:

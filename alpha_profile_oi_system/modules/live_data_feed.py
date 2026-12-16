@@ -162,6 +162,34 @@ def _acquire_nse_request_slot(timeout: float = 120.0) -> bool:
 
             time.sleep(min(req_sleep, 2.0))
 
+def _select_non_zero_dte_expiry(expiry_dates: List[str]) -> Optional[str]:
+    """Selects the nearest expiry with >= 1 calendar day to expiry to avoid 0-DTE theta crush."""
+    if not expiry_dates:
+        return None
+    ist_today_d = get_ist_time().date()
+    for exp_cand in expiry_dates:
+        try:
+            edt = datetime.datetime.strptime(str(exp_cand).strip(), '%d-%b-%Y').date()
+            if (edt - ist_today_d).days >= 1:
+                return exp_cand
+        except Exception:
+            continue
+    return expiry_dates[0]
+
+
+def _compute_index_option_sl_pts(sym_clean: str, entry_p: float, spot_opt_sl: float) -> float:
+    """Computes proportionally scaled index option 1R SL points across NIFTY/BANKNIFTY/FINNIFTY/MIDCPNIFTY."""
+    spec = (
+        (22.0, 68.0, 0.14 if entry_p >= 350.0 else 0.16, 0.14) if 'BANK' in sym_clean else
+        (14.0, 42.0, 0.15, 0.16) if 'FIN' in sym_clean else
+        (10.0, 30.0, 0.15, 0.16) if 'MIDCP' in sym_clean else
+        (14.0, 42.0, 0.15, 0.16)
+    )
+    max_floor, cap_pts, max_pct, floor_pct = spec
+    scaled_floor = min(max_floor, round(entry_p * floor_pct, 2))
+    return round(max(scaled_floor, min(cap_pts, min(entry_p * max_pct, spot_opt_sl))), 2)
+
+
 def get_ist_time() -> datetime.datetime:
     """Returns current datetime in Asia/Kolkata timezone."""
     utc_now = datetime.datetime.now(datetime.timezone.utc)
@@ -862,10 +890,14 @@ class LiveMarketDataFeed:
                     sub.index = sub.index.tz_convert('Asia/Kolkata')
                 else:
                     sub.index = sub.index.tz_localize(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
-                r_1 = np.maximum(0.01, sub['high'] - sub['low'])
-                clv_1 = np.clip((2.0 * sub['close'] - sub['high'] - sub['low']) / r_1, -1.0, 1.0)
-                sub['turn'] = sub['close'] * sub['volume']
-                sub['delta'] = clv_1 * sub['turn']
+                c_1 = sub['close'].astype(float)
+                o_1 = sub['open'].astype(float)
+                prev_c1 = c_1.groupby(sub.index.date).shift(1).fillna(o_1)
+                r_1 = np.maximum(0.01, sub['high'].astype(float) - sub['low'].astype(float))
+                clv_1 = np.clip((2.0 * c_1 - sub['high'].astype(float) - sub['low'].astype(float)) / r_1, -1.0, 1.0)
+                step_1 = np.where(c_1 > prev_c1, 1.0, np.where(c_1 < prev_c1, -1.0, np.where(c_1 > o_1, 0.5, np.where(c_1 < o_1, -0.5, 0.0))))
+                sub['turn'] = c_1 * sub['volume'].astype(float)
+                sub['delta'] = (0.75 * step_1 + 0.25 * clv_1) * sub['turn']
                 day_res = []
                 for _, s_day in sub.groupby(sub.index.date):
                     day_res.append(s_day[['volume', 'delta', 'turn']].resample('3min', label='left', closed='left').sum())
@@ -894,9 +926,14 @@ class LiveMarketDataFeed:
             else:
                 df_1m.index = df_1m.index.tz_localize(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
 
-            rng_1m = np.maximum(0.01, df_1m['high'] - df_1m['low'])
-            clv_1m = (2.0 * df_1m['close'] - (df_1m['high'] + df_1m['low'])) / rng_1m
-            df_1m['delta'] = (rng_1m * clv_1m) if is_spot_index else (df_1m['volume'] * clv_1m)
+            c_1m = df_1m['close'].astype(float)
+            o_1m = df_1m['open'].astype(float)
+            prev_c1m = c_1m.groupby(df_1m.index.date).shift(1).fillna(o_1m)
+            rng_1m = np.maximum(0.01, df_1m['high'].astype(float) - df_1m['low'].astype(float))
+            clv_1m = np.clip((2.0 * c_1m - (df_1m['high'].astype(float) + df_1m['low'].astype(float))) / rng_1m, -1.0, 1.0)
+            step_1m = np.where(c_1m > prev_c1m, 1.0, np.where(c_1m < prev_c1m, -1.0, np.where(c_1m > o_1m, 0.5, np.where(c_1m < o_1m, -0.5, 0.0))))
+            flow_1m = clv_1m if is_spot_index else (0.75 * step_1m + 0.25 * clv_1m)
+            df_1m['delta'] = (rng_1m * clv_1m) if is_spot_index else (df_1m['volume'].astype(float) * flow_1m)
 
             resampled_days = []
             for _, s_df in df_1m.groupby(df_1m.index.date):
@@ -955,7 +992,10 @@ class LiveMarketDataFeed:
                 else:
                     df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
             else:
-                df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
+                if ('delta' in df_today.columns) and float(df_today['volume'].astype(float).sum()) > 0.0:
+                    df_today['bvc_est_delta'] = df_today['delta'].astype(float).round(2)
+                else:
+                    df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
@@ -1224,13 +1264,12 @@ class LiveMarketDataFeed:
                     if not is_idx:
                         self._shared_equity_expiries = expiry_dates
 
-            if expiry_dates:
-                active_expiry = expiry_dates[0]
+            active_expiry = _select_non_zero_dte_expiry(expiry_dates)
 
             if not active_expiry:
                 return None
 
-            # 2. Fetch Option Chain Data for the active expiry
+            # 2. Fetch Option Chain Data for the active expiry (>=1 DTE, avoids 0-DTE theta crush)
             data_url = NSE_OC_DATA_URL.format(type=type_str, symbol=sym_clean, expiry=active_expiry)
             chain_resp = _safe_nse_fetch(data_url, origin_url=NSE_OC_PAGE_URL)
 
@@ -1240,6 +1279,7 @@ class LiveMarketDataFeed:
                     package = {
                         'records': {
                             'expiryDates': expiry_dates,
+                            'selected_expiry': active_expiry,
                             'data': raw_data,
                             'strikePrices': chain_resp.get('strikePrices') or chain_resp.get('records', {}).get('strikePrices', []),
                             'timestamp': chain_resp.get('timestamp') or chain_resp.get('records', {}).get('timestamp', '')
@@ -1299,7 +1339,7 @@ class LiveMarketDataFeed:
             expiry_dates = records.get('expiryDates', [])
             chain_items = records.get('data', [])
             if expiry_dates and chain_items:
-                active_expiry = expiry_dates[0]
+                active_expiry = records.get('selected_expiry') or _select_non_zero_dte_expiry(expiry_dates)
                 for item in chain_items:
                     item_exp = item.get('expiryDate') or item.get('expiryDates')
                     if item_exp and item_exp != active_expiry:
@@ -1760,6 +1800,12 @@ class LiveMarketDataFeed:
                 'is_liquid': False,
                 'rejected_reason': f'CHEAP_MICRO_OPTION_REJECTED_LT_12 (LTP Rs {ltp:.2f}, Ask Rs {ask:.2f})'
             }
+        if is_index and ((('BANK' in sym_clean) and (ask < 150.0 or ltp < 140.0)) or (('BANK' not in sym_clean) and (ask < 45.0 or ltp < 42.0))):
+            return {
+                'is_live_chain_verified': False,
+                'is_liquid': False,
+                'rejected_reason': f'CHEAP_LOW_DTE_INDEX_OPTION_REJECTED (LTP Rs {ltp:.2f}, Ask Rs {ask:.2f})'
+            }
 
         # Tight Order Book Spread Gate (max 5.0% spread so wide-spread contracts are blocked before entry)
         spread_abs = round(ask - bid, 2)
@@ -1802,14 +1848,7 @@ class LiveMarketDataFeed:
             # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.22% Nifty/Fin/Midcp, 0.24% BankNifty spot 1R)
             idx_sl_pct = 0.0024 if 'BANK' in sym_clean else 0.0022
             spot_opt_sl = round(0.50 * idx_sl_pct * ref_spot, 2)
-            if 'BANK' in sym_clean:
-                sl_pts = round(max(22.0, min(68.0, min(entry_p * 0.14, spot_opt_sl) if entry_p >= 350.0 else min(entry_p * 0.16, spot_opt_sl))), 2)
-            elif 'FIN' in sym_clean:
-                sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
-            elif 'MIDCP' in sym_clean:
-                sl_pts = round(max(10.0, min(30.0, min(entry_p * 0.15, spot_opt_sl))), 2)
-            else:
-                sl_pts = round(max(14.0, min(42.0, min(entry_p * 0.15, spot_opt_sl))), 2)
+            sl_pts = _compute_index_option_sl_pts(sym_clean, entry_p, spot_opt_sl)
         else:
             # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.65% spot 1R -> 2R T1 = +1.30%, 4R T2 = +2.60%)
             spot_sl_pct = 0.0065
