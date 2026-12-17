@@ -24,6 +24,13 @@
     "dispatched_2026-12-17_morning_ICICIBANK": 1797482965.6562226,
     "dispatched_2026-12-17_morning_ICICIBANK_contract": "ICICIBANK26DEC1650CE",
     "ICICIBANK": 1797482965.6562245,
-    "ICICIBANK_contract": "ICICIBANK26DEC1650CE"
+    "ICICIBANK_contract": "ICICIBANK26DEC1650CE",
+    "dispatched_2026-12-17_afternoon_BSE": 1797495377.9415226,
+    "dispatched_2026-12-17_afternoon_BSE_contract": "BSE26DEC3950PE",
+    "BSE": 1797495377.9415245,
+    "BSE_contract": "BSE26DEC3950PE",
+    "slab_stocks_2026-12-17_afternoon": [
+      "BSE"
+    ]
   }
 }
