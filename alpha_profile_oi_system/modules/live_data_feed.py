@@ -180,10 +180,10 @@ def _select_non_zero_dte_expiry(expiry_dates: List[str]) -> Optional[str]:
 def _compute_index_option_sl_pts(sym_clean: str, entry_p: float, spot_opt_sl: float) -> float:
     """Computes proportionally scaled index option 1R SL points across NIFTY/BANKNIFTY/FINNIFTY/MIDCPNIFTY."""
     spec = (
-        (22.0, 68.0, 0.14 if entry_p >= 350.0 else 0.16, 0.14) if 'BANK' in sym_clean else
-        (14.0, 42.0, 0.15, 0.16) if 'FIN' in sym_clean else
-        (10.0, 30.0, 0.15, 0.16) if 'MIDCP' in sym_clean else
-        (14.0, 42.0, 0.15, 0.16)
+        (16.0, 56.0, 0.14 if entry_p >= 350.0 else 0.16, 0.13) if 'BANK' in sym_clean else
+        (10.0, 34.0, 0.15, 0.14) if 'FIN' in sym_clean else
+        (8.0, 26.0, 0.15, 0.14) if 'MIDCP' in sym_clean else
+        (10.0, 34.0, 0.15, 0.14)
     )
     max_floor, cap_pts, max_pct, floor_pct = spec
     scaled_floor = min(max_floor, round(entry_p * floor_pct, 2))
@@ -1470,7 +1470,7 @@ class LiveMarketDataFeed:
         if direction.upper() == 'CALL':
             tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0) for s in upper_4)
 
-            # Check 1 (OI Gate): Runway-Scoped Call Resistance Wall (+1 to +4 inside target runway)
+            # Check 1 (Pre-Breakout OI Gate): Block ONLY on hostile active writer buildup overwhelming opposite support (never block quiet static resistance before breakout!)
             call_wall_detected = False
             wall_strike_hit = None
             for s in wall_upper:
@@ -1479,19 +1479,21 @@ class LiveMarketDataFeed:
                 s_ce_chg = strike_data[s]['ce_chg_oi']
                 s_pe_chg = strike_data[s]['pe_chg_oi']
                 s_ce_vol = strike_data[s].get('ce_vol', 0)
-                
-                is_massive_static_wall = (
-                    (s_ce >= norm_static_ce or s_ce >= static_wall_oi_shares)
-                    and (s_ce > 1.50 * max(50.0, s_pe))
-                    and (s_ce_chg > -0.05 * s_ce)
-                    and (s_ce_vol < 2.0 * s_ce)
-                )
+
                 is_active_building_wall = (
                     s_ce_chg > 0
                     and (s_ce >= min_wall_oi or s_ce >= min_wall_oi_shares)
-                    and (s_ce > 1.35 * max(50.0, s_pe))
-                    and (s_ce_chg > 1.2 * max(10.0, s_pe_chg))
-                    and (s_ce_vol < 2.5 * s_ce)
+                    and (s_ce > 1.45 * max(50.0, s_pe))
+                    and (s_ce_chg > 1.40 * max(10.0, s_pe_chg))
+                    and (s_ce_vol < 1.8 * max(1.0, s_ce))
+                    and (tot_lower_pe_chg <= max(50.0 if not is_index else 500.0, tot_upper_ce_chg))
+                )
+                is_massive_static_wall = (
+                    (s_ce >= norm_static_ce or s_ce >= static_wall_oi_shares)
+                    and (s_ce > 2.00 * max(50.0, s_pe))
+                    and (s_ce_chg >= 0.0)
+                    and (s_ce_vol < 1.2 * max(1.0, s_ce))
+                    and (tot_lower_pe_chg <= max(50.0 if not is_index else 500.0, s_ce_chg))
                 )
                 if is_active_building_wall or is_massive_static_wall:
                     call_wall_detected = True
@@ -1574,7 +1576,11 @@ class LiveMarketDataFeed:
             if atm_ce_vol < min_vol_floor and not is_gamma_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
 
-            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call or has_support):
+            is_early_prebreakout_call = (
+                (tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)) > max(50.0 if not is_index else 500.0, net_call_oi_chg)
+                and (atm_ce_vol >= min_vol_floor)
+            )
+            if not (has_unwind or is_monthly_trend_call or is_stock_buying_squeeze_call or has_support or is_early_prebreakout_call):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL')
@@ -1616,7 +1622,7 @@ class LiveMarketDataFeed:
         else:  # PUT
             tot_lower_pe_vol = sum(strike_data[s].get('pe_vol', 0) for s in lower_4)
 
-            # Check 1 (OI Gate): Runway-Scoped Put Support Wall (-4 to -1 inside target runway)
+            # Check 1 (Pre-Breakout OI Gate): Block ONLY on hostile active support buildup overwhelming call ceiling
             put_wall_detected = False
             wall_strike_hit = None
             for s in wall_lower:
@@ -1625,19 +1631,21 @@ class LiveMarketDataFeed:
                 s_pe_chg = strike_data[s]['pe_chg_oi']
                 s_ce_chg = strike_data[s]['ce_chg_oi']
                 s_pe_vol = strike_data[s].get('pe_vol', 0)
-                
-                is_massive_static_wall = (
-                    (s_pe >= norm_static_pe or s_pe >= static_wall_oi_shares)
-                    and (s_pe > 1.50 * max(50.0, s_ce))
-                    and (s_pe_chg > -0.05 * s_pe)
-                    and (s_pe_vol < 2.0 * s_pe)
-                )
+
                 is_active_building_wall = (
                     s_pe_chg > 0
                     and (s_pe >= min_wall_oi or s_pe >= min_wall_oi_shares)
-                    and (s_pe > 1.35 * max(50.0, s_ce))
-                    and (s_pe_chg > 1.2 * max(10.0, s_ce_chg))
-                    and (s_pe_vol < 2.5 * s_pe)
+                    and (s_pe > 1.45 * max(50.0, s_ce))
+                    and (s_pe_chg > 1.40 * max(10.0, s_ce_chg))
+                    and (s_pe_vol < 1.8 * max(1.0, s_pe))
+                    and (tot_upper_ce_chg <= max(50.0 if not is_index else 500.0, tot_lower_pe_chg))
+                )
+                is_massive_static_wall = (
+                    (s_pe >= norm_static_pe or s_pe >= static_wall_oi_shares)
+                    and (s_pe > 2.00 * max(50.0, s_ce))
+                    and (s_pe_chg >= 0.0)
+                    and (s_pe_vol < 1.2 * max(1.0, s_pe))
+                    and (tot_upper_ce_chg <= max(50.0 if not is_index else 500.0, s_pe_chg))
                 )
                 if is_active_building_wall or is_massive_static_wall:
                     put_wall_detected = True
@@ -1720,7 +1728,11 @@ class LiveMarketDataFeed:
             if atm_pe_vol < min_vol_floor and not is_panic_squeeze:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
 
-            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put or has_resistance):
+            is_early_prebreakout_put = (
+                (tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)) > max(50.0 if not is_index else 500.0, net_put_oi_chg)
+                and (atm_pe_vol >= min_vol_floor)
+            )
+            if not (has_unwind or is_monthly_trend_put or is_stock_buying_squeeze_put or has_resistance or is_early_prebreakout_put):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
 
             ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT')
@@ -1845,15 +1857,15 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.22% Nifty/Fin/Midcp, 0.24% BankNifty spot 1R)
-            idx_sl_pct = 0.0024 if 'BANK' in sym_clean else 0.0022
+            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.16% Nifty/Fin/Midcp, 0.18% BankNifty spot 1R)
+            idx_sl_pct = 0.0018 if 'BANK' in sym_clean else 0.0016
             spot_opt_sl = round(0.50 * idx_sl_pct * ref_spot, 2)
             sl_pts = _compute_index_option_sl_pts(sym_clean, entry_p, spot_opt_sl)
         else:
-            # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.65% spot 1R -> 2R T1 = +1.30%, 4R T2 = +2.60%)
-            spot_sl_pct = 0.0065
+            # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.85% spot 1R -> 2R T1 = +1.70%, 4R T2 = +3.40%)
+            spot_sl_pct = 0.0085
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
-            sl_pts = round(max(max(1.5, 0.09 * entry_p), min(max(3.0, 0.16 * entry_p), raw_opt_sl)), 2)
+            sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
 
         # Half-Spread Risk Budget Equalization: true executable 1R risk = (ask - opt_sl); strict 1:2 (T1) & 1:4 (T2)
         eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)
