@@ -1,31 +1,29 @@
 {
-  "date": "2026-12-16",
+  "date": "2026-12-17",
   "dispatched": {
-    "dispatched_2026-12-16_morning_BANKNIFTY": 1797394604.0106273,
-    "dispatched_2026-12-16_morning_BANKNIFTY_contract": "BANKNIFTY26DEC63400PE",
-    "BANKNIFTY": 1797394604.010629,
-    "BANKNIFTY_contract": "BANKNIFTY26DEC63400PE",
-    "slab_indices_2026-12-16_morning": [
-      "BANKNIFTY",
-      "NIFTY"
+    "dispatched_2026-12-17_morning_BAJAJ-AUTO": 1797481315.1766582,
+    "dispatched_2026-12-17_morning_BAJAJ-AUTO_contract": "BAJAJ-AUTO26DEC10300PE",
+    "BAJAJ-AUTO": 1797481315.1766598,
+    "BAJAJ-AUTO_contract": "BAJAJ-AUTO26DEC10300PE",
+    "slab_stocks_2026-12-17_morning": [
+      "BAJAJ-AUTO",
+      "ICICIBANK"
     ],
-    "dispatched_2026-12-16_morning_NIFTY": 1797394605.6513789,
-    "dispatched_2026-12-16_morning_NIFTY_contract": "NIFTY26DEC25750PE",
-    "NIFTY": 1797394605.6513817,
-    "NIFTY_contract": "NIFTY26DEC25750PE",
-    "dispatched_2026-12-16_morning_TCS": 1797394607.0552478,
-    "dispatched_2026-12-16_morning_TCS_contract": "TCS26DEC2580PE",
-    "TCS": 1797394607.0552511,
-    "TCS_contract": "TCS26DEC2580PE",
-    "slab_stocks_2026-12-16_morning": [
-      "TCS",
-      "LTM"
+    "dispatched_2026-12-17_morning_NIFTY": 1797481714.1692336,
+    "dispatched_2026-12-17_morning_NIFTY_contract": "NIFTY26DEC25500PE",
+    "NIFTY": 1797481714.1692357,
+    "NIFTY_contract": "NIFTY26DEC25500PE",
+    "slab_indices_2026-12-17_morning": [
+      "NIFTY",
+      "BANKNIFTY"
     ],
-    "dispatched_2026-12-16_morning_LTM": 1797395504.2675705,
-    "dispatched_2026-12-16_morning_LTM_contract": "LTM26DEC4300PE",
-    "LTM": 1797395504.2675729,
-    "LTM_contract": "LTM26DEC4300PE"
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:47 PM IST"
+    "dispatched_2026-12-17_morning_BANKNIFTY": 1797482075.0348454,
+    "dispatched_2026-12-17_morning_BANKNIFTY_contract": "BANKNIFTY26DEC63400CE",
+    "BANKNIFTY": 1797482075.0348485,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC63400CE",
+    "dispatched_2026-12-17_morning_ICICIBANK": 1797482965.6562226,
+    "dispatched_2026-12-17_morning_ICICIBANK_contract": "ICICIBANK26DEC1650CE",
+    "ICICIBANK": 1797482965.6562245,
+    "ICICIBANK_contract": "ICICIBANK26DEC1650CE"
+  }
 }
