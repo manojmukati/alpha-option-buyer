@@ -592,6 +592,11 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
                 cur_m_vol = float(v_s.tail(15).mean())
                 if base_m_vol > 0.0:
                     rv_map[clean_sym] = round(cur_m_vol / base_m_vol, 2)
+            elif len(v_s) >= 12:
+                base_m_vol = float(v_s.iloc[:-6].mean())
+                cur_m_vol = float(v_s.tail(6).mean())
+                if base_m_vol > 0.0:
+                    rv_map[clean_sym] = round(cur_m_vol / base_m_vol, 2)
 
         # Preserve bulk-turnover visibility for any active liquid stock skipped by transient 1m glitches
         if _BULK_CACHE and len(t15_map) < len(yf_to_sym):
@@ -1067,6 +1072,14 @@ class LiveMarketDataFeed:
                 df_today.attrs['pd_poc'] = pd_poc
                 df_today.attrs['pd_vah'] = pd_vah
                 df_today.attrs['pd_val'] = pd_val
+                adr_list = []
+                for p_dt in prior_dates[-3:]:
+                    p_df = prior_days_df[prior_days_df.index.date == p_dt]
+                    if len(p_df) >= 5:
+                        p_op = float(p_df['open'].iloc[0])
+                        if p_op > 0.0:
+                            adr_list.append(((float(p_df['high'].max()) - float(p_df['low'].min())) / p_op) * 100.0)
+                df_today.attrs['adr_pct'] = round(float(np.median(adr_list)), 2) if adr_list else None
             else:
                 df_today.attrs['pdh'] = None
                 df_today.attrs['pdl'] = None
@@ -1075,6 +1088,7 @@ class LiveMarketDataFeed:
                 df_today.attrs['pd_poc'] = None
                 df_today.attrs['pd_vah'] = None
                 df_today.attrs['pd_val'] = None
+                df_today.attrs['adr_pct'] = None
 
             return df_today
         except Exception:
@@ -1387,8 +1401,8 @@ class LiveMarketDataFeed:
         # 2B. Eval-Close vs Live NSE Spot Drift Guard (prevents entering extended/diverged spot from stale feed)
         if eval_spot_in > 0.0 and nse_spot_val > 0.0:
             _dir_u = direction.upper()
-            _max_fav_chase = 0.0040 if is_index else 0.0080
-            _max_adv_slip = 0.0030 if is_index else 0.0060
+            _max_fav_chase = 0.0015 if is_index else 0.0042
+            _max_adv_slip = 0.0020 if is_index else 0.0045
             if _dir_u == 'CALL':
                 if (nse_spot_val > eval_spot_in * (1.0 + _max_fav_chase)) or (nse_spot_val < eval_spot_in * (1.0 - _max_adv_slip)):
                     return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'SPOT_MISMATCH_NSE_VS_EVAL_CLOSE'}
@@ -1469,53 +1483,67 @@ class LiveMarketDataFeed:
 
         if direction.upper() == 'CALL':
             tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0) for s in upper_4)
+            tot_upper_pe_chg_near = sum(strike_data[s].get('pe_chg_oi', 0) for s in upper_4[:2])
+            eff_lower_pe_sup = max(
+                tot_lower_pe_chg,
+                tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_upper_pe_chg_near
+            )
+            atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
+            atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
+            tot_upper_ce_oi_chk = sum(strike_data[s].get('ce_oi', 0) for s in upper_4)
+            is_stock_buy_surge = (
+                (not is_index)
+                and (
+                    (atm_ce_vol_chk >= 1.50 * max(1.0, atm_ce_oi_chk) and atm_ce_vol_chk >= 150.0)
+                    or (tot_upper_ce_vol >= 1.35 * max(1.0, tot_upper_ce_oi_chk) and tot_upper_ce_vol >= 250.0)
+                )
+            )
 
-            # Check 1 (Pre-Breakout OI Gate): Block ONLY on hostile active writer buildup overwhelming opposite support (never block quiet static resistance before breakout!)
+            # Check 1 (Pre-Breakout OI Gate): Block ONLY on hostile active writer buildup overwhelming opposite support (allow stock option buying surges!)
             call_wall_detected = False
             wall_strike_hit = None
-            for s in wall_upper:
-                s_ce = strike_data[s]['ce_oi']
-                s_pe = strike_data[s]['pe_oi']
-                s_ce_chg = strike_data[s]['ce_chg_oi']
-                s_pe_chg = strike_data[s]['pe_chg_oi']
-                s_ce_vol = strike_data[s].get('ce_vol', 0)
+            if not is_stock_buy_surge:
+                for s in wall_upper:
+                    s_ce = strike_data[s]['ce_oi']
+                    s_pe = strike_data[s]['pe_oi']
+                    s_ce_chg = strike_data[s]['ce_chg_oi']
+                    s_pe_chg = strike_data[s]['pe_chg_oi']
+                    s_ce_vol = strike_data[s].get('ce_vol', 0)
 
-                is_active_building_wall = (
-                    s_ce_chg > 0
-                    and (s_ce >= min_wall_oi or s_ce >= min_wall_oi_shares)
-                    and (s_ce > 1.45 * max(50.0, s_pe))
-                    and (s_ce_chg > 1.40 * max(10.0, s_pe_chg))
-                    and (s_ce_vol < 1.8 * max(1.0, s_ce))
-                    and (tot_lower_pe_chg <= max(50.0 if not is_index else 500.0, tot_upper_ce_chg))
-                )
-                is_massive_static_wall = (
-                    (s_ce >= norm_static_ce or s_ce >= static_wall_oi_shares)
-                    and (s_ce > 2.00 * max(50.0, s_pe))
-                    and (s_ce_chg >= 0.0)
-                    and (s_ce_vol < 1.2 * max(1.0, s_ce))
-                    and (tot_lower_pe_chg <= max(50.0 if not is_index else 500.0, s_ce_chg))
-                )
-                if is_active_building_wall or is_massive_static_wall:
-                    call_wall_detected = True
-                    wall_strike_hit = s
-                    break
+                    is_active_building_wall = (
+                        s_ce_chg > 0
+                        and (s_ce >= min_wall_oi or s_ce >= min_wall_oi_shares)
+                        and (s_ce > 1.45 * max(50.0, s_pe))
+                        and (s_ce_chg > 1.40 * max(10.0, s_pe_chg))
+                        and (s_ce_vol < 1.8 * max(1.0, s_ce))
+                        and (eff_lower_pe_sup <= max(50.0 if not is_index else 500.0, tot_upper_ce_chg))
+                    )
+                    is_massive_static_wall = (
+                        (s_ce >= norm_static_ce or s_ce >= static_wall_oi_shares)
+                        and (s_ce > 2.00 * max(50.0, s_pe))
+                        and (s_ce_chg >= 0.0)
+                        and (s_ce_vol < 1.2 * max(1.0, s_ce))
+                        and (eff_lower_pe_sup <= max(50.0 if not is_index else 500.0, s_ce_chg))
+                    )
+                    if is_active_building_wall or is_massive_static_wall:
+                        call_wall_detected = True
+                        wall_strike_hit = s
+                        break
             if call_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'CALL_RESISTANCE_WALL_AT_{int(wall_strike_hit)}'}
 
             # Check 2 (OI Gate): Directional Unwind, Gamma Squeeze, Buyer Volume Squeeze or Put-Support Floor
-            atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
-            atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
             has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or float(atm_info.get('ce_chg_oi', 0.0)) < 0.0)
             atm_ce_chg_chk = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
             net_ce_chg_chk = atm_ce_chg_chk + tot_upper_ce_chg
-            is_stock_buying_squeeze_call = (
+            is_stock_buying_squeeze_call = is_stock_buy_surge or (
                 (not is_index)
                 and (
                     (atm_ce_vol_chk >= _squeeze_vol_mult * max(1.0, atm_ce_oi_chk))
                     or (tot_upper_ce_vol >= _trend_vol_mult * max(1.0, tot_upper_ce_oi) and tot_upper_ce_vol >= 250.0)
                 )
                 and (
-                    (tot_lower_pe_chg > max(50.0, tot_upper_ce_chg))
+                    (eff_lower_pe_sup > max(50.0, tot_upper_ce_chg))
                     or (has_lower_call_unwind and atm_ce_chg_chk <= 0.0 and net_ce_chg_chk < 0.0)
                 )
             )
@@ -1556,16 +1584,16 @@ class LiveMarketDataFeed:
                 and (atm_ce_vol_flow >= max(_trend_vol_mult * max(1.0, atm_ce_oi), (1000.0 if is_index else 200.0)))
             )
             has_support = (
-                ((tot_lower_pe_chg >= min_write or tot_lower_pe_chg >= min_write_shares) and tot_lower_pe_chg >= max(50.0, tot_upper_ce_chg))
+                ((eff_lower_pe_sup >= min_write or eff_lower_pe_sup >= min_write_shares) and eff_lower_pe_sup >= max(50.0, tot_upper_ce_chg))
                 or (atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares)
             )
             if not is_index:
                 if float(atm_info.get('ce_oi', 0.0) or 0.0) < 25.0 or float(atm_info.get('pe_oi', 0.0) or 0.0) < 25.0:
                     return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INSUFFICIENT_TWO_SIDED_ATM_OI'}
 
-            hostile_call_writing = (
-                ((tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, tot_lower_pe_chg)) and (not is_gamma_squeeze))
-                or ((tot_upper_ce_chg > 2.0 * max(150.0 if not is_index else 1500.0, tot_lower_pe_chg)) and (net_call_oi_chg > 0.0))
+            hostile_call_writing = (not is_stock_buy_surge) and (
+                ((tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, eff_lower_pe_sup)) and (not is_gamma_squeeze))
+                or ((tot_upper_ce_chg > 2.0 * max(150.0 if not is_index else 1500.0, eff_lower_pe_sup)) and (net_call_oi_chg > 0.0))
             )
             if hostile_call_writing:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY'}
@@ -1591,13 +1619,15 @@ class LiveMarketDataFeed:
             score = 6.0
             if is_gamma_squeeze:
                 score += 4.0
+            elif is_stock_buy_surge:
+                score += 3.0
             if tot_upper_ce_chg <= -(2.0 * min_unwind) or tot_upper_ce_chg <= -(2.0 * min_unwind_shares) or atm_info.get('ce_chg_oi', 0.0) <= -(2.0 * min_unwind) or atm_info.get('ce_chg_oi', 0.0) <= -(2.0 * min_unwind_shares):
                 score += 3.0
             elif has_unwind:
                 score += 1.5
             if has_support:
                 score += 3.0
-            elif tot_lower_pe_chg > max(0.0, tot_upper_ce_chg):
+            elif eff_lower_pe_sup > max(0.0, tot_upper_ce_chg):
                 score += 1.5
             if atm_info.get('pe_chg_oi', 0.0) >= min_write or atm_info.get('pe_chg_oi', 0.0) >= min_write_shares:
                 score += 2.0
@@ -1857,18 +1887,18 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.16% Nifty/Fin/Midcp, 0.18% BankNifty spot 1R)
-            idx_sl_pct = 0.0018 if 'BANK' in sym_clean else 0.0016
+            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.14% Nifty/Fin/Midcp, 0.16% BankNifty spot 1R)
+            idx_sl_pct = 0.0016 if 'BANK' in sym_clean else 0.0014
             spot_opt_sl = round(0.50 * idx_sl_pct * ref_spot, 2)
             sl_pts = _compute_index_option_sl_pts(sym_clean, entry_p, spot_opt_sl)
         else:
-            # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.85% spot 1R -> 2R T1 = +1.70%, 4R T2 = +3.40%)
-            spot_sl_pct = 0.0085
+            # Pre-Breakout Stock Option 1R:2R:4R Risk Geometry (0.70% spot 1R -> 2R T1 = +1.40%, 4R T2 = +2.80%)
+            spot_sl_pct = 0.0070
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
             sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
 
         # Half-Spread Risk Budget Equalization: true executable 1R risk = (ask - opt_sl); strict 1:2 (T1) & 1:4 (T2)
-        eff_sl_pts = round(max(sl_pts * 0.70, sl_pts - 0.50 * spread_abs), 2)
+        eff_sl_pts = round(max(sl_pts * 0.85, sl_pts - 0.35 * spread_abs), 2)
         opt_sl = round(max(0.5, bid - eff_sl_pts), 2)
         risk_rs = round(max(1.0, entry_p - opt_sl), 2)
         sl_pts = risk_rs
@@ -1883,6 +1913,7 @@ class LiveMarketDataFeed:
             'atm_strike': atm_strike,
             'expiry_date': exp_str,
             'entry_price': entry_p,
+            'live_spot': round(ref_spot, 2),
             'ltp': ltp,
             'bid': bid,
             'ask': ask,
