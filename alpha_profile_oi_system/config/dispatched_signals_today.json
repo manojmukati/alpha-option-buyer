@@ -13,5 +13,7 @@
     "dispatched_2026-12-18_morning_ICICIBANK_contract": "ICICIBANK26DEC1650PE",
     "ICICIBANK": 1797570466.693164,
     "ICICIBANK_contract": "ICICIBANK26DEC1650PE"
-  }
+  },
+  "eod_journal_dispatched": true,
+  "eod_dispatched_time": "03:35:54 PM IST"
 }
