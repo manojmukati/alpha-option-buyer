@@ -1,38 +1,17 @@
 {
-  "date": "2026-12-17",
+  "date": "2026-12-18",
   "dispatched": {
-    "dispatched_2026-12-17_morning_BAJAJ-AUTO": 1797481315.1766582,
-    "dispatched_2026-12-17_morning_BAJAJ-AUTO_contract": "BAJAJ-AUTO26DEC10300PE",
-    "BAJAJ-AUTO": 1797481315.1766598,
-    "BAJAJ-AUTO_contract": "BAJAJ-AUTO26DEC10300PE",
-    "slab_stocks_2026-12-17_morning": [
-      "BAJAJ-AUTO",
+    "dispatched_2026-12-18_morning_HINDALCO": 1797568792.0956383,
+    "dispatched_2026-12-18_morning_HINDALCO_contract": "HINDALCO26DEC930CE",
+    "HINDALCO": 1797568792.0956407,
+    "HINDALCO_contract": "HINDALCO26DEC930CE",
+    "slab_stocks_2026-12-18_morning": [
+      "HINDALCO",
       "ICICIBANK"
     ],
-    "dispatched_2026-12-17_morning_NIFTY": 1797481714.1692336,
-    "dispatched_2026-12-17_morning_NIFTY_contract": "NIFTY26DEC25500PE",
-    "NIFTY": 1797481714.1692357,
-    "NIFTY_contract": "NIFTY26DEC25500PE",
-    "slab_indices_2026-12-17_morning": [
-      "NIFTY",
-      "BANKNIFTY"
-    ],
-    "dispatched_2026-12-17_morning_BANKNIFTY": 1797482075.0348454,
-    "dispatched_2026-12-17_morning_BANKNIFTY_contract": "BANKNIFTY26DEC63400CE",
-    "BANKNIFTY": 1797482075.0348485,
-    "BANKNIFTY_contract": "BANKNIFTY26DEC63400CE",
-    "dispatched_2026-12-17_morning_ICICIBANK": 1797482965.6562226,
-    "dispatched_2026-12-17_morning_ICICIBANK_contract": "ICICIBANK26DEC1650CE",
-    "ICICIBANK": 1797482965.6562245,
-    "ICICIBANK_contract": "ICICIBANK26DEC1650CE",
-    "dispatched_2026-12-17_afternoon_BSE": 1797495377.9415226,
-    "dispatched_2026-12-17_afternoon_BSE_contract": "BSE26DEC3950PE",
-    "BSE": 1797495377.9415245,
-    "BSE_contract": "BSE26DEC3950PE",
-    "slab_stocks_2026-12-17_afternoon": [
-      "BSE"
-    ]
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:41 PM IST"
+    "dispatched_2026-12-18_morning_ICICIBANK": 1797570466.6931624,
+    "dispatched_2026-12-18_morning_ICICIBANK_contract": "ICICIBANK26DEC1650PE",
+    "ICICIBANK": 1797570466.693164,
+    "ICICIBANK_contract": "ICICIBANK26DEC1650PE"
+  }
 }
