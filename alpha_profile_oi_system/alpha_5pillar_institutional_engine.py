@@ -357,7 +357,8 @@ def _compute_afternoon_anchors(df_slice: pd.DataFrame, is_index: bool = False) -
         lo_v = vw_src['low'].astype(float)
         cl_v = vw_src['close'].astype(float)
         tp_v = (hi_v + lo_v + cl_v) / 3.0
-        w_v = np.maximum(0.5, hi_v - lo_v) if is_index else np.maximum(1.0, vw_src['volume'].astype(float))
+        has_v_aft = ('volume' in vw_src.columns and float(np.sum(np.maximum(0.0, vw_src['volume'].astype(float).values))) > 0.0)
+        w_v = np.maximum(1.0, vw_src['volume'].astype(float)) if has_v_aft else np.maximum(0.5, hi_v - lo_v)
         vwap_aft = round(float((tp_v * w_v).sum() / max(1.0, float(w_v.sum()))), 2)
         if not g13.empty:
             slab_fuel_aft = ((float(g13['high'].max()) - float(g13['low'].min())) / max(1.0, float(cl_v.iloc[-1]))) * 100.0
@@ -369,7 +370,8 @@ def _compute_afternoon_anchors(df_slice: pd.DataFrame, is_index: bool = False) -
         cl_c = g12['close'].astype(float).values
         rng_c = np.maximum(1e-6, hi_c - lo_c)
         clv_c = np.clip((2.0 * cl_c - hi_c - lo_c) / rng_c, -1.0, 1.0)
-        w_c = rng_c if is_index else np.maximum(0.0, g12['volume'].astype(float).values)
+        has_v_c = ('volume' in g12.columns and float(np.sum(np.maximum(0.0, g12['volume'].astype(float).values))) > 0.0)
+        w_c = np.maximum(0.0, g12['volume'].astype(float).values) if has_v_c else rng_c
         cvd_aft = float(np.sum(clv_c * w_c))
 
     return {
@@ -2108,7 +2110,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 day_op_d = float(sdf_d['open'].iloc[0])
                 bar_turn = (sdf_d['close'].astype(float) * sdf_d['volume'].astype(float)) / 1e7
                 roll15 = bar_turn.rolling(5, min_periods=1).sum()
-                pct_m = ((sdf_d['close'].astype(float) - prior_c_d) / max(1.0, prior_c_d)).abs() * 100.0
+                pct_m = ((sdf_d['close'].astype(float) - day_op_d) / max(1.0, day_op_d)).abs() * 100.0
                 rng_m = ((sdf_d['high'].astype(float).cummax() - sdf_d['low'].astype(float).cummin()) / max(1.0, day_op_d)) * 100.0
                 hv_s = np.maximum(1.0, sdf_d['hist_slot_vol'].astype(float))
                 rv_m = np.where(sdf_d['hist_slot_vol'].astype(float) > 0.0, sdf_d['volume'].astype(float) / hv_s, 1.0)
@@ -2162,15 +2164,18 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                         still_open.append(tr)
                 active_positions = still_open
 
-                # Close Index scalps at slab boundaries (10:50/14:15); hold active Morning Stocks cleanly through 14:15 EOD under 0.85% SL & BE trail
+                # Close Index scalps at slab boundaries (10:50/14:15); hold active/winning Morning Stocks (<+0.50R dead >30m cut at 10:50) through 14:15 EOD
                 if (m_mins == 650) or (m_mins == 855) or (m_mins >= 915):
                     kept_stocks = []
                     for tr in active_positions:
-                        if (m_mins < 845) and (not tr.is_idx):
+                        df_asset = asset_data.get(tr.sym)
+                        b_close = float(df_asset.loc[curr_t]['close']) if (df_asset is not None and curr_t in df_asset.index) else tr.spot_entry
+                        held_m = (curr_t - tr.entry_time).total_seconds() / 60.0 if hasattr(curr_t, '__sub__') else float(tr.step * 3)
+                        cur_gain_b = (b_close - tr.spot_entry) if tr.direction == 'CALL' else (tr.spot_entry - b_close)
+                        has_mom_to_hold = tr.t1_hit or tr.profit_locked or tr.breakeven_armed or (held_m < 30.0) or (max(tr.max_fav_pts, cur_gain_b) >= 0.50 * tr.spot_sl)
+                        if (m_mins < 845) and (not tr.is_idx) and has_mom_to_hold:
                             kept_stocks.append(tr)
                         else:
-                            df_asset = asset_data.get(tr.sym)
-                            b_close = float(df_asset.loc[curr_t]['close']) if (df_asset is not None and curr_t in df_asset.index) else tr.spot_entry
                             tr.close_eod(b_close, curr_t)
                             all_closed_trades.append(tr)
                     active_positions = kept_stocks

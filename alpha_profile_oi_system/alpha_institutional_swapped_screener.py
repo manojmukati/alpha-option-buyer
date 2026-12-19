@@ -1372,12 +1372,21 @@ class AlphaInstitutionalSwappedScreener:
                                 exit_reason = 'TIMEOUT_NO_MOM_75M (EST_DELTA_NO_BID_QUOTE)'
                             else:
                                 exit_price = cur_bid
-                # 4. End-of-Slab Clean Exit: hold Morning Stocks past 10:50 into 14:15 exit window (closing Indices at 10:50/14:15, all by 14:15+)
+                # 4. End-of-Slab Clean Exit: hold active/winning Morning Stocks (<+0.50R dead >=30m cut at 10:50) -> 14:15 exit window
                 if (not exit_reason) and force_slab_close:
+                    has_mom_to_hold = (
+                        was_be_armed_prior
+                        or was_profit_locked_prior
+                        or (sl_p >= buy_p)
+                        or (entry_elapsed_mins < 30)
+                        or (spot_entry > 0 and cur_spot > 0 and spot_pct_gain >= (0.50 * spot_1r_pct))
+                        or (quote_valid and opt_pts_gain >= (0.50 * risk_1r_opt))
+                    )
                     is_active_stock_hold = (
                         (not is_index_trade)
                         and (now_m < 845)
                         and (not is_spot_sl_hit)
+                        and has_mom_to_hold
                     )
                     if is_active_stock_hold:
                         print(f"[SLAB HOLD WINNING STOCK -> 14:15]: {contract} {spot_pct_gain*100:+.2f}% spot held cleanly past morning slab (SL/profit active).")

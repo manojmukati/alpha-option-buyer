@@ -580,7 +580,7 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
             o_s = sub['Open'].dropna() if 'Open' in sub.columns else c_s
             op0 = float(o_s.iloc[0]) if not o_s.empty else float(c_s.iloc[0])
             prev_c_bulk = float((_BULK_CACHE or {}).get(clean_sym, {}).get('previous_close', 0.0) or 0.0)
-            ref_p = prev_c_bulk if prev_c_bulk > 0.0 else op0
+            ref_p = op0 if op0 > 0.0 else prev_c_bulk
             if ref_p > 0.0:
                 pct_map[clean_sym] = round(((float(c_s.iloc[-1]) - ref_p) / ref_p) * 100.0, 2)
             if op0 > 0.0 and 'High' in sub.columns and 'Low' in sub.columns:
