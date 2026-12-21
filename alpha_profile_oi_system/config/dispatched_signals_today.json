@@ -1,19 +1,6 @@
 {
-  "date": "2026-12-18",
-  "dispatched": {
-    "dispatched_2026-12-18_morning_HINDALCO": 1797568792.0956383,
-    "dispatched_2026-12-18_morning_HINDALCO_contract": "HINDALCO26DEC930CE",
-    "HINDALCO": 1797568792.0956407,
-    "HINDALCO_contract": "HINDALCO26DEC930CE",
-    "slab_stocks_2026-12-18_morning": [
-      "HINDALCO",
-      "ICICIBANK"
-    ],
-    "dispatched_2026-12-18_morning_ICICIBANK": 1797570466.6931624,
-    "dispatched_2026-12-18_morning_ICICIBANK_contract": "ICICIBANK26DEC1650PE",
-    "ICICIBANK": 1797570466.693164,
-    "ICICIBANK_contract": "ICICIBANK26DEC1650PE"
-  },
+  "date": "2026-12-21",
+  "dispatched": {},
   "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:54 PM IST"
+  "eod_dispatched_time": "03:35:43 PM IST"
 }
