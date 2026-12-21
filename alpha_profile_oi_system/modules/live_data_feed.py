@@ -984,6 +984,10 @@ class LiveMarketDataFeed:
             df_today['time_slot'] = df_today.index.strftime('%H:%M')
             overall_prior_median = float(prior_days_df['volume'].median()) if not prior_days_df.empty else 0.0
             df_today['hist_slot_vol'] = df_today['time_slot'].map(slot_vol_map).fillna(overall_prior_median).fillna(0.0)
+            if is_spot_index and has_real_idx_vol and ('const_turnover' in df_all_3m.columns):
+                slot_turn_map = prior_days_df.groupby('time_slot')['const_turnover'].median().to_dict() if not prior_days_df.empty else {}
+                overall_prior_turn_med = float(prior_days_df['const_turnover'].median()) if not prior_days_df.empty else 0.0
+                df_today['hist_slot_turn'] = df_today['time_slot'].map(slot_turn_map).fillna(overall_prior_turn_med).fillna(0.0)
 
             rng_3m = np.maximum(0.01, df_today['high'] - df_today['low'])
             clv_3m = (2.0 * df_today['close'] - (df_today['high'] + df_today['low'])) / rng_3m
@@ -1849,18 +1853,17 @@ class LiveMarketDataFeed:
                 'rejected_reason': f'CHEAP_LOW_DTE_INDEX_OPTION_REJECTED (LTP Rs {ltp:.2f}, Ask Rs {ask:.2f})'
             }
 
-        # Tight Order Book Spread Gate (max 5.0% spread so wide-spread contracts are blocked before entry)
+        # Tight Order Book Spread Gate (strictly <= min(Rs 25, 4.5% * LTP) for Indices; min(Rs 8, 4.5% * LTP) for Stocks)
         spread_abs = round(ask - bid, 2)
         spread_pct = round((spread_abs / max(0.5, ltp)) * 100.0, 2)
-        max_allowed_spread = max(25.0, round(0.05 * ltp, 2)) if is_index else max(8.0, round(0.05 * ltp, 2))
+        max_abs_cap = 25.0 if is_index else 8.0
+        max_allowed_spread = round(min(max_abs_cap, 0.045 * max(0.5, ltp)), 2)
         if spread_abs > max_allowed_spread:
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
-                'rejected_reason': f'WIDE_BID_ASK_SPREAD (Spread Rs {spread_abs:.2f} > Rs {max_allowed_spread:.2f} max allowed for risk budget)'
+                'rejected_reason': f'WIDE_BID_ASK_SPREAD (Spread Rs {spread_abs:.2f} > Rs {max_allowed_spread:.2f} [{spread_pct:.2f}%])'
             }
-        if spread_pct > 4.5:
-            return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'WIDE_BID_ASK_SPREAD ({spread_pct:.2f}% > 4.5%)'}
 
         # ATM IV Ceiling / Crush Guard: block extreme IV blowoffs or elevated IV lacking buyer OB dominance
         if iv > 0.0:

@@ -737,7 +737,7 @@ def evaluate_5pillar_stock_engine(
     pd_val = prof.get('pd_val')
 
     max_nr_silent = 0.78 if len(bars_60m) <= 4 else 0.62
-    stk_coil_cap = min(0.48, max(0.35, 0.30 * stock_adr_pct)) if stock_adr_pct is not None else 0.48
+    stk_coil_cap = min(0.48, max(0.35, 0.18 * stock_adr_pct)) if stock_adr_pct is not None else 0.48
 
     # Tight Spring Compression: Dry-Volume Pre-Breakout Coil ONLY (no post-open choppy ignition churn)
     silent_base_ok = (rvol_3bar <= 1.25) and (0.60 <= real_rvol <= 1.50) and (0.06 <= coil_span_pct <= stk_coil_cap) and (nr_ratio <= max_nr_silent)
@@ -746,7 +746,7 @@ def evaluate_5pillar_stock_engine(
     silent_put_ok = coil_pass_ok and (-0.85 <= pct_day_open <= -0.05) and (rel_alpha_pct <= -0.35) and bool(nifty_regime.get('allow_stock_put', False))
 
     # High-ADR Institutional Impulse Flag: unlocks BSE-style continuation breakouts strictly BEFORE HOD breakout
-    flag_coil_cap = min(0.72, max(0.45, 0.28 * stock_adr_pct)) if stock_adr_pct is not None else 0.60
+    flag_coil_cap = min(0.72, 0.28 * stock_adr_pct) if stock_adr_pct is not None else 0.60
     flag_base_ok = (
         (stock_adr_pct is not None and stock_adr_pct >= 2.15)
         and (turnover_15m >= 15.0)
@@ -762,8 +762,15 @@ def evaluate_5pillar_stock_engine(
         and (rel_alpha_pct >= 0.65)
         and (bool(nifty_regime.get('allow_stock_call', False)) or rel_alpha_pct >= 1.50)
     )
+    flag_put_ok = (
+        (not silent_put_ok)
+        and flag_base_ok
+        and (-1.25 <= pct_day_open <= -0.05)
+        and (rel_alpha_pct <= -0.65)
+        and (bool(nifty_regime.get('allow_stock_put', False)) or rel_alpha_pct <= -1.50)
+    )
 
-    # High-ADR Early Opening-Range Leader: catches explosive morning HOD coils (e.g., SUNPHARMA 09:39)
+    # High-ADR Early Opening-Range Leader: catches explosive morning HOD/LOD coils (e.g., SUNPHARMA 09:39)
     early_leader_ok = (
         (stock_adr_pct is not None and stock_adr_pct >= 2.25)
         and (len(bars_60m) <= 9)
@@ -779,13 +786,25 @@ def evaluate_5pillar_stock_engine(
         and (rel_alpha_pct >= 0.35)
         and bool(nifty_regime.get('allow_stock_call', False))
     )
+    early_put_ok = (
+        (not silent_put_ok)
+        and (not flag_put_ok)
+        and early_leader_ok
+        and (-0.85 <= pct_day_open <= -0.15)
+        and (rel_alpha_pct <= -0.35)
+        and bool(nifty_regime.get('allow_stock_put', False))
+    )
 
     call_mode = (
         'SILENT_COIL'
         if silent_call_ok
         else ('IMPULSE_FLAG' if flag_call_ok else ('EARLY_LEADER' if early_call_ok else None))
     )
-    put_mode = 'SILENT_COIL' if silent_put_ok else None
+    put_mode = (
+        'SILENT_COIL'
+        if silent_put_ok
+        else ('IMPULSE_FLAG' if flag_put_ok else ('EARLY_LEADER' if early_put_ok else None))
+    )
 
     if target_direction:
         if target_direction == 'CALL' and call_mode is None:
@@ -884,20 +903,23 @@ def evaluate_5pillar_stock_engine(
                 coil_span_pct=coil_span_pct
             )
         else:  # PUT
-            n_vw_ok = nifty_regime.get('nifty_below_vwap', False) or (rel_alpha_pct <= -1.25)
+            n_vw_ok = nifty_regime.get('nifty_below_vwap', False) or (rel_alpha_pct <= (-0.40 if is_early else (-0.85 if is_flag else -1.25)))
             if not n_vw_ok:
                 continue
-            if vwap_dist_pct > -0.04 or vwap_dist_pct < -max_vwap_ext:
+            if vwap_dist_pct > -min_vwap_ext or vwap_dist_pct < -max_vwap_ext:
                 continue
             signed_dl_pct = ((eval_close - day_low_prior) / max(1.0, eval_close)) * 100.0
             dist_to_dl_pct = abs(signed_dl_pct)
             dist_to_pdl_pct = ((eval_close - float(pdl)) / max(1.0, eval_close)) * 100.0 if (pdl is not None and float(pdl) > 0.0) else 99.0
-            near_sup = ((-0.08 <= signed_dl_pct <= 0.42) or (-0.20 <= dist_to_pdl_pct <= 0.40 and dist_to_dl_pct <= 0.45)) and (dist_to_dl_pct <= 0.45)
+            dl_neg_floor = 0.00 if is_flag else (-0.08 if not is_early else -0.15)
+            dl_pos_cap = 0.15 if is_early else (0.35 if is_flag else 0.42)
+            dl_abs_cap = 0.35 if is_flag else (0.15 if is_early else 0.45)
+            near_sup = ((dl_neg_floor <= signed_dl_pct <= dl_pos_cap) or ((not is_early) and (not is_flag) and -0.20 <= dist_to_pdl_pct <= 0.40 and dist_to_dl_pct <= dl_abs_cap)) and (dist_to_dl_pct <= dl_abs_cap or is_flag)
             if not near_sup:
                 continue
-            if slab_fuel_pct > max_slab_fuel or live_spot > (eval_close * 1.0035) or live_spot < (eval_close * 0.9965) or live_vwap_pct < -1.00:
+            if slab_fuel_pct > max_slab_fuel or live_spot > (eval_close * 1.0035) or live_spot < (eval_close * 0.9965) or live_vwap_pct < (-1.55 if is_flag else -1.00):
                 continue
-            level_clear = (coil_span_pct <= 0.45) or (dist_to_dl_pct <= 0.25)
+            level_clear = (coil_span_pct <= (0.50 if is_flag else 0.45)) or (dist_to_dl_pct <= 0.25)
             p3_score = _compute_graduated_p3_score(
                 is_breakout=False,
                 level_clear=level_clear,
@@ -1145,10 +1167,22 @@ def evaluate_5pillar_index_engine(
             return None
 
     comp_clean = df_slice.iloc[1:-2].tail(20) if len(df_slice) > 3 else df_slice.iloc[:-2]
-    eval_idx_vol = float(eval_bar.get('volume', 0.0) or 0.0)
-    hist_idx_vol = float(eval_bar.get('hist_slot_vol', 0.0) or 0.0)
-    comp_vol_med = float(comp_clean['volume'].median()) if ('volume' in comp_clean.columns and len(comp_clean) > 0) else 0.0
-    base_idx_vol = hist_idx_vol if hist_idx_vol > 0.0 else comp_vol_med
+    eval_idx_turn = float(eval_bar.get('const_turnover', 0.0) or 0.0)
+    hist_idx_turn = float(eval_bar.get('hist_slot_turn', 0.0) or 0.0)
+    comp_turn_med = float(comp_clean['const_turnover'].median()) if ('const_turnover' in comp_clean.columns and len(comp_clean) > 0) else 0.0
+    base_idx_turn = hist_idx_turn if hist_idx_turn > 0.0 else comp_turn_med
+
+    use_turn_rvol = (eval_idx_turn > 0.0 and base_idx_turn > 0.0)
+    if use_turn_rvol:
+        eval_idx_vol = eval_idx_turn
+        base_idx_vol = base_idx_turn
+        rvol_col, hist_col = 'const_turnover', 'hist_slot_turn'
+    else:
+        eval_idx_vol = float(eval_bar.get('volume', 0.0) or 0.0)
+        hist_idx_vol = float(eval_bar.get('hist_slot_vol', 0.0) or 0.0)
+        comp_vol_med = float(comp_clean['volume'].median()) if ('volume' in comp_clean.columns and len(comp_clean) > 0) else 0.0
+        base_idx_vol = hist_idx_vol if hist_idx_vol > 0.0 else comp_vol_med
+        rvol_col, hist_col = 'volume', 'hist_slot_vol'
 
     cl_series = df_slice.iloc[:-1]['close'].astype(float)
     spot_disp_15m = abs(eval_close - float(cl_series.iloc[-6 if len(cl_series) >= 6 else 0]))
@@ -1163,7 +1197,7 @@ def evaluate_5pillar_index_engine(
             return None
         if is_aft and len(df_slice) >= 4:
             idx_rvol_3bar = float(np.mean([
-                float(b['volume']) / max(1.0, float(b.get('hist_slot_vol', 0.0) or 0.0) or base_idx_vol)
+                float(b.get(rvol_col, 0.0) or 0.0) / max(1.0, float(b.get(hist_col, 0.0) or 0.0) or base_idx_vol)
                 for b in [df_slice.iloc[-4], df_slice.iloc[-3], eval_bar]
             ]))
             if idx_rvol_3bar < 0.70:
@@ -2003,6 +2037,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             if float(wt_sum.sum()) > 0.0:
                 idf['const_volume'] = wt_sum
                 idf['const_delta'] = rupee_delta_sum
+                idf['const_turnover'] = rupee_turn_sum
                 idf['volume'] = wt_sum
                 const_flow_ratio = np.clip(rupee_delta_sum.values / np.maximum(1.0, rupee_turn_sum.values), -1.0, 1.0)
                 idf['bvc_est_delta'] = (wt_sum.values * const_flow_ratio)
@@ -2033,6 +2068,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 ds_i = sorted(list(set(idf['_date'])))
                 hmap_i = {dd: (idf[np.isin(idf['_date'], ds_i[max(0, ii - 5):ii])].groupby('_slot')['const_volume'].median().to_dict() if ii > 0 else {}) for ii, dd in enumerate(ds_i)}
                 idf['hist_slot_vol'] = [hmap_i.get(dd, {}).get(sl, 0.0) for dd, sl in zip(idf['_date'], idf['_slot'])]
+                tmap_i = {dd: (idf[np.isin(idf['_date'], ds_i[max(0, ii - 5):ii])].groupby('_slot')['const_turnover'].median().to_dict() if ii > 0 else {}) for ii, dd in enumerate(ds_i)}
+                idf['hist_slot_turn'] = [tmap_i.get(dd, {}).get(sl, 0.0) for dd, sl in zip(idf['_date'], idf['_slot'])]
                 idf.drop(columns=['_slot', '_date'], inplace=True)
 
         asset_data = enriched_data
