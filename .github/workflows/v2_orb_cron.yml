@@ -1,0 +1,98 @@
+name: V2 15m ORB Momentum - Separate 5m Paper Runner
+
+on:
+  schedule:
+    # SLAB 1 (MORNING): 09:30 AM to 10:45 AM IST (04:00 to 05:15 UTC, Mon-Fri) every 5 mins
+    - cron: '*/5 4 * * 1-5'
+    - cron: '0,5,10,15 5 * * 1-5'
+
+    # SLAB 2 (AFTERNOON): 01:15 PM to 02:30 PM IST (07:45 to 09:00 UTC, Mon-Fri) every 5 mins
+    - cron: '45,50,55 7 * * 1-5'
+    - cron: '*/5 8 * * 1-5'
+    - cron: '0 9 * * 1-5'
+
+    # Open-trade monitoring / EOD 15:10 check between/after slabs (every 10 mins)
+    - cron: '25,35,45,55 5 * * 1-5'
+    - cron: '*/10 6 * * 1-5'
+    - cron: '5,15,25,35 7 * * 1-5'
+    - cron: '10,20,30,40 9 * * 1-5'
+
+    # V2 EOD Excel Dispatch: 03:38 PM IST (10:08 UTC, Mon-Fri) — staggered after V1 (10:05 UTC)
+    - cron: '8 10 * * 1-5'
+
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Run mode (live_cycle / force_cycle / send_journal)'
+        required: true
+        default: 'live_cycle'
+        type: choice
+        options:
+          - live_cycle
+          - force_cycle
+          - send_journal
+
+permissions:
+  contents: write
+
+concurrency:
+  group: v2-orb-runner
+  cancel-in-progress: false
+
+jobs:
+  run-v2-orb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests openpyxl pandas numpy yfinance
+
+      - name: Execute V2 15m ORB 5-Min Cycle (Owner DM Only, Zero NSE/Akamai)
+        if: "${{ (github.event_name == 'schedule' && github.event.schedule != '8 10 * * 1-5') || github.event.inputs.action == 'live_cycle' || github.event.inputs.action == 'force_cycle' }}"
+        env:
+          PYTHONUNBUFFERED: '1'
+          TZ: 'Asia/Kolkata'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.action }}" = "force_cycle" ]; then
+            python alpha_profile_oi_system/v2_momentum_pullback_engine.py --live-cycle --ignore-window
+          else
+            python alpha_profile_oi_system/v2_momentum_pullback_engine.py --live-cycle
+          fi
+
+      - name: V2 EOD Excel Journal Dispatch (Strictly Owner Chatbot DM)
+        if: "${{ (github.event_name == 'schedule' && github.event.schedule == '8 10 * * 1-5') || github.event.inputs.action == 'send_journal' }}"
+        env:
+          PYTHONUNBUFFERED: '1'
+          TZ: 'Asia/Kolkata'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python alpha_profile_oi_system/v2_momentum_pullback_engine.py --send-journal --force-journal
+
+      - name: Commit and Push V2 Separate Journal Only
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add alpha_profile_oi_system/v2_orb_journal/ || true
+          if git diff --staged --quiet; then
+            echo "No V2 journal changes. Clean exit."
+          else
+            git commit -m "Auto-update V2 15m ORB Paper Journal [skip ci]"
+            git pull --rebase origin main || true
+            git push
+          fi
