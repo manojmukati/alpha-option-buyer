@@ -687,8 +687,10 @@ def evaluate_5pillar_stock_engine(
     rng_60m = max(1e-6, float(bars_60m['high'].max()) - float(bars_60m['low'].min()))
     nr_ratio = round((coil_high - coil_low) / rng_60m, 3)
 
-    # Hard Gate 1A: Institutional Cash Turnover Floor + High-Beta ADR Floor
-    min_turnover_15m = 9.0
+    eval_ts = df_slice.index[-2] if hasattr(df_slice.index, 'hour') else None
+    eval_mins = (int(eval_ts.hour) * 60 + int(eval_ts.minute)) if eval_ts is not None else 600
+    # Hard Gate 1A: Institutional Cash Turnover Floor (5 Cr before 09:45, 8 Cr after) + High-Beta ADR Floor
+    min_turnover_15m = 5.0 if eval_mins < 585 else 8.0
     if turnover_15m < min_turnover_15m:
         return None
     adr_pct_attr = df_slice.attrs.get('adr_pct', None) if hasattr(df_slice, 'attrs') else None
@@ -737,7 +739,7 @@ def evaluate_5pillar_stock_engine(
     pd_val = prof.get('pd_val')
 
     max_nr_silent = 0.78 if len(bars_60m) <= 4 else 0.62
-    stk_coil_cap = min(0.48, max(0.35, 0.18 * stock_adr_pct)) if stock_adr_pct is not None else 0.48
+    stk_coil_cap = min(0.90, max(0.42, 0.25 * stock_adr_pct)) if stock_adr_pct is not None else 0.75
 
     # Tight Spring Compression: Dry-Volume Pre-Breakout Coil ONLY (no post-open choppy ignition churn)
     silent_base_ok = (rvol_3bar <= 1.25) and (0.60 <= real_rvol <= 1.50) and (0.06 <= coil_span_pct <= stk_coil_cap) and (nr_ratio <= max_nr_silent)
@@ -746,15 +748,15 @@ def evaluate_5pillar_stock_engine(
     # Live-audited guard (72 live trades: morning STOCK PUT was 12% WR / -Rs 25,666): avoid chasing over-extended morning drops
     silent_put_ok = coil_pass_ok and (-0.55 <= pct_day_open <= -0.05) and (rel_alpha_pct <= -0.60) and (nifty_pct <= -0.25) and bool(nifty_regime.get('allow_stock_put', False))
 
-    # High-ADR Institutional Impulse Flag: unlocks BSE-style continuation breakouts strictly BEFORE HOD breakout
-    flag_coil_cap = min(0.72, 0.28 * stock_adr_pct) if stock_adr_pct is not None else 0.60
+    # High-ADR Institutional Impulse Flag: unlocks high-volume momentum continuation (closes 1.5-2.5 RVOL dead hole, realistic NR<=0.58)
+    flag_coil_cap = min(0.95, max(0.55, 0.30 * stock_adr_pct)) if stock_adr_pct is not None else 0.75
     flag_base_ok = (
         (stock_adr_pct is not None and stock_adr_pct >= 2.15)
-        and (turnover_15m >= 15.0)
-        and (2.50 <= real_rvol <= 10.0)
-        and (rvol_3bar >= 1.50)
+        and (turnover_15m >= (8.0 if eval_mins < 585 else 12.0))
+        and (1.80 <= real_rvol <= 10.0)
+        and (rvol_3bar >= 1.35)
         and (0.10 <= coil_span_pct <= flag_coil_cap)
-        and (nr_ratio <= 0.28)
+        and (nr_ratio <= 0.58)
     )
     flag_call_ok = (
         (not silent_call_ok)
@@ -870,6 +872,13 @@ def evaluate_5pillar_stock_engine(
         # ---------------------------------------------------------------------
         poc_sep_pct = ((eval_close - poc) / max(1.0, eval_close) * 100.0) if direction == 'CALL' else ((poc - eval_close) / max(1.0, eval_close) * 100.0)
         if poc_sep_pct < -0.15:
+            continue
+
+        # Fix #1: Block extreme FromPC crashes/gaps (avoid direct PosInRng clash with DH/DL Gate 3 check)
+        from_pc_pct = ((eval_close - ref_close_base) / max(1.0, ref_close_base)) * 100.0
+        if direction == 'CALL' and (from_pc_pct > 2.20 or from_pc_pct < -0.35):
+            continue
+        if direction == 'PUT' and (from_pc_pct < -2.00 or from_pc_pct > 0.35):
             continue
 
         max_vwap_ext = 1.45 if is_flag else 0.80
@@ -1290,8 +1299,8 @@ def evaluate_5pillar_index_engine(
 
     chk_vwap = float(vwap_aft) if (is_aft and vwap_aft is not None and float(vwap_aft) > 0.0) else vwap
     vwap_dist_pct = ((eval_close - chk_vwap) / max(1.0, chk_vwap)) * 100.0
-    # Pre-Move Index 1R:2R:4R Thresholds (0.14% NIFTY / 0.16% BANKNIFTY 1R -> 2R Target)
-    idx_1r_pct = 0.0016 if sym_clean == 'BANKNIFTY' else 0.0014
+    # Fix #4B: Wider non-noise Index SL (0.25% NIFTY/FIN/MIDCP, 0.30% BANKNIFTY — matches 60d data)
+    idx_1r_pct = 0.0030 if sym_clean == 'BANKNIFTY' else 0.0025
     min_idx_runway = round(eval_close * idx_1r_pct, 2)
     idx_f15_min = 0.12 if is_aft else 0.08
     idx_cum_min = 0.05 if is_aft else 0.03
@@ -1315,6 +1324,16 @@ def evaluate_5pillar_index_engine(
         # ---------------------------------------------------------------------
         is_prebreakout = True
         is_breakout = False
+
+        # Fix #1 (Index): Block extreme FromPC entries (avoid direct PosInRng clash with DH/DL Gate 3 check)
+        idx_pc_attr = df_slice.attrs.get('prior_close', None) if hasattr(df_slice, 'attrs') else None
+        idx_q_pc = float(live_q.get('previous_close', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+        idx_ref_pc = float(idx_pc_attr) if (idx_pc_attr is not None and float(idx_pc_attr) > 0.0) else (idx_q_pc if idx_q_pc > 0.0 else day_open)
+        idx_from_pc = ((eval_close - idx_ref_pc) / max(1.0, idx_ref_pc)) * 100.0
+        if direction == 'CALL' and idx_from_pc > 0.85:
+            continue
+        if direction == 'PUT' and idx_from_pc < -0.85:
+            continue
 
         if direction == 'CALL':
             if not (0.02 <= vwap_dist_pct <= 0.42) or (is_aft and eval_close < vwap):
@@ -2099,7 +2118,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_12'}
                 entry_p = round(bhav_ltp, 2)
                 if is_index:
-                    idx_sl_pct = 0.0016 if 'BANK' in sym_c else 0.0014
+                    idx_sl_pct = 0.0030 if 'BANK' in sym_c else 0.0025
                     spot_opt_sl = round(0.50 * idx_sl_pct * spot_price, 2)
                     sl_pts = _compute_index_option_sl_pts(sym_c, entry_p, spot_opt_sl)
                 else:

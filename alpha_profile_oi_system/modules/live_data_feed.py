@@ -1890,8 +1890,8 @@ class LiveMarketDataFeed:
         entry_p = ask
         ref_spot = float(oi_res.get('live_spot', spot_price) or spot_price)
         if is_index:
-            # Pre-Breakout Index Option 1R:2R:4R Risk Geometry (0.14% Nifty/Fin/Midcp, 0.16% BankNifty spot 1R)
-            idx_sl_pct = 0.0016 if 'BANK' in sym_clean else 0.0014
+            # Fix #4B: Non-noise Index Option SL (0.25% Nifty/Fin/Midcp, 0.30% BankNifty spot 1R)
+            idx_sl_pct = 0.0030 if 'BANK' in sym_clean else 0.0025
             spot_opt_sl = round(0.50 * idx_sl_pct * ref_spot, 2)
             sl_pts = _compute_index_option_sl_pts(sym_clean, entry_p, spot_opt_sl)
         else:
