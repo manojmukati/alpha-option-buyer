@@ -203,32 +203,49 @@ def check_v2_orb_signal(
     bar_idx: int,
     nifty_row: Optional[pd.Series],
     is_index: bool = False,
-    orb_bars: int = 3,          # 3 x 5m = 15m Opening Range (09:15 - 09:30 IST)
+    orb_bars: int = 3,          # Morning: 3 x 5m = 15m Opening Range (09:15 - 09:30 IST)
     min_rvol: float = 2.0,
     min_rs: float = 0.60,
     max_from_pc: float = 2.50,
     enforce_slabs: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
-    Checks a zero-lookahead 15m ORB expansion signal strictly on closed bar `bar_idx`.
-    Allowed entry slabs: Morning 09:30-10:45 IST | Afternoon 13:15-14:30 IST.
+    Checks a zero-lookahead ORB expansion signal strictly on closed bar `bar_idx`.
+    - Morning Slab (09:30-10:45 IST): uses 09:15-09:30 15m Opening Range.
+    - Afternoon Slab (13:15-14:30 IST): uses 12:45-13:15 30m Mid-Day Range
+      (fixes morning OR already-crossed blindspot in afternoon!).
     Entry is ALWAYS at `bar_idx + 1` Open.
-    Stop-Loss is anchored structurally to the 15m ORB Midpoint (clamped to realistic bounds).
+    Stop-Loss is anchored structurally to the active range Midpoint.
     """
     if bar_idx < orb_bars or bar_idx >= len(df_day) - 1:
         return None
     bar_ts = df_day.index[bar_idx]
-    if enforce_slabs and _get_v2_slab_name(bar_ts) is None:
+    cur_slab = _get_v2_slab_name(bar_ts)
+    if enforce_slabs and cur_slab is None:
         return None
     if nifty_row is None:
         return None
 
-    orb = df_day.iloc[:orb_bars]
+    if cur_slab == 'afternoon':
+        # 12:45 to 13:10 bars = 12:45-13:15 IST Mid-Day consolidation range
+        mins_all = df_day.index.hour * 60 + df_day.index.minute
+        orb = df_day[(mins_all >= 765) & (mins_all < 795)]
+        if len(orb) < 3:
+            return None
+        max_or_rng = 0.65 if is_index else 1.80
+        min_or_rng = 0.08 if is_index else 0.25
+        eff_max_from_pc = 1.60 if is_index else 3.50
+    else:
+        orb = df_day.iloc[:orb_bars]
+        max_or_rng = 0.65 if is_index else 2.00
+        min_or_rng = 0.10 if is_index else 0.35
+        eff_max_from_pc = max_from_pc
+
     or_hi = float(orb['high'].max())
     or_lo = float(orb['low'].min())
     or_op = float(orb['open'].iloc[0])
     or_rng_pct = (or_hi - or_lo) / max(1.0, or_op) * 100.0
-    if or_rng_pct > (0.65 if is_index else 2.00) or or_rng_pct < (0.10 if is_idx_flag(is_index) else 0.35):
+    if or_rng_pct > max_or_rng or or_rng_pct < min_or_rng:
         return None
 
     r = df_day.iloc[bar_idx]
@@ -263,7 +280,7 @@ def check_v2_orb_signal(
         raw = abs(c - or_mid) / max(1.0, c)
         return max(0.0022, min(0.0045, raw)) if is_index else max(0.0065, min(0.0130, raw))
 
-    # Fresh 15m ORB High Breakout (CALL)
+    # Fresh ORB High Breakout (CALL)
     if (
         (c > or_hi)
         and (prev_c <= or_hi)
@@ -271,7 +288,7 @@ def check_v2_orb_signal(
         and ((c - l) / br >= 0.65)
         and (c > vwap)
         and n_bull
-        and (from_pc <= max_from_pc)
+        and (from_pc <= eff_max_from_pc)
         and (is_index or rs >= min_rs)
     ):
         sl_pct = _orb_mid_sl()
@@ -283,7 +300,7 @@ def check_v2_orb_signal(
             'rs_vs_nifty': round(rs, 2), 'from_pc_pct': round(from_pc, 2),
         }
 
-    # Fresh 15m ORB Low Breakdown (PUT)
+    # Fresh ORB Low Breakdown (PUT)
     if (
         (c < or_lo)
         and (prev_c >= or_lo)
@@ -291,7 +308,7 @@ def check_v2_orb_signal(
         and ((h - c) / br >= 0.65)
         and (c < vwap)
         and n_bear
-        and (from_pc >= -max_from_pc)
+        and (from_pc >= -eff_max_from_pc)
         and (is_index or rs <= -min_rs)
     ):
         sl_pct = _orb_mid_sl()
@@ -915,11 +932,41 @@ def send_v2_eod_journal() -> None:
     _save_v2_state(state)
 
 
+def run_v2_slab_session(top_n_stocks: int = 60, tp_r: float = 3.0) -> None:
+    """
+    Runs continuous 5-minute V2 cycles for the active slab (09:30-10:45 or 13:15-15:15 IST).
+    Ideal when triggered once per slab via external workflow_dispatch (no reliance on delayed GitHub schedule!).
+    """
+    import time
+    start_ts = time.time()
+    cycle = 1
+    while (time.time() - start_ts) < (85 * 60):
+        ist_now = _get_ist_now()
+        m = ist_now.hour * 60 + ist_now.minute
+        if not ((570 <= m <= 650) or (795 <= m <= 915)):
+            print(f"[V2 SLAB]: {ist_now.strftime('%I:%M:%S %p IST')} outside slab window. Ending session.")
+            break
+        print(f"\n>>> [V2 SLAB CYCLE #{cycle}] {ist_now.strftime('%I:%M:%S %p IST')}")
+        try:
+            run_v2_live_cycle(top_n_stocks=top_n_stocks, tp_r=tp_r)
+        except Exception as e:
+            print(f"[V2 SLAB ERROR #{cycle}]: {e}")
+        cycle += 1
+        cur_ts = int(time.time())
+        sleep_s = max(15, 300 - (cur_ts % 300) + 12)
+        next_m = (_get_ist_now() + datetime.timedelta(seconds=sleep_s)).hour * 60 + (_get_ist_now() + datetime.timedelta(seconds=sleep_s)).minute
+        if not ((570 <= next_m <= 650) or (795 <= next_m <= 915)):
+            break
+        print(f"[V2 SLAB]: Sleeping {sleep_s}s until next 5m candle close...")
+        time.sleep(sleep_s)
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--backtest-60d', action='store_true')
     ap.add_argument('--scan-live', action='store_true')
     ap.add_argument('--live-cycle', action='store_true')
+    ap.add_argument('--slab-session', action='store_true')
     ap.add_argument('--send-journal', action='store_true')
     ap.add_argument('--ignore-window', action='store_true')
     ap.add_argument('--force-journal', action='store_true')
@@ -928,6 +975,8 @@ if __name__ == '__main__':
     args = ap.parse_args()
     if args.send_journal:
         send_v2_eod_journal()
+    elif args.slab_session:
+        run_v2_slab_session(top_n_stocks=args.top_n, tp_r=args.tp_r)
     elif args.live_cycle:
         run_v2_live_cycle(top_n_stocks=args.top_n, tp_r=args.tp_r, ignore_window=args.ignore_window)
     elif args.scan_live:
