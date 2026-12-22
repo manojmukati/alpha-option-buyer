@@ -1,6 +1,24 @@
 {
-  "date": "2026-12-21",
-  "dispatched": {},
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:43 PM IST"
+  "date": "2026-12-22",
+  "dispatched": {
+    "dispatched_2026-12-22_morning_BANKNIFTY": 1797912593.959931,
+    "dispatched_2026-12-22_morning_BANKNIFTY_contract": "BANKNIFTY26DEC62500PE",
+    "BANKNIFTY": 1797912593.959933,
+    "BANKNIFTY_contract": "BANKNIFTY26DEC62500PE",
+    "slab_indices_2026-12-22_morning": [
+      "BANKNIFTY",
+      "NIFTY"
+    ],
+    "dispatched_2026-12-22_morning_NIFTY": 1797912982.5665143,
+    "dispatched_2026-12-22_morning_NIFTY_contract": "NIFTY26DEC25450PE",
+    "NIFTY": 1797912982.5665166,
+    "NIFTY_contract": "NIFTY26DEC25450PE",
+    "dispatched_2026-12-22_morning_TRENT": 1797913545.0837138,
+    "dispatched_2026-12-22_morning_TRENT_contract": "TRENT26DEC3200PE",
+    "TRENT": 1797913545.0837166,
+    "TRENT_contract": "TRENT26DEC3200PE",
+    "slab_stocks_2026-12-22_morning": [
+      "TRENT"
+    ]
+  }
 }
