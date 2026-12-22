@@ -743,7 +743,8 @@ def evaluate_5pillar_stock_engine(
     silent_base_ok = (rvol_3bar <= 1.25) and (0.60 <= real_rvol <= 1.50) and (0.06 <= coil_span_pct <= stk_coil_cap) and (nr_ratio <= max_nr_silent)
     coil_pass_ok = silent_base_ok
     silent_call_ok = coil_pass_ok and (0.05 <= pct_day_open <= 0.85) and (rel_alpha_pct >= 0.35) and bool(nifty_regime.get('allow_stock_call', False))
-    silent_put_ok = coil_pass_ok and (-0.85 <= pct_day_open <= -0.05) and (rel_alpha_pct <= -0.35) and bool(nifty_regime.get('allow_stock_put', False))
+    # Live-audited guard (72 live trades: morning STOCK PUT was 12% WR / -Rs 25,666): avoid chasing over-extended morning drops
+    silent_put_ok = coil_pass_ok and (-0.55 <= pct_day_open <= -0.05) and (rel_alpha_pct <= -0.60) and (nifty_pct <= -0.25) and bool(nifty_regime.get('allow_stock_put', False))
 
     # High-ADR Institutional Impulse Flag: unlocks BSE-style continuation breakouts strictly BEFORE HOD breakout
     flag_coil_cap = min(0.72, 0.28 * stock_adr_pct) if stock_adr_pct is not None else 0.60
@@ -963,7 +964,7 @@ def evaluate_5pillar_stock_engine(
 
         if not opt or not opt.get('is_liquid', False):
             continue
-        min_oi_req = 8.5 if direction == 'CALL' else 7.0
+        min_oi_req = 8.5 if direction == 'CALL' else 9.0
         if (not skip_gate4) and float(opt.get('oi_score', 0.0) or 0.0) < min_oi_req:
             continue
 
@@ -1163,7 +1164,7 @@ def evaluate_5pillar_index_engine(
         if aft_move_pct is None or abs(aft_move_pct) > 0.70 or abs(pct_change) > 1.35:
             return None
     else:
-        if abs(pct_change) > 0.70:
+        if abs(pct_change) > 0.50:
             return None
 
     comp_clean = df_slice.iloc[1:-2].tail(20) if len(df_slice) > 3 else df_slice.iloc[:-2]
@@ -1301,11 +1302,11 @@ def evaluate_5pillar_index_engine(
         # GATE 2 DIRECTIONAL FLOW VALIDATION (Rolling 15m Flow + 3-bar Delta; ZERO Candle Color)
         # ---------------------------------------------------------------------
         if direction == 'CALL':
-            if bvc_cum_ratio < idx_cum_min or bvc_3bar_mean < idx_f15_min or cvd_slope3 <= 0.0 or eval_bvc < -0.30:
+            if bvc_cum_ratio < idx_cum_min or bvc_3bar_mean < idx_f15_min or cvd_slope3 <= 0.0 or eval_bvc < 0.0:
                 continue
             p2_score = round(min(25.0, 16.5 + min(3.5, max(0.0, eval_bvc) * 6.0) + min(3.0, bvc_3bar_mean * 6.5) + min(2.0, bvc_cum_ratio * 5.0 + max(0.0, delta_inflection) * 1.5)), 2)
         else:  # PUT
-            if bvc_cum_ratio > -idx_cum_min or bvc_3bar_mean > -idx_f15_min or cvd_slope3 >= 0.0 or eval_bvc > 0.30:
+            if bvc_cum_ratio > -idx_cum_min or bvc_3bar_mean > -idx_f15_min or cvd_slope3 >= 0.0 or eval_bvc > -0.10:
                 continue
             p2_score = round(min(25.0, 16.5 + min(3.5, max(0.0, -eval_bvc) * 6.0) + min(3.0, (-bvc_3bar_mean) * 6.5) + min(2.0, (-bvc_cum_ratio) * 5.0 + max(0.0, -delta_inflection) * 1.5)), 2)
 

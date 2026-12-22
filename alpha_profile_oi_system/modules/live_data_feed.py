@@ -1879,12 +1879,12 @@ class LiveMarketDataFeed:
         exp_str = str(oi_res.get('expiry_date', ''))
         try:
             exp_dt = datetime.datetime.strptime(exp_str, '%d-%b-%Y')
-            yr_mon = exp_dt.strftime('%y%b').upper()
+            exp_tag = exp_dt.strftime('%d%b').upper()
         except Exception:
-            yr_mon = get_ist_time().strftime('%y%b').upper()
+            exp_tag = get_ist_time().strftime('%d%b').upper()
 
         stk_str = f"{int(atm_strike)}" if atm_strike == int(atm_strike) else f"{atm_strike:.1f}"
-        contract_name = f"{sym_clean}{yr_mon}{stk_str}{opt_type}"
+        contract_name = f"{sym_clean}{exp_tag}{stk_str}{opt_type}"
 
         # Executable pricing: Entry at ask, monitoring at bid
         entry_p = ask
@@ -2000,13 +2000,21 @@ class LiveMarketDataFeed:
         if target_strike is None:
             return None
 
-        target_ym = None
+        target_exp_pat = None
         if contract_identifier:
-            m_ym = re.search(r'(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)', str(contract_identifier).upper())
-            if m_ym:
-                target_ym = f"{m_ym.group(2).title()}-20{m_ym.group(1)}"
+            c_up = str(contract_identifier).upper()
+            m_dm = re.search(r'(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)', c_up)
+            if m_dm:
+                num_2 = m_dm.group(1)
+                mon_3 = m_dm.group(2).title()
+                cur_yy = get_ist_time().strftime('%y')
+                # Disambiguate new DDMMM (e.g. 29DEC -> 29-Dec) vs legacy YYMMM (e.g. 26DEC -> Dec-2026)
+                if num_2 == cur_yy and (f"{mon_3}-20{num_2}" in " ".join(str(x.get('expiryDate', '')) for x in oc_data['records']['data'])):
+                    target_exp_pat = f"{mon_3}-20{num_2}"
+                else:
+                    target_exp_pat = f"{num_2}-{mon_3}"
 
-        for require_exp in ([True, False] if target_ym else [False]):
+        for require_exp in ([True, False] if target_exp_pat else [False]):
             for item in oc_data['records']['data']:
                 item_strike = clean_num(item.get('strikePrice', 0.0))
                 side_dict = item.get(target_side)
@@ -2014,7 +2022,7 @@ class LiveMarketDataFeed:
                     continue
                 if require_exp:
                     item_exp = str(side_dict.get('expiryDate', item.get('expiryDate', '')) or '')
-                    if target_ym.upper() not in item_exp.upper():
+                    if target_exp_pat.upper() not in item_exp.upper():
                         continue
                 row_strike = clean_num(side_dict.get('strikePrice', item_strike))
                 if row_strike > 0.0 and abs(row_strike - target_strike) < 0.1:
