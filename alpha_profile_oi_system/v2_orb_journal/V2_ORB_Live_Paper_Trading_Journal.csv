@@ -1,0 +1,1 @@
+Trade_ID,Date,Signal_Time_IST,Symbol,Type,Direction,Lot_Size,Entry_Spot,SL_Spot,TP_3R_Spot,SL_Pct,OR_High,OR_Low,OR_Mid,RVOL,RS_vs_Nifty,From_PC_Pct,Exit_Time_IST,Exit_Spot,Spot_Move_Pct,Gross_R,Net_R,Est_Opt_Pts,Est_Net_PnL_INR,Max_Fav_R,Status,Exit_Reason,Notes
