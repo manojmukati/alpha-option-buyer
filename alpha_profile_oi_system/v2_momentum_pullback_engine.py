@@ -187,6 +187,16 @@ def enrich_indicators(df: pd.DataFrame, is_index: bool = False) -> pd.DataFrame:
     return d
 
 
+def _get_v2_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
+    """Exact V2 slabs: Morning 09:30-10:45 IST | Afternoon 13:15-14:30 IST."""
+    m = ist_dt.hour * 60 + ist_dt.minute
+    if 570 <= m <= 645:
+        return 'morning'
+    if 795 <= m <= 870:
+        return 'afternoon'
+    return None
+
+
 def check_v2_orb_signal(
     sym: str,
     df_day: pd.DataFrame,
@@ -197,14 +207,18 @@ def check_v2_orb_signal(
     min_rvol: float = 2.0,
     min_rs: float = 0.60,
     max_from_pc: float = 2.50,
-    end_bar_offset: int = 18,   # 09:30 to 11:00 IST
+    enforce_slabs: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
     Checks a zero-lookahead 15m ORB expansion signal strictly on closed bar `bar_idx`.
+    Allowed entry slabs: Morning 09:30-10:45 IST | Afternoon 13:15-14:30 IST.
     Entry is ALWAYS at `bar_idx + 1` Open.
     Stop-Loss is anchored structurally to the 15m ORB Midpoint (clamped to realistic bounds).
     """
-    if bar_idx < orb_bars or bar_idx >= len(df_day) - 1 or bar_idx >= (orb_bars + end_bar_offset):
+    if bar_idx < orb_bars or bar_idx >= len(df_day) - 1:
+        return None
+    bar_ts = df_day.index[bar_idx]
+    if enforce_slabs and _get_v2_slab_name(bar_ts) is None:
         return None
     if nifty_row is None:
         return None
@@ -582,7 +596,7 @@ def _save_v2_journal(df: pd.DataFrame) -> None:
             ('Total Recorded Trades', int(len(df))),
             ('Open Trades', int((df['Status'] == 'OPEN').sum())),
             ('Closed Trades', 0),
-            ('Note', 'Separate from V1 5-Pillar. Waiting for first qualifying 15m ORB signal (09:30-11:00 IST).'),
+            ('Note', 'Separate from V1 5-Pillar. Slabs: 09:30-10:45 AM & 01:15-02:30 PM IST. Waiting for first signal.'),
         ]
     summary_df = pd.DataFrame(summary_rows, columns=['Metric', 'Value'])
     with pd.ExcelWriter(V2_XLSX_PATH, engine='openpyxl') as writer:
@@ -746,16 +760,21 @@ def run_v2_live_cycle(top_n_stocks: int = 60, tp_r: float = 3.0, ignore_window: 
                 )
                 _send_v2_owner_dm(notifier, exit_msg)
 
-    # --- 2. Scan for New 15m ORB Entries (09:30 - 11:00 IST only) ---
-    in_entry_window = (not monitor_only) and (ignore_window or (570 <= mins_now <= 660))
+    # --- 2. Scan for New 15m ORB Entries (Morning 09:30-10:45 & Afternoon 13:15-14:30 IST) ---
+    cur_slab = _get_v2_slab_name(ist_now)
+    in_entry_window = (not monitor_only) and (ignore_window or (cur_slab is not None))
     if in_entry_window:
+        slab_key = cur_slab or 'manual'
+        slab_idx_k = f"{slab_key}_index_count"
+        slab_stk_k = f"{slab_key}_stock_count"
+        slab_syms_k = f"{slab_key}_dispatched_symbols"
         pool = select_liquid_pool(raw_map, top_n=top_n_stocks)
         nifty_enr = enrich_indicators(raw_map['NIFTY'], is_index=True)
         n_day = nifty_enr[nifty_enr.index.date == today_d]
         if len(n_day) >= 5:
             # Evaluate strictly on the just-closed 5m bar (`-2`)
             eval_ts = n_day.index[-2]
-            dispatched_set = set(state.get('dispatched_symbols', []))
+            dispatched_set = set(state.get(slab_syms_k, state.get('dispatched_symbols', [])))
             candidates: List[Dict[str, Any]] = []
             for s in ['NIFTY', 'BANKNIFTY'] + pool:
                 if s in dispatched_set or s not in raw_map:
@@ -767,7 +786,7 @@ def run_v2_live_cycle(top_n_stocks: int = 60, tp_r: float = 3.0, ignore_window: 
                 bi = int(sd.index.get_loc(eval_ts))
                 if bi >= len(sd) - 1:
                     continue
-                sig = check_v2_orb_signal(s, sd, bi, n_day.loc[eval_ts], is_index=(s in INDEX_SYMS))
+                sig = check_v2_orb_signal(s, sd, bi, n_day.loc[eval_ts], is_index=(s in INDEX_SYMS), enforce_slabs=(not ignore_window))
                 if sig is not None:
                     sig['entry_spot'] = round(float(sd.iloc[bi + 1]['open']), 2)
                     candidates.append(sig)
@@ -775,9 +794,9 @@ def run_v2_live_cycle(top_n_stocks: int = 60, tp_r: float = 3.0, ignore_window: 
             candidates.sort(key=lambda x: abs(float(x.get('rs_vs_nifty', 0.0))) * float(x.get('rvol', 1.0)), reverse=True)
             for sig in candidates:
                 is_idx = bool(sig['is_index'])
-                if is_idx and int(state.get('index_count', 0)) >= V2_MAX_INDICES_PER_DAY:
+                if is_idx and int(state.get(slab_idx_k, 0)) >= V2_MAX_INDICES_PER_DAY:
                     continue
-                if (not is_idx) and int(state.get('stock_count', 0)) >= V2_MAX_STOCKS_PER_DAY:
+                if (not is_idx) and int(state.get(slab_stk_k, 0)) >= V2_MAX_STOCKS_PER_DAY:
                     continue
 
                 sym = sig['symbol']
@@ -819,13 +838,16 @@ def run_v2_live_cycle(top_n_stocks: int = 60, tp_r: float = 3.0, ignore_window: 
                     'Max_Fav_R': 0.0,
                     'Status': 'OPEN',
                     'Exit_Reason': '',
-                    'Notes': 'V2 15m ORB (Spot-derived ATM est; zero NSE/Akamai calls)',
+                    'Notes': f'V2 15m ORB [{slab_key}] (Spot-derived ATM est; zero NSE/Akamai calls)',
                 }
                 df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
                 state.setdefault('dispatched_symbols', []).append(sym)
+                state.setdefault(slab_syms_k, []).append(sym)
                 if is_idx:
+                    state[slab_idx_k] = int(state.get(slab_idx_k, 0)) + 1
                     state['index_count'] = int(state.get('index_count', 0)) + 1
                 else:
+                    state[slab_stk_k] = int(state.get(slab_stk_k, 0)) + 1
                     state['stock_count'] = int(state.get('stock_count', 0)) + 1
                 changed = True
 
