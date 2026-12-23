@@ -1,7 +1,18 @@
 {
-  "date": "2026-12-22",
-  "dispatched_symbols": [],
-  "index_count": 0,
-  "stock_count": 0,
-  "eod_sent": true
+  "date": "2026-12-23",
+  "dispatched_symbols": [
+    "PAYTM",
+    "BANKNIFTY",
+    "NIFTY"
+  ],
+  "index_count": 2,
+  "stock_count": 1,
+  "eod_sent": false,
+  "afternoon_dispatched_symbols": [
+    "PAYTM",
+    "BANKNIFTY",
+    "NIFTY"
+  ],
+  "afternoon_stock_count": 1,
+  "afternoon_index_count": 2
 }
