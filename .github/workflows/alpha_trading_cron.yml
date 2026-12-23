@@ -97,9 +97,69 @@ jobs:
             echo "No changes in Excel journals or cache. Clean exit."
           else
             git commit -m "Auto-update Trading Journals & Dispatched Signals [skip ci]"
-            git push
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin main && git push && break || sleep 3
+            done
           fi
 
       - name: Execution Summary
         run: |
           echo "Screener pass finished. Only pure signals dispatched if qualified; Excel journals maintained; zero noise sent if no signal."
+
+  run-v2-orb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests openpyxl pandas numpy yfinance
+
+      - name: Execute V2 15m ORB Slab Session (Owner Chatbot DM ONLY, Zero Group, Zero Akamai)
+        if: "${{ (github.event_name == 'schedule' && github.event.schedule != '5 10 * * 1-5') || github.event.inputs.action == 'screener' || github.event.inputs.action == 'force_screener' || github.event_name == 'repository_dispatch' }}"
+        env:
+          PYTHONUNBUFFERED: '1'
+          TZ: 'Asia/Kolkata'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.action }}" = "force_screener" ]; then
+            python alpha_profile_oi_system/v2_momentum_pullback_engine.py --live-cycle --ignore-window
+          else
+            python alpha_profile_oi_system/v2_momentum_pullback_engine.py --slab-session
+          fi
+
+      - name: V2 EOD Excel Journal Dispatch (Strictly Owner Chatbot DM)
+        if: "${{ (github.event_name == 'schedule' && github.event.schedule == '5 10 * * 1-5') || github.event.inputs.action == 'send_journal' }}"
+        env:
+          PYTHONUNBUFFERED: '1'
+          TZ: 'Asia/Kolkata'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python alpha_profile_oi_system/v2_momentum_pullback_engine.py --send-journal
+
+      - name: Commit and Push V2 Separate Journal Only
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add alpha_profile_oi_system/v2_orb_journal/ || true
+          if git diff --staged --quiet; then
+            echo "No V2 journal changes. Clean exit."
+          else
+            git commit -m "Auto-update V2 15m ORB Paper Journal [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin main && git push && break || sleep 3
+            done
+          fi
