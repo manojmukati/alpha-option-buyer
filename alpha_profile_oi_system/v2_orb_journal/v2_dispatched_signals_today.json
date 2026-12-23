@@ -7,7 +7,7 @@
   ],
   "index_count": 2,
   "stock_count": 1,
-  "eod_sent": false,
+  "eod_sent": true,
   "afternoon_dispatched_symbols": [
     "PAYTM",
     "BANKNIFTY",
