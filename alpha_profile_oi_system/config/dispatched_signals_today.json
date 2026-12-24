@@ -1,26 +1,12 @@
 {
-  "date": "2026-12-23",
+  "date": "2026-12-24",
   "dispatched": {
-    "dispatched_2026-12-23_morning_CIPLA": 1797999914.989439,
-    "dispatched_2026-12-23_morning_CIPLA_contract": "CIPLA29DEC1540CE",
-    "CIPLA": 1797999914.9894402,
-    "CIPLA_contract": "CIPLA29DEC1540CE",
-    "slab_stocks_2026-12-23_morning": [
-      "CIPLA",
+    "dispatched_2026-12-24_morning_LAURUSLABS": 1798085377.1037915,
+    "dispatched_2026-12-24_morning_LAURUSLABS_contract": "LAURUSLABS29DEC2900CE",
+    "LAURUSLABS": 1798085377.103793,
+    "LAURUSLABS_contract": "LAURUSLABS29DEC2900CE",
+    "slab_stocks_2026-12-24_morning": [
       "LAURUSLABS"
-    ],
-    "dispatched_2026-12-23_morning_LAURUSLABS": 1798000289.1720219,
-    "dispatched_2026-12-23_morning_LAURUSLABS_contract": "LAURUSLABS29DEC2880CE",
-    "LAURUSLABS": 1798000289.1720238,
-    "LAURUSLABS_contract": "LAURUSLABS29DEC2880CE",
-    "dispatched_2026-12-23_morning_BANKNIFTY": 1798001762.9026394,
-    "dispatched_2026-12-23_morning_BANKNIFTY_contract": "BANKNIFTY29DEC62300PE",
-    "BANKNIFTY": 1798001762.9026413,
-    "BANKNIFTY_contract": "BANKNIFTY29DEC62300PE",
-    "slab_indices_2026-12-23_morning": [
-      "BANKNIFTY"
     ]
-  },
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:47 PM IST"
+  }
 }
