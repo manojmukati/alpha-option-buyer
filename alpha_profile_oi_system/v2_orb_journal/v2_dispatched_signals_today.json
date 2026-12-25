@@ -1,21 +1,7 @@
 {
-  "date": "2026-12-24",
-  "dispatched_symbols": [
-    "BIOCON",
-    "NIFTY",
-    "BANKNIFTY"
-  ],
-  "index_count": 2,
-  "stock_count": 1,
-  "eod_sent": true,
-  "morning_dispatched_symbols": [
-    "BIOCON",
-    "NIFTY"
-  ],
-  "morning_stock_count": 1,
-  "morning_index_count": 1,
-  "afternoon_dispatched_symbols": [
-    "BANKNIFTY"
-  ],
-  "afternoon_index_count": 1
+  "date": "2026-12-25",
+  "dispatched_symbols": [],
+  "index_count": 0,
+  "stock_count": 0,
+  "eod_sent": true
 }
