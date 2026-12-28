@@ -44,7 +44,10 @@ permissions:
 jobs:
   run-alpha-trading:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 125
+    concurrency:
+      group: v1-alpha-slab
+      cancel-in-progress: false
 
     steps:
       - name: Checkout Repository
@@ -67,6 +70,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: '1'
           TZ: 'Asia/Kolkata'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -82,6 +86,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: '1'
           TZ: 'Asia/Kolkata'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -89,10 +94,11 @@ jobs:
           python alpha_profile_oi_system/daily_autonomous_screener.py --send-journal
 
       - name: Commit and Push Updated Excel Journals & Cache
+        if: always()
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add alpha_profile_oi_system/*.xlsx alpha_profile_oi_system/*.csv alpha_profile_oi_system/config/dispatched_signals_today.json || true
+          git add alpha_profile_oi_system/*.xlsx alpha_profile_oi_system/*.csv alpha_profile_oi_system/config/dispatched_signals_today.json alpha_profile_oi_system/config/daily_rvol_lock.json || true
           if git diff --staged --quiet; then
             echo "No changes in Excel journals or cache. Clean exit."
           else
