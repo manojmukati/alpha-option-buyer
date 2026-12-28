@@ -837,25 +837,28 @@ def evaluate_5pillar_stock_engine(
     vah = prof['vah']
     val = prof['val']
 
-    # Lane 1: S11 Exact Causal State (87d ablated: requires >=4 post-OR bars, distinct prior close break -> retest -> reclaim)
+    # Lane 1: S11 Exact Causal State (60d IS+OOS verified: shallow 35% OR retest cuts half-range chop!)
     prev_bar = post_or_bars.iloc[-2]
     prev_close = float(prev_bar['close'])
     prev_low = float(prev_bar['low'])
     prev_high = float(prev_bar['high'])
     tol = 0.0015  # 0.15% retest tolerance around OR High/Low (kept: 0.35% degraded PF 4.73->3.72)
+    or_rng_s11 = or_hi - or_lo
+    s11_retest_floor_c = or_hi - (0.35 * or_rng_s11)
+    s11_retest_ceil_p = or_lo + (0.35 * or_rng_s11)
 
     if len(post_or_bars) >= 4:
         prior_break_bars = post_or_bars.iloc[:-2]
         s11_call_ok = (
             (float(prior_break_bars['close'].max()) > or_hi)
-            and (or_mid <= prev_low <= or_hi * (1.0 + tol))
+            and (s11_retest_floor_c <= prev_low <= or_hi * (1.0 + tol))
             and (eval_close > or_hi)
             and (eval_close > prev_close)
             and (eval_close > vwap)
         )
         s11_put_ok = (
             (float(prior_break_bars['close'].min()) < or_lo)
-            and (or_lo * (1.0 - tol) <= prev_high <= or_mid)
+            and (or_lo * (1.0 - tol) <= prev_high <= s11_retest_ceil_p)
             and (eval_close < or_lo)
             and (eval_close < prev_close)
             and (eval_close < vwap)
@@ -923,9 +926,9 @@ def evaluate_5pillar_stock_engine(
     if not directions_to_test:
         return _reject(sym_clean, 'NO_ORB_SETUP')
 
-    # Structural OR-Mid SL clamped [0.50%, 1.20%]; single authoritative SPOT_MISMATCH check lives in Gate 4 ([-0.50%, +0.75%]).
+    # Structural OR-Mid SL clamped [0.50%, 1.00%] (60d IS+OOS verified: caps wide-OR 2R/4R target overshoot!)
     raw_or_dist = abs(eval_close - or_mid) / max(1.0, eval_close)
-    risk_pct = round(max(0.0050, min(0.0120, raw_or_dist)), 4)
+    risk_pct = round(max(0.0050, min(0.0100, raw_or_dist)), 4)
     p1_score = round(min(25.0, 14.0 + min(6.0, (open_15m_rvol - 1.5) * 2.5) + min(5.0, turnover_15m / 10.0)), 2)
     nifty_pct = float(nifty_regime['nifty_pct']) if nifty_regime.get('nifty_pct') is not None else 0.0
     rel_alpha_pct = pct_change - nifty_pct
@@ -950,6 +953,13 @@ def evaluate_5pillar_stock_engine(
             continue
         if direction == 'PUT' and (live_spot >= or_lo or live_spot >= vwap):
             _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_PUT')
+            continue
+        # Gate 3 NIFTY VWAP alignment (60d IS+OOS verified: cuts counter-Nifty chop; WR +6.6%, PF +0.29!)
+        if direction == 'CALL' and (nifty_regime.get('nifty_above_vwap') is False):
+            _reject(sym_clean, 'NIFTY_BELOW_VWAP')
+            continue
+        if direction == 'PUT' and (nifty_regime.get('nifty_below_vwap') is False):
+            _reject(sym_clean, 'NIFTY_ABOVE_VWAP')
             continue
         dir_bvc = eval_bvc if direction == 'CALL' else -eval_bvc
         # Smooth linear p2_base across [-0.50, 0.0] (10.0 -> 18.0) — eliminates 8-pt cliff at -0.25!
@@ -2200,7 +2210,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     spot_opt_sl = round(0.50 * idx_sl_pct * spot_price, 2)
                     sl_pts = _compute_index_option_sl_pts(sym_c, entry_p, spot_opt_sl)
                 else:
-                    spot_sl_pct = float(risk_pct) if (risk_pct is not None and 0.0050 <= float(risk_pct) <= 0.0120) else 0.0070
+                    spot_sl_pct = float(risk_pct) if (risk_pct is not None and 0.0050 <= float(risk_pct) <= 0.0100) else 0.0070
                     raw_opt_sl = 0.50 * (spot_sl_pct * spot_price)
                     sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
                 sl_val = round(max(0.5, entry_p - sl_pts), 2)

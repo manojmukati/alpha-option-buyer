@@ -2421,7 +2421,7 @@ class LiveMarketDataFeed:
             sl_pts = _compute_index_option_sl_pts(sym_clean, entry_p, spot_opt_sl)
         else:
             # Dynamic Stock Option 1R:2R:4R Risk Geometry (uses S11 OR-Mid risk_pct when passed, fallback 0.70%)
-            spot_sl_pct = float(risk_pct) if (risk_pct is not None and 0.0050 <= float(risk_pct) <= 0.0120) else 0.0070
+            spot_sl_pct = float(risk_pct) if (risk_pct is not None and 0.0050 <= float(risk_pct) <= 0.0100) else 0.0070
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
             sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
 

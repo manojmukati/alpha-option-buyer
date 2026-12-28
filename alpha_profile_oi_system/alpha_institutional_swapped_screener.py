@@ -666,15 +666,15 @@ class ActiveOptionTrade:
             if cur_gain >= (self.spot_sl * 1.50):
                 self.breakeven_armed = True
 
-        # Option-Buyer Theta Defense: cut stagnant underwater stock trades (<+0.50R & <=0.0) after 120 mins without choking EOD runners
+        # Option-Buyer Theta Defense: cut stagnant underwater stock trades (<+0.50R & <=0.0) after 45 mins (60d IS+OOS verified!)
         if (not self.is_idx) and (not self.t1_hit) and (not self.profit_locked) and (not self.breakeven_armed):
             if hasattr(ts, '__sub__') and hasattr(self.entry_time, '__sub__'):
                 held_secs = (ts - self.entry_time).total_seconds()
             else:
                 held_secs = float(self.step * 180)
-            if held_secs >= 7200.0 and cur_gain <= 0.0 and max(self.max_fav_pts, fav_move) < (self.spot_sl * 0.50):
+            if held_secs >= 2700.0 and cur_gain <= 0.0 and max(self.max_fav_pts, fav_move) < (self.spot_sl * 0.50):
                 self.spot_exit = b_close
-                self.exit_reason = "TIMEOUT_NO_MOM_120M"
+                self.exit_reason = "TIMEOUT_NO_MOM_45M"
                 self.exit_time = ts
                 self.is_closed = True
                 return
@@ -1455,21 +1455,21 @@ class AlphaInstitutionalSwappedScreener:
                         # Delta-based loss mark when option quote bid is unavailable (tagged explicitly)
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
                         exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
-                # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 120+ mins (<=0% & <+0.50R) without choking runners
-                elif (not is_index_trade) and entry_elapsed_mins >= 120 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
+                # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<=0% & <+0.50R; 60d IS+OOS verified!)
+                elif (not is_index_trade) and entry_elapsed_mins >= 45 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
                     if (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0 and spot_pct_gain < (0.50 * spot_1r_pct))):
-                        exit_reason = 'TIMEOUT_NO_MOM_120M'
+                        exit_reason = 'TIMEOUT_NO_MOM_45M'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
                         elif cur_bid_src == 'spot_delta':
                             exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.45), 2))
-                            exit_reason = 'TIMEOUT_NO_MOM_120M (EST_DELTA_NO_BID_QUOTE)'
+                            exit_reason = 'TIMEOUT_NO_MOM_45M (EST_DELTA_NO_BID_QUOTE)'
                         elif cur_bid_src == 'stale_ltp':
                             exit_price = cur_bid
-                            exit_reason = 'TIMEOUT_NO_MOM_120M (STALE_LTP_NO_BID_QUOTE)'
+                            exit_reason = 'TIMEOUT_NO_MOM_45M (STALE_LTP_NO_BID_QUOTE)'
                         else:
                             exit_price = cur_bid
-                            exit_reason = 'TIMEOUT_NO_MOM_120M (NO_QUOTE_NO_SPOT_EST_ENTRY)'
+                            exit_reason = 'TIMEOUT_NO_MOM_45M (NO_QUOTE_NO_SPOT_EST_ENTRY)'
                 # 4. End-of-Slab Clean Exit (explicitly tags stale LTP & missing-both fallbacks!)
                 if (not exit_reason) and force_slab_close:
                     exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
