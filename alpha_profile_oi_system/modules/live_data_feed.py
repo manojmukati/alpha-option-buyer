@@ -203,6 +203,17 @@ def get_ist_time() -> datetime.datetime:
     ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     return utc_now.astimezone(ist_tz)
 
+
+def _expiry_key(val) -> str:
+    """Normalises '29-Dec-2026' and '29-12-2026' to one comparable form ('29-DEC-2026')."""
+    s = str(val or '').strip()
+    for fmt in ('%d-%b-%Y', '%d-%m-%Y'):
+        try:
+            return datetime.datetime.strptime(s, fmt).strftime('%d-%b-%Y').upper()
+        except ValueError:
+            continue
+    return s.upper()
+
 def clean_num(val, default=0.0):
     """Safely parses finite float from raw data strings or numbers, handling Indian number units (K, L/Lakhs, Cr/Crores)."""
     if val is None or isinstance(val, bool):
@@ -1626,14 +1637,14 @@ class LiveMarketDataFeed:
                     return None
 
             if hint_up:
-                _matched = [e for e in expiry_dates if hint_up in str(e).upper()]
+                _matched = [e for e in expiry_dates if hint_up in _expiry_key(e)]
                 if (not _matched) and (not is_idx) and (expiry_dates is self._shared_equity_expiries):
                     # Shared calendar didn't contain hinted expiry -> query symbol's own contract-info once before failing!
                     _own_info = _safe_nse_fetch(NSE_OC_INFO_URL.format(symbol=_url_quote(sym_clean, safe='')), origin_url=NSE_OC_PAGE_URL)
                     if _own_info and _own_info.get('expiryDates'):
                         expiry_dates = _own_info['expiryDates']
                         self._expiry_cache[sym_clean] = expiry_dates
-                        _matched = [e for e in expiry_dates if hint_up in str(e).upper()]
+                        _matched = [e for e in expiry_dates if hint_up in _expiry_key(e)]
                 if not _matched:
                     # Strict Fail-Closed: never silently fetch default expiry for an unmatched hint!
                     self._last_oc_fail[cache_key] = time.time()
@@ -1793,7 +1804,7 @@ class LiveMarketDataFeed:
                     if not ce and not pe:
                         continue
                     item_exp = item.get('expiryDate') or item.get('expiryDates') or ce.get('expiryDate') or pe.get('expiryDate')
-                    if item_exp and str(item_exp).strip().upper() != act_exp_norm:
+                    if item_exp and _expiry_key(item_exp) != _expiry_key(active_expiry):
                         continue
                     stk = clean_num(item.get('strikePrice', 0.0))
                     if stk <= 0:
@@ -2551,7 +2562,7 @@ class LiveMarketDataFeed:
                 continue
             if require_exp:
                 item_exp = str(side_dict.get('expiryDate') or item.get('expiryDate') or item.get('expiryDates') or _sel_exp_hdr or '')
-                if target_exp_pat.upper() not in item_exp.upper():
+                if target_exp_pat.upper() not in _expiry_key(item_exp):
                     continue
             row_strike = clean_num(side_dict.get('strikePrice', item_strike))
             if row_strike > 0.0 and abs(row_strike - target_strike) < 0.1:

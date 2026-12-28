@@ -612,8 +612,10 @@ class ActiveOptionTrade:
             self.is_closed = True
             return
 
-        if adv_move >= self.spot_sl:
-            self.spot_exit = (self.spot_entry - self.spot_sl) if self.direction == 'CALL' else (self.spot_entry + self.spot_sl)
+        # Live exits on whichever stop fires first: spot stop, or premium stop (option delta ~0.5)
+        stop_dist = min(self.spot_sl, self.opt_sl_pts / 0.50)
+        if adv_move >= stop_dist:
+            self.spot_exit = (self.spot_entry - stop_dist) if self.direction == 'CALL' else (self.spot_entry + stop_dist)
             self.exit_reason = "SL_HIT"
             self.exit_time = ts
             self.is_closed = True
@@ -727,7 +729,7 @@ class ActiveOptionTrade:
         iv_crush_pts = round(min(2.0, self.opt_entry_premium * 0.015), 2) if "TIMEOUT" in (self.exit_reason or "") else 0.0
 
         if "SL_HIT" in (self.exit_reason or ""):
-            opt_pts = round(-(self.opt_sl_pts + (spread_slip_pts * 0.50)), 2)
+            opt_pts = round(-(min(self.opt_sl_pts, self.spot_sl * 0.50) + (spread_slip_pts * 0.50)), 2)
         else:
             opt_pts = round(gross_opt_pts - theta_decay_pts - spread_slip_pts - iv_crush_pts, 2)
 
@@ -1270,6 +1272,19 @@ class AlphaInstitutionalSwappedScreener:
                 print(f"[EXCEL JOURNAL ERROR] ({os.path.basename(fpath)}): {_fe}")
         print(f"[EXCEL JOURNAL]: Recorded {contract} across Daily & Monthly Ledgers.")
 
+    @staticmethod
+    def _sync_monthly_journal(df: pd.DataFrame, path: str) -> None:
+        """Updates today's rows in the monthly ledger by Trade_ID and keeps all older history (NaN-safe)."""
+        old = pd.read_excel(path)
+        if 'Trade_ID' in old.columns and 'Trade_ID' in df.columns:
+            new_ids = set(df['Trade_ID'].dropna().astype(str))
+            keep_mask = old['Trade_ID'].isna() | (~old['Trade_ID'].astype(str).isin(new_ids))
+            pd.concat([old[keep_mask], df], ignore_index=True).to_excel(path, index=False)
+        elif len(df) >= len(old):
+            df.to_excel(path, index=False)
+        else:
+            print("[MONTHLY EXCEL GUARD]: No Trade_ID column; monthly ledger left unchanged.")
+
     def update_open_paper_trades(self, force_slab_close: bool = False):
         csv_path = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
         daily_xl = os.path.join(CURRENT_DIR, 'Alpha_5Pillar_Live_Paper_Trading_Journal.xlsx')
@@ -1498,11 +1513,9 @@ class AlphaInstitutionalSwappedScreener:
                         if os.path.exists(xl):
                             try:
                                 if xl == monthly_xl:
-                                    _ex_m = pd.read_excel(xl)
-                                    if len(df) < len(_ex_m):
-                                        print(f"[MONTHLY EXCEL GUARD]: Refusing overwrite ({len(df)} < {len(_ex_m)} rows) to protect history.")
-                                        continue
-                                df.to_excel(xl, index=False)
+                                    self._sync_monthly_journal(df, xl)
+                                else:
+                                    df.to_excel(xl, index=False)
                             except Exception as _xle:
                                 print(f"[EXCEL UPDATE WARNING] ({os.path.basename(xl)}): {_xle}")
 
@@ -1531,11 +1544,9 @@ class AlphaInstitutionalSwappedScreener:
                     if os.path.exists(xl):
                         try:
                             if xl == monthly_xl:
-                                _ex_m = pd.read_excel(xl)
-                                if len(df) < len(_ex_m):
-                                    print(f"[MONTHLY EXCEL GUARD]: Refusing overwrite ({len(df)} < {len(_ex_m)} rows) to protect history.")
-                                    continue
-                            df.to_excel(xl, index=False)
+                                self._sync_monthly_journal(df, xl)
+                            else:
+                                df.to_excel(xl, index=False)
                         except Exception as _xle:
                             print(f"[EXCEL UPDATE WARNING] ({os.path.basename(xl)}): {_xle}")
 
