@@ -1,4 +1,5 @@
 import datetime
+import html
 import re
 import os
 import sys
@@ -107,46 +108,71 @@ class TelegramNotifier:
 
         all_recipients = [self.owner_chat_id] + self.group_chat_ids if send_to_group else [self.owner_chat_id]
         url = f"{self.base_url}/sendDocument"
+        overall_ok = True
         res = {"ok": False}
         for cid in all_recipients:
+            cur_res = {"ok": False}
             try:
                 with open(file_path, "rb") as doc_f:
                     resp = requests.post(
                         url,
                         data={"chat_id": cid, "caption": caption, "parse_mode": "HTML"},
                         files={"document": doc_f},
-                        timeout=30
+                        timeout=(5, 25)
                     )
-                    res = resp.json()
-                    if res.get("ok"):
+                    try:
+                        cur_res = resp.json()
+                    except Exception:
+                        cur_res = {"ok": False, "description": f"HTTP {resp.status_code}"}
+                    if cur_res.get("ok"):
                         print(f"[TELEGRAM DOCUMENT SUCCESS for {cid}]")
                     else:
-                        print(f"[TELEGRAM DOCUMENT WARNING for {cid}]: {res.get('description', res)}")
+                        print(f"[TELEGRAM DOCUMENT WARNING for {cid}]: {cur_res.get('description', cur_res)}")
             except Exception as e:
                 print(f"[TELEGRAM ERROR send_document for {cid}]: {e}")
-        return res
+                cur_res = {"ok": False, "error": str(e)}
+            res = cur_res
+            overall_ok = overall_ok and bool(cur_res.get("ok"))
+        out = dict(res)
+        out["ok"] = bool(overall_ok and bool(all_recipients))
+        return out
 
 
     def send_document_to_group(self, file_path, caption=""):
-        """Sends journal document to official Telegram group/channel."""
-        target_group = self.group_chat_ids[0] if getattr(self, 'group_chat_ids', None) else None
-        if not self.is_configured() or not target_group:
+        """Sends non-spreadsheet document to official Telegram group/channel(s)."""
+        groups = [str(g) for g in (getattr(self, 'group_chat_ids', None) or []) if g]
+        if not self.is_configured() or not groups:
             return {"ok": False, "reason": "not_configured"}
         if not os.path.exists(file_path):
             return {"ok": False, "reason": "file_not_found"}
-        try:
-            url = f"{self.base_url}/sendDocument"
-            with open(file_path, "rb") as doc_f:
-                resp = requests.post(
-                    url,
-                    data={"chat_id": target_group, "caption": caption, "parse_mode": "HTML"},
-                    files={"document": doc_f},
-                    timeout=30
-                )
-            return resp.json()
-        except Exception as e:
-            print(f"[TELEGRAM GROUP DOCUMENT ERROR]: {e}")
-            return {"ok": False, "error": str(e)}
+        # Security Mandate: spreadsheets contain private PnL and must NEVER go to group chats.
+        if file_path.lower().endswith(('.xlsx', '.xls', '.csv')):
+            return {"ok": False, "reason": "blocked_spreadsheet_group_security"}
+        url = f"{self.base_url}/sendDocument"
+        all_ok = True
+        last_res = {"ok": False}
+        for target_group in groups:
+            cur_res = {"ok": False}
+            try:
+                with open(file_path, "rb") as doc_f:
+                    resp = requests.post(
+                        url,
+                        data={"chat_id": target_group, "caption": caption, "parse_mode": "HTML"},
+                        files={"document": doc_f},
+                        timeout=(5, 25)
+                    )
+                try:
+                    cur_res = resp.json()
+                except Exception:
+                    cur_res = {"ok": False, "description": f"HTTP {resp.status_code}"}
+            except Exception as e:
+                print(f"[TELEGRAM GROUP DOCUMENT ERROR for {target_group}]: {e}")
+                cur_res = {"ok": False, "error": str(e)}
+            last_res = cur_res
+            all_ok = all_ok and bool(cur_res.get("ok"))
+        out = dict(last_res)
+        out["ok"] = bool(all_ok)
+        return out
     def send_document_to_owner_with_approval_prompt(self, file_path, caption=""):
         """Sends private journal/report strictly to the OWNER only. NEVER to group chat IDs."""
         if not self.is_configured():
@@ -163,9 +189,12 @@ class TelegramNotifier:
                     url,
                     data={"chat_id": self.owner_chat_id, "caption": caption, "parse_mode": "HTML"},
                     files={"document": doc_f},
-                    timeout=30
+                    timeout=(5, 25)
                 )
-                res = resp.json()
+                try:
+                    res = resp.json()
+                except Exception:
+                    res = {"ok": False, "description": f"HTTP {resp.status_code}"}
                 if res.get("ok"):
                     print(f"[TELEGRAM DOCUMENT SUCCESS for owner {self.owner_chat_id}]")
                 else:
@@ -185,7 +214,7 @@ class TelegramNotifier:
                 payload = {"chat_id": cid, "text": cur_text}
                 if cur_mode:
                     payload["parse_mode"] = cur_mode
-                resp = requests.post(url, json=payload, timeout=12)
+                resp = requests.post(url, json=payload, timeout=(5, 10))
                 try:
                     res = resp.json()
                 except Exception:
@@ -195,14 +224,27 @@ class TelegramNotifier:
                     return res
 
                 warn_desc = str(res.get("description", ""))
-                if cur_mode and ("can't parse entities" in warn_desc.lower() or "bad request" in warn_desc.lower()):
-                    cur_text = re.sub(r"<[^>]+>", "", text)
+                if cur_mode and ("can't parse entities" in warn_desc.lower()):
+                    cur_text = html.unescape(re.sub(r"<[^>]+>", "", text))
                     cur_mode = None
-                    continue
+                    # Retry plain-text fallback immediately without burning remaining network retries
+                    try:
+                        fb_resp = requests.post(url, json={"chat_id": cid, "text": cur_text}, timeout=(5, 10))
+                        fb_res = fb_resp.json()
+                        if fb_res.get("ok"):
+                            print(f"[TELEGRAM DISPATCH SUCCESS (plain fallback) for {cid}]")
+                        return fb_res
+                    except Exception as _fb_e:
+                        print(f"[TELEGRAM PLAIN FALLBACK ERROR for {cid}]: {_fb_e}")
+                        continue
 
                 retry_after = (res.get("parameters") or {}).get("retry_after")
                 if resp.status_code == 429 or retry_after is not None or "too many requests" in warn_desc.lower():
-                    wait_s = min(15.0, max(1.0, float(retry_after or 2.0) + 0.3))
+                    ra_val = float(retry_after or 2.0) + 0.3
+                    if ra_val > 15.0:
+                        print(f"[TELEGRAM 429 LONG COOLDOWN for {cid}]: retry_after={ra_val:.1f}s > 15s cap; failing fast.")
+                        return res
+                    wait_s = max(1.0, ra_val)
                     print(f"[TELEGRAM 429 RATE LIMIT for {cid}]: sleeping {wait_s:.1f}s (attempt {attempt}/{max_attempts})")
                     if attempt < max_attempts:
                         time.sleep(wait_s)
@@ -240,7 +282,8 @@ class TelegramNotifier:
 
         url = f"{self.base_url}/sendMessage"
         owner_ok = False
-        group_ok = (not is_trade_signal) or (len(all_recipients) <= 1)
+        has_groups = is_trade_signal and (len(all_recipients) > 1)
+        group_ok = (not has_groups)
         last_res = {"ok": False}
 
         for idx_r, cid in enumerate(all_recipients):
@@ -253,23 +296,23 @@ class TelegramNotifier:
             else:
                 group_ok = bool(ok_now) if idx_r == 1 else (group_ok and ok_now)
 
-        if is_trade_signal and self.group_chat_ids and not group_ok:
-            print("[TELEGRAM GROUP ALERT FAILURE]: Message delivered to owner but FAILED for group after retries!")
+        if is_trade_signal and has_groups and not group_ok:
+            print(f"[TELEGRAM GROUP ALERT FAILURE]: owner_ok={owner_ok}, group_ok={group_ok} after retries!")
 
         out = dict(last_res)
         out["owner_ok"] = owner_ok
         out["group_ok"] = group_ok
-        out["ok"] = bool(owner_ok or group_ok)
+        out["ok"] = bool(owner_ok and group_ok)
         return out
 
     def send_pre_alert(self, signal):
         """Dispatched at T_sig: Gives human trader 4 full minutes to prepare."""
-        sym = signal.get("Symbol", "")
-        opt_type = signal.get("Type", "CE")
-        contract = signal.get("Strike_Contract", "")
+        sym = html.escape(str(signal.get("Symbol", "")))
+        opt_type = html.escape(str(signal.get("Type", "CE")))
+        contract = html.escape(str(signal.get("Strike_Contract", "")))
         spot_p = float(signal.get("Spot_Entry", signal.get("spot_price", 0)))
-        alert_t = signal.get("Alert_Time", "")
-        is_index = sym in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
+        alert_t = html.escape(str(signal.get("Alert_Time", "")))
+        is_index = str(signal.get("Symbol", "")).upper() in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
         spot_tgt_txt = "+100 to +150 Points" if is_index else "+30 to +60 Points"
         
         lines = [
@@ -292,18 +335,19 @@ class TelegramNotifier:
 
     def send_trade_alert(self, trade):
         """Dispatched at T_sig + 4 min: Confirmed order fill."""
-        sym = trade.get("Symbol", trade.get("Stock_Index", ""))
-        opt_type = trade.get("Type", trade.get("Option_Action", "CE"))
-        contract = trade.get("Strike_Contract", trade.get("Contract", ""))
+        raw_sym = str(trade.get("Symbol", trade.get("Stock_Index", "")))
+        sym = html.escape(raw_sym)
+        opt_type = html.escape(str(trade.get("Type", trade.get("Option_Action", "CE"))))
+        contract = html.escape(str(trade.get("Strike_Contract", trade.get("Contract", ""))))
         spot_entry = float(trade.get("Spot_Entry", trade.get("Spot_Price", 0)))
-        entry_t = trade.get("Entry_Time", trade.get("Signal_Time_IST", ""))
+        entry_t = html.escape(str(trade.get("Entry_Time", trade.get("Signal_Time_IST", ""))))
         buy_p = float(trade.get("Option_Buy_Price", trade.get("Entry_Price_INR", 0)))
         sl_p = float(trade.get("Stop_Loss_Price", trade.get("Stop_Loss_INR", 0)))
         tgt_p = float(trade.get("Target_Price", trade.get("Target_1_INR", 0)))
         lot_sz = int(trade.get("Lot_Size", trade.get("Quantity", 50)))
-        lots = trade.get("Lots", "1x")
+        lots = html.escape(str(trade.get("Lots", "1x")))
         
-        is_index = sym in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
+        is_index = raw_sym.upper() in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
         risk_pts = round(buy_p - sl_p, 2)
         tgt_pts = round(tgt_p - buy_p, 2)
         spot_tgt_txt = "+100 to +150 Points" if is_index else "+30 to +60 Points"
@@ -328,20 +372,22 @@ class TelegramNotifier:
 
     def send_exit_alert(self, trade):
         """Dispatched on trade close: Target, Momentum Stall, or SL."""
-        contract = trade.get("Strike_Contract", trade.get("Option_Contract", ""))
+        contract = html.escape(str(trade.get("Strike_Contract", trade.get("Option_Contract", ""))))
         now_ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
-        exit_t = trade.get("Exit_Time") or now_ist.strftime("%I:%M:%S %p IST")
+        exit_t = html.escape(str(trade.get("Exit_Time") or now_ist.strftime("%I:%M:%S %p IST")))
         exit_p = float(trade.get("Option_Exit_Price", trade.get("Exit_Price_INR", 0)))
-        net_pnl = trade.get("Net_PnL", trade.get("Net_PnL_INR", "Rs. 0.00"))
-        hold_m = trade.get("Holding_Mins", trade.get("Holding_Minutes", "16m"))
-        reason = trade.get("Exit_Reason", trade.get("Outcome", "TARGET_MOMENTUM"))
+        net_pnl_raw = trade.get("Net_PnL", trade.get("Net_PnL_INR", "Rs. 0.00"))
+        net_pnl = html.escape(str(net_pnl_raw))
+        hold_m = html.escape(str(trade.get("Holding_Mins", trade.get("Holding_Minutes", "16m"))))
+        reason_raw = trade.get("Exit_Reason", trade.get("Outcome", "TARGET_MOMENTUM"))
+        reason = html.escape(str(reason_raw))
         pts_cap = trade.get("Points_Captured", 0.0)
-        spot_move = trade.get("Spot_Move") or f"{pts_cap:+.1f} pts"
-        opt_move = trade.get("Option_Move_Pts") or f"{pts_cap:+.2f} pts"
-        opt_pct = trade.get("Option_Move_Pct") or "0.0%"
+        spot_move = html.escape(str(trade.get("Spot_Move") or f"{pts_cap:+.1f} pts"))
+        opt_move = html.escape(str(trade.get("Option_Move_Pts") or f"{pts_cap:+.2f} pts"))
+        opt_pct = html.escape(str(trade.get("Option_Move_Pct") or "0.0%"))
         
-        reason_u = str(reason).upper()
-        pnl_clean = str(net_pnl).replace(",", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
+        reason_u = str(reason_raw).upper()
+        pnl_clean = str(net_pnl_raw).replace(",", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
         try:
             pnl_positive = float(pnl_clean) > 0.0
         except Exception:
@@ -375,18 +421,18 @@ class TelegramNotifier:
 
     def send_failure_diagnostic_alert(self, trade, diagnosis):
         """Dispatched automatically when a trade hits SL."""
-        sym = trade.get("Symbol", trade.get("Stock_Index", ""))
-        contract = trade.get("Strike_Contract", trade.get("Option_Contract", ""))
+        sym = html.escape(str(trade.get("Symbol", trade.get("Stock_Index", ""))))
+        contract = html.escape(str(trade.get("Strike_Contract", trade.get("Option_Contract", ""))))
         now_ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
-        exit_t = trade.get("Exit_Time") or now_ist.strftime("%I:%M:%S %p IST")
-        hold_m = trade.get("Holding_Mins", "14m")
-        spot_move = trade.get("Spot_Move", "-26.5 pts")
-        opt_move = trade.get("Option_Move_Pts", "-18.00 pts")
-        net_pnl = trade.get("Net_PnL", "-Rs. 1,470.00")
+        exit_t = html.escape(str(trade.get("Exit_Time") or now_ist.strftime("%I:%M:%S %p IST")))
+        hold_m = html.escape(str(trade.get("Holding_Mins", "14m")))
+        spot_move = html.escape(str(trade.get("Spot_Move", "-26.5 pts")))
+        opt_move = html.escape(str(trade.get("Option_Move_Pts", "-18.00 pts")))
+        net_pnl = html.escape(str(trade.get("Net_PnL", "-Rs. 1,470.00")))
         
-        flaw = diagnosis.get("primary_flaw", "DELTA_ABSORPTION")
-        inst_reason = diagnosis.get("institutional_reason", "Passive limit orders absorbed the breakout volume.")
-        action_taken = diagnosis.get("defense_action", "Strict initial SL defended capital; zero theta decay allowed.")
+        flaw = html.escape(str(diagnosis.get("primary_flaw", "DELTA_ABSORPTION")))
+        inst_reason = html.escape(str(diagnosis.get("institutional_reason", "Passive limit orders absorbed the breakout volume.")))
+        action_taken = html.escape(str(diagnosis.get("defense_action", "Strict initial SL defended capital; zero theta decay allowed.")))
         
         lines = [
             "🔴 <b>FAILED SIGNAL POST-MORTEM & ROOT CAUSE ANALYSIS</b>",

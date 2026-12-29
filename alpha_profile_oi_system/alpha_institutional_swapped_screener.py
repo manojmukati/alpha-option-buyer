@@ -71,6 +71,8 @@ MAX_STOCKS_PER_SLAB = 4
 def calc_fno_option_taxes(buy_p: float, exit_p: float, qty: int) -> float:
     """Exact post-April 1, 2026 Budget India NSE F&O option statutory charges & Rs 40 flat brokerage."""
     q = max(0, int(qty))
+    if q <= 0:
+        return 0.0
     buy_val = max(0.0, float(buy_p)) * q
     sell_val = max(0.0, float(exit_p)) * q
     turnover = buy_val + sell_val
@@ -94,7 +96,8 @@ def get_symbol_lot_size(sym_clean: str) -> float:
     bulk = fetch_bulk_nse_snapshot()
     if bulk and sym_clean in bulk and bulk[sym_clean].get('lot_size'):
         return float(bulk[sym_clean]['lot_size'])
-    return 250.0 if sym_clean not in INDEX_NAMES else 25.0
+    _idx_def_lots = {'NIFTY': 65.0, 'BANKNIFTY': 30.0, 'FINNIFTY': 60.0, 'MIDCPNIFTY': 120.0}
+    return _idx_def_lots.get(sym_clean, 65.0) if sym_clean in INDEX_NAMES else 250.0
 
 
 def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
@@ -188,7 +191,7 @@ def verify_authoritative_bhavcopy_oi(
     if not bhav_files:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_BHAVCOPY_FILES'}
 
-    d = date_obj if isinstance(date_obj, datetime.date) else (date_obj.date() if hasattr(date_obj, 'date') else pd.to_datetime(date_obj).date())
+    d = date_obj.date() if isinstance(date_obj, datetime.datetime) else (date_obj if isinstance(date_obj, datetime.date) else (date_obj.date() if hasattr(date_obj, 'date') else pd.to_datetime(date_obj).date()))
 
     def _parse_bhav_d(fpath):
         try:
@@ -221,7 +224,9 @@ def verify_authoritative_bhavcopy_oi(
         cur_exp = str(exp_df['XpryDt'].iloc[0])
     else:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_INVALID_BHAV_EXPIRY'}
-    lot_size = float(exp_df['NewBrdLotQty'].iloc[0]) if ('NewBrdLotQty' in exp_df.columns and float(exp_df['NewBrdLotQty'].iloc[0]) > 0) else (25.0 if is_index else 250.0)
+    _idx_lot_fb = {'NIFTY': 65.0, 'BANKNIFTY': 30.0, 'FINNIFTY': 60.0, 'MIDCPNIFTY': 120.0}.get(sym.upper(), 65.0) if is_index else 250.0
+    _raw_lot = clean_num(exp_df['NewBrdLotQty'].iloc[0]) if ('NewBrdLotQty' in exp_df.columns) else 0.0
+    lot_size = _raw_lot if _raw_lot > 0.0 else _idx_lot_fb
 
     strike_data = {}
     for _, row in exp_df.iterrows():
@@ -292,7 +297,7 @@ def verify_authoritative_bhavcopy_oi(
         is_stock_buy_surge = (
             (not is_index)
             and (
-                (atm_ce_vol_chk >= 1.50 * max(1.0, atm_ce_oi_chk))
+                (atm_ce_vol_chk >= 1.50 * max(1.0, atm_ce_oi_chk) and atm_ce_vol_chk >= 250.0)
                 or (tot_upper_ce_vol >= 1.35 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 250.0)
             )
         )
@@ -398,7 +403,7 @@ def verify_authoritative_bhavcopy_oi(
         is_stock_buy_surge_put = (
             (not is_index)
             and (
-                (atm_pe_vol_chk >= 1.50 * max(1.0, atm_pe_oi_chk))
+                (atm_pe_vol_chk >= 1.50 * max(1.0, atm_pe_oi_chk) and atm_pe_vol_chk >= 250.0)
                 or (tot_lower_pe_vol >= 1.35 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 250.0)
             )
         )
@@ -569,9 +574,6 @@ class ActiveOptionTrade:
             self.max_adv_pts = adv_move
 
         tot_m = ts.hour * 60 + ts.minute
-        if tot_m >= 920:
-            self.close_eod(b_close, ts)
-            return
 
         # Strict Zero-Lookahead Order 1: Prior Trailing Shields checked against worst_gain (intrabar low/high) FIRST
         if self.t1_hit:
@@ -594,6 +596,9 @@ class ActiveOptionTrade:
                 self.max_fav_pts = max(self.max_fav_pts, fav_move)
                 return
 
+            if tot_m >= 920:
+                self.close_eod(b_close, ts)
+                return
             if fav_move > self.max_fav_pts:
                 self.max_fav_pts = fav_move
             return
@@ -621,6 +626,10 @@ class ActiveOptionTrade:
             self.is_closed = True
             return
 
+        if tot_m >= 920:
+            self.close_eod(b_close, ts)
+            return
+
         # Strict Order 2: Favorable Milestones + Pessimistic Same-Bar Wick Reversal Guard
         if fav_move >= self.spot_t1:
             t1_floor = round(self.spot_sl * 1.00, 2)
@@ -645,26 +654,8 @@ class ActiveOptionTrade:
                 self.max_fav_pts = fav_move
             return
 
-        if fav_move >= self.spot_lock_trig:
-            self.profit_locked = True
+        if tot_m >= 910 and cur_gain >= (self.spot_sl * 1.50):
             self.breakeven_armed = True
-            if cur_gain <= self.spot_lock_floor:
-                self.spot_exit = (self.spot_entry + self.spot_lock_floor) if self.direction == 'CALL' else (self.spot_entry - self.spot_lock_floor)
-                self.exit_reason = "PROFIT_LOCKED_SHIELD_EXIT"
-                self.exit_time = ts
-                self.is_closed = True
-                return
-        elif fav_move >= self.spot_be:
-            self.breakeven_armed = True
-            if cur_gain <= self.spot_be_lock:
-                self.spot_exit = (self.spot_entry + self.spot_be_lock) if self.direction == 'CALL' else (self.spot_entry - self.spot_be_lock)
-                self.exit_reason = "BREAKEVEN_SHIELD_EXIT"
-                self.exit_time = ts
-                self.is_closed = True
-                return
-        elif tot_m >= 910:
-            if cur_gain >= (self.spot_sl * 1.50):
-                self.breakeven_armed = True
 
         # Option-Buyer Theta Defense: cut stagnant underwater stock trades (<+0.50R & <=0.0) after 45 mins (60d IS+OOS verified!)
         if (not self.is_idx) and (not self.t1_hit) and (not self.profit_locked) and (not self.breakeven_armed):
@@ -686,7 +677,8 @@ class ActiveOptionTrade:
         if not self.is_closed:
             final_gain = (final_close - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - final_close)
             if self.t1_hit:
-                lock_pts = round(max(self.spot_t1 * 0.575, final_gain), 2)
+                trail_floor = max(self.spot_sl * 2.00, self.max_fav_pts * 0.65) if (self.max_fav_pts >= self.spot_sl * 3.00) else (self.spot_sl * 1.15)
+                lock_pts = round(max(trail_floor, final_gain), 2)
                 self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
             elif self.profit_locked:
@@ -705,17 +697,8 @@ class ActiveOptionTrade:
 
     def get_summary(self, d_str: str) -> Dict[str, Any]:
         spot_pts = round((self.spot_exit - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - self.spot_exit), 2)
-        if "JACKPOT" in (self.exit_reason or ""):
-            eff_delta = 0.72
-        elif "T1" in (self.exit_reason or ""):
-            eff_delta = 0.58
-        elif "BREAKEVEN" in (self.exit_reason or ""):
-            eff_delta = 0.50
-        elif "TIMEOUT" in (self.exit_reason or ""):
-            eff_delta = 0.45
-        else:
-            eff_delta = 0.50
-
+        # Honest constant ATM delta (0.50), live spread cap (Rs 12 idx / Rs 15 stk), and full SL theta + spread slip
+        eff_delta = 0.50
         gross_opt_pts = round(spot_pts * eff_delta, 2)
         if hasattr(self.exit_time, '__sub__') and hasattr(self.entry_time, '__sub__'):
             holding_mins = max(1, int((self.exit_time - self.entry_time).total_seconds() / 60.0))
@@ -725,15 +708,18 @@ class ActiveOptionTrade:
         daily_theta_pct = 0.08 if self.is_idx else 0.035
         theta_per_min = (self.opt_entry_premium * daily_theta_pct) / 375.0
         theta_decay_pts = round(theta_per_min * holding_mins, 2)
-        spread_slip_pts = round(min(3.5, max(0.10, self.opt_entry_premium * (0.012 if self.is_idx else 0.020))), 2)
+        spread_abs_cap = 12.0 if self.is_idx else 15.0
+        spread_pct_cap = 0.025 if self.is_idx else 0.045
+        spread_slip_pts = round(min(spread_abs_cap, max(0.10, self.opt_entry_premium * spread_pct_cap)), 2)
         iv_crush_pts = round(min(2.0, self.opt_entry_premium * 0.015), 2) if "TIMEOUT" in (self.exit_reason or "") else 0.0
 
         if "SL_HIT" in (self.exit_reason or ""):
-            opt_pts = round(-(min(self.opt_sl_pts, self.spot_sl * 0.50) + (spread_slip_pts * 0.50)), 2)
+            raw_opt_pts = round(-(min(self.opt_sl_pts, self.spot_sl * 0.50) + theta_decay_pts + spread_slip_pts), 2)
         else:
-            opt_pts = round(gross_opt_pts - theta_decay_pts - spread_slip_pts - iv_crush_pts, 2)
+            raw_opt_pts = round(gross_opt_pts - theta_decay_pts - spread_slip_pts - iv_crush_pts, 2)
 
-        opt_exit_premium = max(0.50, round(self.opt_entry_premium + opt_pts, 2))
+        opt_exit_premium = max(0.50, round(self.opt_entry_premium + raw_opt_pts, 2))
+        opt_pts = round(opt_exit_premium - self.opt_entry_premium, 2)
         gross_pnl = round(opt_pts * self.lot_size, 2)
         brokerage = calc_fno_option_taxes(self.opt_entry_premium, opt_exit_premium, self.lot_size)
         net_pnl = round(gross_pnl - brokerage, 2)
@@ -805,7 +791,7 @@ class AlphaInstitutionalSwappedScreener:
         Caches results for 15 minutes to guarantee lightning-fast 15s execution cycles.
         """
         now = time.time()
-        if self._dynamic_top_stocks and (now - self._dynamic_top_stocks_ts < 60.0):
+        if self._dynamic_top_stocks and len(self._dynamic_top_stocks) >= top_n and (now - self._dynamic_top_stocks_ts < 60.0):
             return self._dynamic_top_stocks[:top_n]
 
         try:
@@ -871,8 +857,19 @@ class AlphaInstitutionalSwappedScreener:
         today_str = get_ist_time().strftime('%Y-%m-%d')
         try:
             os.makedirs(os.path.dirname(self.dispatched_cache_file), exist_ok=True)
+            payload: Dict[str, Any] = {'date': today_str, 'dispatched': self.dispatched_today}
+            if os.path.exists(self.dispatched_cache_file):
+                try:
+                    with open(self.dispatched_cache_file, 'r', encoding='utf-8') as _rf:
+                        prev = json.load(_rf)
+                    if isinstance(prev, dict) and prev.get('date') == today_str:
+                        for _ek in ('eod_journal_dispatched', 'eod_dispatched_time'):
+                            if _ek in prev:
+                                payload[_ek] = prev[_ek]
+                except Exception:
+                    pass
             with open(self.dispatched_cache_file, 'w', encoding='utf-8') as f:
-                json.dump({'date': today_str, 'dispatched': self.dispatched_today}, f, indent=2)
+                json.dump(payload, f, indent=2)
         except Exception as e:
             self.logger.warning(f"Error saving dispatched cache: {e}")
 
@@ -995,6 +992,12 @@ class AlphaInstitutionalSwappedScreener:
         tot_mins = ist_now.hour * 60 + ist_now.minute
         is_force = ('--force-journal' in sys.argv or '--force-dispatch' in sys.argv)
         if not is_force and not (930 <= tot_mins <= 990):
+            # Still force-close any stale open trades after 16:30 so overnight leaks never persist!
+            if tot_mins > 990:
+                try:
+                    self.update_open_paper_trades(force_slab_close=True)
+                except Exception as _lce:
+                    print(f"[POST-WINDOW AUTO-CLOSE ERROR]: {_lce}")
             print(f"[EOD DISPATCH BLOCKED]: Current time {ist_time_str} is outside 03:30 - 04:30 PM IST window.")
             return
 
@@ -1033,9 +1036,13 @@ class AlphaInstitutionalSwappedScreener:
                 if why.lower() in ('nan', 'none', ''):
                     why = 'Normal execution'
 
-                if pnl > 0:
+                if 'OPEN' in outcome.upper():
+                    status_emoji = '⏳ OPEN'
+                elif pnl > 0:
                     wins += 1
                     status_emoji = '🎯 WIN'
+                elif pnl == 0:
+                    status_emoji = '⚖️ FLAT / BE'
                 else:
                     losses += 1
                     status_emoji = '🛑 SL HIT'
@@ -1078,9 +1085,10 @@ class AlphaInstitutionalSwappedScreener:
             f"🔒 <b>SECURITY:</b> Strictly Confidential (Owner Private DM Only)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
-        res_d = self.notifier.send_document_to_owner_with_approval_prompt(daily_xl, caption=caption_daily)
+        res_d = self.notifier.send_document_to_owner_with_approval_prompt(daily_xl, caption=caption_daily) or {}
         print(f"[EOD AUDIT & DISPATCH]: Delivered daily analysis & journal to Owner DM. Result: {res_d.get('ok')}")
 
+        monthly_ok = True
         monthly_xl = os.path.join(CURRENT_DIR, 'Alpha_Monthly_Paper_Trading_Journal.xlsx')
         if os.path.exists(monthly_xl):
             caption_monthly = (
@@ -1092,9 +1100,11 @@ class AlphaInstitutionalSwappedScreener:
                 f"🔒 <b>SECURITY:</b> Strictly Confidential (Owner Private DM Only)\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
             )
-            res_m = self.notifier.send_document_to_owner_with_approval_prompt(monthly_xl, caption=caption_monthly)
-            print(f"[EOD AUDIT & DISPATCH]: Delivered monthly master journal to Owner DM. Result: {res_m.get('ok')}")
-        self.mark_eod_journal_dispatched()
+            res_m = self.notifier.send_document_to_owner_with_approval_prompt(monthly_xl, caption=caption_monthly) or {}
+            monthly_ok = bool(res_m.get('ok'))
+            print(f"[EOD AUDIT & DISPATCH]: Delivered monthly master journal to Owner DM. Result: {monthly_ok}")
+        if bool(res_d.get('ok')) and monthly_ok:
+            self.mark_eod_journal_dispatched()
         return res_d
 
     def send_eod_journal_to_owner(self):
@@ -1121,6 +1131,12 @@ class AlphaInstitutionalSwappedScreener:
             df_nifty = self.data_feed.get_live_intraday_bars('NIFTY')
             if df_nifty is not None and len(df_nifty) >= 5:
                 today_date = df_nifty.index[-1].date()
+                if today_date != get_ist_time().date():
+                    return {
+                        'allow_call': False, 'allow_put': False,
+                        'allow_stock_call': False, 'allow_stock_put': False,
+                        'reason': 'FAIL_CLOSED_STALE_NIFTY_DATA', 'move_pts': 0.0, 'nifty_pct': None, 'timestamp': now
+                    }
                 today_bars = df_nifty[df_nifty.index.date == today_date]
                 if len(today_bars) > 0:
                     n_open = float(today_bars['open'].iloc[0])
@@ -1207,9 +1223,13 @@ class AlphaInstitutionalSwappedScreener:
         else:
             self.mark_slab_stock_dispatched(ist_now, sym)
         # Send Telegram alert BEFORE Excel I/O (eliminates 2-8s blocking delay!)
-        tg_res = self.notifier.send_broadcast_message(pure_signal_msg, is_trade_signal=True)
-        if not tg_res.get('group_ok', True):
-            print(f"[TELEGRAM GROUP WARNING]: Signal {contract} delivered to owner={tg_res.get('owner_ok')} but failed for group after retries.")
+        try:
+            tg_res = self.notifier.send_broadcast_message(pure_signal_msg, is_trade_signal=True) or {}
+        except Exception as _te:
+            tg_res = {'ok': False, 'owner_ok': False, 'group_ok': False}
+            print(f"[TELEGRAM SEND ERROR]: {_te}")
+        if not tg_res.get('group_ok', False):
+            print(f"[TELEGRAM GROUP WARNING]: Signal {contract} owner_ok={tg_res.get('owner_ok')} group_ok={tg_res.get('group_ok')}.")
         try:
             self._record_signal_to_excel(ist_now, cand, opt, opt_action, contract, opt_entry, opt_sl, opt_tgt1, opt_tgt2, time_sl_time, buffer_end_time)
         except Exception as _xe:
@@ -1274,14 +1294,17 @@ class AlphaInstitutionalSwappedScreener:
 
     @staticmethod
     def _sync_monthly_journal(df: pd.DataFrame, path: str) -> None:
-        """Updates today's rows in the monthly ledger by Trade_ID and keeps all older history (NaN-safe)."""
+        """Updates today's rows in the monthly ledger by Trade_ID and keeps all older history without duplicating NaN rows."""
+        if not os.path.exists(path):
+            df.to_excel(path, index=False)
+            return
         old = pd.read_excel(path)
         if 'Trade_ID' in old.columns and 'Trade_ID' in df.columns:
             new_ids = set(df['Trade_ID'].dropna().astype(str))
             keep_mask = old['Trade_ID'].isna() | (~old['Trade_ID'].astype(str).isin(new_ids))
-            pd.concat([old[keep_mask], df], ignore_index=True).to_excel(path, index=False)
-        elif len(df) >= len(old):
-            df.to_excel(path, index=False)
+            # Exclude NaN-ID rows from re-append so legacy NaN rows are preserved once (never duplicated each sync!)
+            df_to_append = df[df['Trade_ID'].notna()]
+            pd.concat([old[keep_mask], df_to_append], ignore_index=True).to_excel(path, index=False)
         else:
             print("[MONTHLY EXCEL GUARD]: No Trade_ID column; monthly ledger left unchanged.")
 
@@ -1296,7 +1319,7 @@ class AlphaInstitutionalSwappedScreener:
             df = pd.read_csv(csv_path)
             if df.empty or 'Status' not in df.columns:
                 return
-            for txt_col in ['Exit_Time_IST', 'Holding_Time', 'Trade_Outcome', 'Status']:
+            for txt_col in ['Exit_Time_IST', 'Holding_Time', 'Trade_Outcome', 'Status', 'Failure_Reason_And_Needed_Correction']:
                 if txt_col in df.columns:
                     df[txt_col] = df[txt_col].astype(object)
 
@@ -1325,6 +1348,17 @@ class AlphaInstitutionalSwappedScreener:
                 sig_epoch = float(_raw_ep) if pd.notna(_raw_ep) else now_epoch
                 elapsed_mins = max(1, int((now_epoch - sig_epoch) / 60.0))
                 entry_elapsed_mins = elapsed_mins
+                # Fail-safe overnight leak guard: any open row from a prior calendar date is force-closed immediately!
+                _is_stale_prior_day = False
+                _row_date_s = str(row.get('Date', '') or '').strip()
+                if _row_date_s:
+                    for _dfmt in ('%d-%b-%Y', '%Y-%m-%d', '%d-%m-%Y'):
+                        try:
+                            if datetime.datetime.strptime(_row_date_s, _dfmt).date() < now_ist.date():
+                                _is_stale_prior_day = True
+                            break
+                        except ValueError:
+                            continue
 
                 quote = self.data_feed.get_option_quote(sym, contract_identifier=contract)
                 raw_bid = float(quote.get('bid', 0.0) or 0.0) if quote else 0.0
@@ -1362,8 +1396,15 @@ class AlphaInstitutionalSwappedScreener:
 
                 is_index_trade = sym in INDEX_NAMES
                 _raw_isl = row.get('Stop_Loss_INR', None)
-                init_sl_p = float(_raw_isl) if (pd.notna(_raw_isl) and float(_raw_isl) > 0.0) else sl_p
-                risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                if pd.notna(_raw_isl) and float(_raw_isl) > 0.0:
+                    init_sl_p = float(_raw_isl)
+                    risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                elif sl_p > 0.0 and sl_p < buy_p:
+                    init_sl_p = sl_p
+                    risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                else:
+                    init_sl_p = max(0.5, round(buy_p - max(1.0, (t1_p - buy_p) / 2.0), 2))
+                    risk_1r_opt = max(1.0, round((t1_p - buy_p) / 2.0, 2))
                 idx_sl_pct = 0.0030 if sym == 'BANKNIFTY' else 0.0025
                 _raw_rp = row.get('Risk_Pct', None)
                 stk_sl_pct = float(_raw_rp) if (pd.notna(_raw_rp) and 0.0040 <= float(_raw_rp) <= 0.0150) else 0.0070
@@ -1455,35 +1496,31 @@ class AlphaInstitutionalSwappedScreener:
                         # Delta-based loss mark when option quote bid is unavailable (tagged explicitly)
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
                         exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
-                # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<=0% & <+0.50R; 60d IS+OOS verified!)
+                # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<+0.50R peak & <=0%, live_bid/spot_delta only!)
                 elif (not is_index_trade) and entry_elapsed_mins >= 45 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
-                    if (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0 and spot_pct_gain < (0.50 * spot_1r_pct))):
+                    _peak_under_half_r = ((peak_bid - buy_p) < (0.50 * risk_1r_opt))
+                    if (cur_bid_src in ('live_bid', 'spot_delta')) and _peak_under_half_r and (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0 and spot_pct_gain < (0.50 * spot_1r_pct))):
                         exit_reason = 'TIMEOUT_NO_MOM_45M'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
-                        elif cur_bid_src == 'spot_delta':
-                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.45), 2))
-                            exit_reason = 'TIMEOUT_NO_MOM_45M (EST_DELTA_NO_BID_QUOTE)'
-                        elif cur_bid_src == 'stale_ltp':
-                            exit_price = cur_bid
-                            exit_reason = 'TIMEOUT_NO_MOM_45M (STALE_LTP_NO_BID_QUOTE)'
                         else:
-                            exit_price = cur_bid
-                            exit_reason = 'TIMEOUT_NO_MOM_45M (NO_QUOTE_NO_SPOT_EST_ENTRY)'
-                # 4. End-of-Slab Clean Exit (explicitly tags stale LTP & missing-both fallbacks!)
-                if (not exit_reason) and force_slab_close:
-                    exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF'
+                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
+                            exit_reason = 'TIMEOUT_NO_MOM_45M (EST_DELTA_NO_BID_QUOTE)'
+                # 4. End-of-Slab / Stale Prior-Day Clean Exit (explicitly tags stale LTP & missing-both fallbacks!)
+                if (not exit_reason) and (force_slab_close or _is_stale_prior_day):
+                    _base_close_lbl = 'STALE_PRIOR_DAY_FORCE_CLOSE' if _is_stale_prior_day else 'EOD_MARKET_CLOSE_SQUAREOFF'
+                    exit_reason = _base_close_lbl
                     if quote_valid and cur_bid > 0.0:
                         exit_price = cur_bid
                     elif cur_bid_src == 'stale_ltp':
                         exit_price = cur_bid
-                        exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF (STALE_LTP_NO_BID_QUOTE)'
+                        exit_reason = f'{_base_close_lbl} (STALE_LTP_NO_BID_QUOTE)'
                     elif cur_bid_src == 'spot_delta':
                         exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                        exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF (EST_DELTA_NO_BID_QUOTE)'
+                        exit_reason = f'{_base_close_lbl} (EST_DELTA_NO_BID_QUOTE)'
                     else:
                         exit_price = cur_bid
-                        exit_reason = 'EOD_MARKET_CLOSE_SQUAREOFF (NO_QUOTE_NO_SPOT_EST_ENTRY)'
+                        exit_reason = f'{_base_close_lbl} (NO_QUOTE_NO_SPOT_EST_ENTRY)'
 
                 if exit_reason:
                     _raw_qty = row.get('Quantity', 25)
@@ -1604,75 +1641,77 @@ class AlphaInstitutionalSwappedScreener:
         cycle = 1
         max_duration_seconds = 115 * 60
         start_ts = time.time()
-
-        while True:
-            ist_now = get_ist_time()
-            now_m = ist_now.hour * 60 + ist_now.minute
-            is_m_slab = (570 <= now_m <= 675)
-            is_a_slab = (795 <= now_m <= 855)
-
-            if not (is_m_slab or is_a_slab):
-                print(f"\n[SLAB CONCLUDED]: Current time {ist_now.strftime('%I:%M:%S %p IST')} is outside active slabs.")
-                break
-
-            if (time.time() - start_ts) > max_duration_seconds:
-                print(f"\n[SESSION TIMEOUT]: Max duration of {int(max_duration_seconds // 60)}m reached. Exiting cleanly.")
-                break
-
-            cycle_start_ts = int(time.time())
-            cycle_start_bucket = cycle_start_ts // 180
-            print(f"\n>>> [SLAB CYCLE #{cycle}] Active Scan & Position Management at {ist_now.strftime('%I:%M:%S %p IST')}...")
-            try:
-                self.run_screener(ignore_window=False, send_heartbeat=True, cycle_num=cycle)
-            except Exception as e:
-                print(f"[SLAB ERROR in Cycle #{cycle}]: {e}")
-
-            cycle += 1
-            cur_ts = int(time.time())
-            cur_bucket = cur_ts // 180
-            rem_s = 180 - (cur_ts % 180)
-            if cur_bucket > cycle_start_bucket:
-                # Cycle crossed a 3m boundary -> never skip a whole bar (protects single-bar I02 breakouts!)
-                sleep_s = max(0, 15 - (cur_ts % 180))
-            else:
-                sleep_s = rem_s + 15
-
-            ist_next = get_ist_time() + datetime.timedelta(seconds=sleep_s)
-            next_m = ist_next.hour * 60 + ist_next.minute
-            if not ((570 <= next_m <= 675) or (795 <= next_m <= 855)):
-                print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles.")
-                break
-
-            # 3-Minute Candle-Clock Sync Sleep with single mid-cycle position guard ONLY when live trades are open
-            if sleep_s > 0:
-                print(f">>> Synchronizing to next 3m candle close: Sleeping {sleep_s}s...")
-                csv_chk = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
-                has_open = False
-                try:
-                    if os.path.exists(csv_chk):
-                        j_df = pd.read_csv(csv_chk)
-                        has_open = ('Status' in j_df.columns and not j_df[j_df['Status'] == 'SIGNAL_GENERATED_OPEN'].empty)
-                except Exception:
-                    has_open = False
-                if has_open and sleep_s >= 60:
-                    half_s = int(sleep_s // 2)
-                    time.sleep(half_s)
-                    upd_t0 = time.time()
-                    try:
-                        self.update_open_paper_trades()
-                    except Exception as me:
-                        print(f"[MID-CYCLE MONITOR WARNING]: {me}")
-                    upd_elapsed = max(0.0, time.time() - upd_t0)
-                    time.sleep(max(1.0, (sleep_s - half_s) - upd_elapsed))
-                else:
-                    time.sleep(sleep_s)
-            else:
-                print(f">>> [ZERO-SKIP SYNC]: Cycle crossed 3m boundary cleanly (rem_s={rem_s}s); running next bar immediately!")
+        _step_secs = max(30, int(interval_seconds))
 
         try:
-            self.update_open_paper_trades(force_slab_close=True)
-        except Exception as e:
-            print(f"[SLAB FINAL CLOSE ERROR]: {e}")
+            while True:
+                ist_now = get_ist_time()
+                now_m = ist_now.hour * 60 + ist_now.minute
+                is_m_slab = (570 <= now_m <= 675)
+                is_a_slab = (795 <= now_m <= 855)
+
+                if not (is_m_slab or is_a_slab):
+                    print(f"\n[SLAB CONCLUDED]: Current time {ist_now.strftime('%I:%M:%S %p IST')} is outside active slabs.")
+                    break
+
+                if (time.time() - start_ts) > max_duration_seconds:
+                    print(f"\n[SESSION TIMEOUT]: Max duration of {int(max_duration_seconds // 60)}m reached. Exiting cleanly.")
+                    break
+
+                cycle_start_ts = int(time.time())
+                cycle_start_bucket = cycle_start_ts // _step_secs
+                print(f"\n>>> [SLAB CYCLE #{cycle}] Active Scan & Position Management at {ist_now.strftime('%I:%M:%S %p IST')}...")
+                try:
+                    self.run_screener(ignore_window=False, send_heartbeat=True, cycle_num=cycle)
+                except Exception as e:
+                    print(f"[SLAB ERROR in Cycle #{cycle}]: {e}")
+
+                cycle += 1
+                cur_ts = int(time.time())
+                cur_bucket = cur_ts // _step_secs
+                rem_s = _step_secs - (cur_ts % _step_secs)
+                if cur_bucket > cycle_start_bucket:
+                    # Cycle crossed a bar boundary -> never skip a whole bar (protects single-bar I02 breakouts!)
+                    sleep_s = max(0, 15 - (cur_ts % _step_secs))
+                else:
+                    sleep_s = rem_s + 15
+
+                ist_next = get_ist_time() + datetime.timedelta(seconds=sleep_s)
+                next_m = ist_next.hour * 60 + ist_next.minute
+                if not ((570 <= next_m <= 675) or (795 <= next_m <= 855)):
+                    print(f"\n[SLAB CONCLUDED]: Next cycle falls outside slab window. Completed {cycle - 1} cycles.")
+                    break
+
+                # Candle-Clock Sync Sleep with single mid-cycle position guard ONLY when live trades are open
+                if sleep_s > 0:
+                    print(f">>> Synchronizing to next candle close: Sleeping {sleep_s}s...")
+                    csv_chk = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
+                    has_open = False
+                    try:
+                        if os.path.exists(csv_chk):
+                            j_df = pd.read_csv(csv_chk)
+                            has_open = ('Status' in j_df.columns and not j_df[j_df['Status'] == 'SIGNAL_GENERATED_OPEN'].empty)
+                    except Exception:
+                        has_open = False
+                    if has_open and sleep_s >= 60:
+                        half_s = int(sleep_s // 2)
+                        time.sleep(half_s)
+                        upd_t0 = time.time()
+                        try:
+                            self.update_open_paper_trades()
+                        except Exception as me:
+                            print(f"[MID-CYCLE MONITOR WARNING]: {me}")
+                        upd_elapsed = max(0.0, time.time() - upd_t0)
+                        time.sleep(max(1.0, (sleep_s - half_s) - upd_elapsed))
+                    else:
+                        time.sleep(sleep_s)
+                else:
+                    print(f">>> [ZERO-SKIP SYNC]: Cycle crossed bar boundary cleanly (rem_s={rem_s}s); running next bar immediately!")
+        finally:
+            try:
+                self.update_open_paper_trades(force_slab_close=True)
+            except Exception as e:
+                print(f"[SLAB FINAL CLOSE ERROR]: {e}")
 
 
 def check_github_actions_concurrency_guard() -> bool:

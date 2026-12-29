@@ -64,7 +64,7 @@ def fetch_dynamic_fno_from_nse():
                         
                     for _, row in unique_df.iterrows():
                         sym = str(row['TckrSymb']).strip().upper()
-                        if sym in index_syms:
+                        if sym in index_syms or sym.endswith('FPI'):
                             continue
                         try:
                             lot = int(row['NewBrdLotQty'])
