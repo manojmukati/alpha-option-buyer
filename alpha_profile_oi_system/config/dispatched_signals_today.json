@@ -1,24 +1,12 @@
 {
-  "date": "2026-12-28",
+  "date": "2026-12-29",
   "dispatched": {
-    "dispatched_2026-12-28_morning_NIFTY": 1798432070.8433623,
-    "dispatched_2026-12-28_morning_NIFTY_contract": "NIFTY29DEC25200PE",
-    "NIFTY": 1798432070.8433652,
-    "NIFTY_contract": "NIFTY29DEC25200PE",
-    "slab_indices_2026-12-28_morning": [
-      "NIFTY",
-      "BANKNIFTY"
-    ],
-    "dispatched_2026-12-28_morning_BANKNIFTY": 1798432650.3154652,
-    "dispatched_2026-12-28_morning_BANKNIFTY_contract": "BANKNIFTY29DEC62600PE",
-    "BANKNIFTY": 1798432650.3154688,
-    "BANKNIFTY_contract": "BANKNIFTY29DEC62600PE",
-    "dispatched_2026-12-28_morning_WAAREEENER": 1798433861.0690937,
-    "dispatched_2026-12-28_morning_WAAREEENER_contract": "WAAREEENER29DEC1940CE",
-    "WAAREEENER": 1798433861.0690958,
-    "WAAREEENER_contract": "WAAREEENER29DEC1940CE",
-    "slab_stocks_2026-12-28_morning": [
-      "WAAREEENER"
+    "dispatched_2026-12-29_morning_TVSMOTOR": 1798518473.7253678,
+    "dispatched_2026-12-29_morning_TVSMOTOR_contract": "TVSMOTOR25JAN4350CE",
+    "TVSMOTOR": 1798518473.72537,
+    "TVSMOTOR_contract": "TVSMOTOR25JAN4350CE",
+    "slab_stocks_2026-12-29_morning": [
+      "TVSMOTOR"
     ]
   }
 }
