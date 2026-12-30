@@ -1,14 +1,6 @@
 {
-  "date": "2026-12-29",
-  "dispatched": {
-    "dispatched_2026-12-29_morning_TVSMOTOR": 1798518473.7253678,
-    "dispatched_2026-12-29_morning_TVSMOTOR_contract": "TVSMOTOR25JAN4350CE",
-    "TVSMOTOR": 1798518473.72537,
-    "TVSMOTOR_contract": "TVSMOTOR25JAN4350CE",
-    "slab_stocks_2026-12-29_morning": [
-      "TVSMOTOR"
-    ]
-  },
+  "date": "2026-12-30",
+  "dispatched": {},
   "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:43 PM IST"
+  "eod_dispatched_time": "03:35:49 PM IST"
 }
