@@ -40,13 +40,17 @@ if __name__ == '__main__':
             sys.exit(0)
         ist_now = get_ist_time()
         tot_m = ist_now.hour * 60 + ist_now.minute
-        if is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
+        ignore_win = ('--ignore-window' in sys.argv)
+        if ignore_win:
+            screener.run_screener(ignore_window=True)
+        elif ist_now.weekday() >= 5:
+            print(f"[WEEKEND SKIP]: {ist_now.strftime('%A %d-%b-%Y')} is non-trading day.")
+        elif is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
             screener.run_live_slab_session(interval_seconds=180)
         else:
-            ignore_win = ('--ignore-window' in sys.argv)
-            if not ignore_win:
+            if tot_m > 675:
                 try:
                     screener.update_open_paper_trades(force_slab_close=True)
                 except Exception as _ce:
                     print(f"[OUTSIDE WINDOW FORCE-CLOSE ERROR]: {_ce}")
-            screener.run_screener(ignore_window=ignore_win)
+            screener.run_screener(ignore_window=False)

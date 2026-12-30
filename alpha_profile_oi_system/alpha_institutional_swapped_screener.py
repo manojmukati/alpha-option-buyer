@@ -205,14 +205,19 @@ def verify_authoritative_bhavcopy_oi(
     if not bhav_match:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_PRIOR_BHAVCOPY_ZERO_LOOKAHEAD'}
 
+    sym = str(sym or '').upper().replace('.NS', '').replace('^', '').strip()
     if bhav_match not in _BHAV_CACHE:
         _BHAV_CACHE[bhav_match] = pd.read_parquet(bhav_match)
     df_bhav = _BHAV_CACHE[bhav_match]
-    sub = df_bhav[df_bhav['TckrSymb'] == sym]
+    sub = df_bhav[df_bhav['TckrSymb'].astype(str).str.strip().str.upper() == sym]
     if sub.empty:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_SYMBOL_ROW'}
 
     sub = sub.copy()
+    sub['OptnTp'] = sub['OptnTp'].astype(str).str.upper().str.strip()
+    sub = sub[sub['OptnTp'].isin(['CE', 'PE'])]
+    if sub.empty:
+        return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_OPTIONS_ROW'}
     sub['_exp_dt'] = pd.to_datetime(sub['XpryDt'], errors='coerce')
     if sub['_exp_dt'].notna().any():
         # Strict >= 1 DTE (matches live _select_non_zero_dte_expiry; never select expired/0-DTE contracts!)
@@ -240,8 +245,10 @@ def verify_authoritative_bhavcopy_oi(
         oi = clean_num(row.get('OpnIntrst', 0.0)) / lot_size
         chg_oi = clean_num(row.get('ChngInOpnIntrst', 0.0)) / lot_size
         vol = clean_num(row.get('TtlTradgVol', 0.0))
-        _raw_cp = row.get('ClsPric') if pd.notna(row.get('ClsPric')) else row.get('SttlmPric', 0.0)
+        _raw_cp = row.get('ClsPric')
         cls_p = clean_num(_raw_cp)
+        if cls_p <= 0.0:
+            cls_p = clean_num(row.get('SttlmPric', 0.0))
         if stk not in strike_data:
             strike_data[stk] = {'ce_oi': 0.0, 'ce_chg_oi': 0.0, 'ce_vol': 0.0, 'ce_ltp': 0.0, 'pe_oi': 0.0, 'pe_chg_oi': 0.0, 'pe_vol': 0.0, 'pe_ltp': 0.0}
         if opt_tp == 'CE':
@@ -258,10 +265,12 @@ def verify_authoritative_bhavcopy_oi(
                 strike_data[stk]['pe_ltp'] = cls_p
 
     sorted_strikes = sorted([s for s in strike_data.keys() if pd.notna(s) and s > 0])
-    if len(sorted_strikes) < 5:
+    if len(sorted_strikes) < 9:
         return {'confluent': False, 'score': 0.0, 'atm_strike': spot, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_INSUFFICIENT_STRIKES'}
 
     atm_strike = min(sorted_strikes, key=lambda s: abs(s - spot))
+    if spot > 0.0 and (abs(atm_strike - spot) / spot) > 0.08:
+        return {'confluent': False, 'score': 0.0, 'atm_strike': atm_strike, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_SPLIT_OR_STRIKE_MISMATCH'}
     atm_idx = sorted_strikes.index(atm_strike)
     lower_4 = sorted_strikes[max(0, atm_idx - 4):atm_idx]
     upper_4 = sorted_strikes[atm_idx + 1:min(len(sorted_strikes), atm_idx + 5)]
@@ -526,8 +535,9 @@ class ActiveOptionTrade:
             idx_sl_pct = 0.0030 if self.sym == 'BANKNIFTY' else 0.0025
             self.spot_sl = round(self.spot_entry * idx_sl_pct, 2)
         else:
-            # High R:R 1R:2R:4R unified with live_data_feed & Telegram (NO premature 0.80R BE choke)
-            dyn_sl_pct = float(self.cand.get('risk_pct', 0.0070) or 0.0070)
+            # High R:R 1R:2R:4R unified with live_data_feed & engine (clamped [0.50%, 1.00%])
+            _raw_dp = float(self.cand.get('risk_pct', 0.0070) or 0.0070)
+            dyn_sl_pct = max(0.0050, min(0.0100, _raw_dp)) if math.isfinite(_raw_dp) else 0.0070
             self.spot_sl = round(self.spot_entry * dyn_sl_pct, 2)
         self.spot_be = round(self.spot_sl * 2.00, 2)
         self.spot_be_lock = round(self.spot_sl * 1.00, 2)
@@ -550,11 +560,11 @@ class ActiveOptionTrade:
         if _v_stk > 0.0:
             self.atm_strike = _v_stk
         else:
-            step_sz = determine_step_size(self.spot_entry, self.sym)
+            step_sz = determine_step_size(self.spot_entry, is_index=self.is_idx, symbol=self.sym)
             self.atm_strike = round(self.spot_entry / step_sz) * step_sz
         stk_str = f"{int(self.atm_strike)}" if self.atm_strike == int(self.atm_strike) else f"{self.atm_strike:.1f}"
         self.contract_name = str(v_opt.get('contract') or f"{self.sym} {stk_str} {self.opt_type}")
-        self.lot_size = int(v_opt.get('quantity') or lot_map.get(self.sym, (25 if self.is_idx else 250)))
+        self.lot_size = int(v_opt.get('quantity') or lot_map.get(self.sym) or get_symbol_lot_size(self.sym))
         self.opt_entry_premium = float(v_opt.get('entry_price') or max(8.0, round(self.opt_sl_pts * 2.5, 2)))
 
     def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False, holding_vwap: bool = True):
@@ -662,7 +672,7 @@ class ActiveOptionTrade:
             if hasattr(ts, '__sub__') and hasattr(self.entry_time, '__sub__'):
                 held_secs = (ts - self.entry_time).total_seconds()
             else:
-                held_secs = float(self.step * 180)
+                held_secs = float(max(0, self.step - 1) * 180)
             if held_secs >= 2700.0 and cur_gain <= 0.0 and max(self.max_fav_pts, fav_move) < (self.spot_sl * 0.50):
                 self.spot_exit = b_close
                 self.exit_reason = "TIMEOUT_NO_MOM_45M"
@@ -868,8 +878,10 @@ class AlphaInstitutionalSwappedScreener:
                                 payload[_ek] = prev[_ek]
                 except Exception:
                     pass
-            with open(self.dispatched_cache_file, 'w', encoding='utf-8') as f:
+            tmp_p = f"{self.dispatched_cache_file}.tmp"
+            with open(tmp_p, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, indent=2)
+            os.replace(tmp_p, self.dispatched_cache_file)
         except Exception as e:
             self.logger.warning(f"Error saving dispatched cache: {e}")
 
@@ -915,6 +927,7 @@ class AlphaInstitutionalSwappedScreener:
         return min(MAX_STOCKS_PER_SLAB, len(syms))
 
     def mark_slab_stock_dispatched(self, ist_now: datetime.datetime, sym: str):
+        sym_clean = str(sym or '').upper().replace('.NS', '').replace('^', '').strip()
         slab = get_current_trading_slab_name(ist_now)
         if slab:
             today_str = ist_now.strftime('%Y-%m-%d')
@@ -922,8 +935,8 @@ class AlphaInstitutionalSwappedScreener:
             val = self.dispatched_today.get(key, [])
             if not isinstance(val, list):
                 val = [val] if val else []
-            if sym not in val:
-                val.append(sym)
+            if sym_clean not in val:
+                val.append(sym_clean)
             self.dispatched_today[key] = val
             self._save_dispatched_cache()
 
@@ -937,6 +950,7 @@ class AlphaInstitutionalSwappedScreener:
         return len(val) if isinstance(val, list) else (1 if val else 0)
 
     def mark_slab_index_dispatched(self, ist_now: datetime.datetime, sym: str):
+        sym_clean = str(sym or '').upper().replace('.NS', '').replace('^', '').strip()
         slab = get_current_trading_slab_name(ist_now)
         if slab:
             today_str = ist_now.strftime('%Y-%m-%d')
@@ -944,8 +958,8 @@ class AlphaInstitutionalSwappedScreener:
             val = self.dispatched_today.get(key, [])
             if not isinstance(val, list):
                 val = [val] if val else []
-            if sym not in val:
-                val.append(sym)
+            if sym_clean not in val:
+                val.append(sym_clean)
             self.dispatched_today[key] = val
             self._save_dispatched_cache()
 
@@ -962,13 +976,16 @@ class AlphaInstitutionalSwappedScreener:
         return False
 
     def mark_eod_journal_dispatched(self):
-        today_str = get_ist_time().strftime('%Y-%m-%d')
-        ist_time_str = get_ist_time().strftime('%I:%M:%S %p IST')
+        ist_now_eod = get_ist_time()
+        today_str = ist_now_eod.strftime('%Y-%m-%d')
+        ist_time_str = ist_now_eod.strftime('%I:%M:%S %p IST')
         current_data = {'date': today_str, 'dispatched': self.dispatched_today}
         if os.path.exists(self.dispatched_cache_file):
             try:
                 with open(self.dispatched_cache_file, 'r', encoding='utf-8') as f:
-                    current_data = json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        current_data = loaded
             except Exception:
                 pass
         current_data['date'] = today_str
@@ -977,8 +994,10 @@ class AlphaInstitutionalSwappedScreener:
         current_data['eod_dispatched_time'] = ist_time_str
         try:
             os.makedirs(os.path.dirname(self.dispatched_cache_file), exist_ok=True)
-            with open(self.dispatched_cache_file, 'w', encoding='utf-8') as f:
+            tmp_p = f"{self.dispatched_cache_file}.tmp"
+            with open(tmp_p, 'w', encoding='utf-8') as f:
                 json.dump(current_data, f, indent=2)
+            os.replace(tmp_p, self.dispatched_cache_file)
         except Exception as e:
             self.logger.warning(f"Error saving EOD dispatched state: {e}")
 
@@ -1005,8 +1024,9 @@ class AlphaInstitutionalSwappedScreener:
             print(f"[EOD DISPATCH BLOCKED]: Today's EOD Journal for {ist_date_str} was ALREADY delivered to Owner Chatbot.")
             return
 
-        if not os.path.exists(daily_xl):
-            print(f"[EOD ERROR]: Excel file {daily_xl} not found.")
+        csv_path = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
+        if not os.path.exists(daily_xl) and not os.path.exists(csv_path):
+            print(f"[EOD ERROR]: Journal files not found ({daily_xl}).")
             return
 
         # Strict EOD Mandate: Force square-off all active open trades at CMP before generating closing report (Zero Overnight Risk)
@@ -1015,8 +1035,9 @@ class AlphaInstitutionalSwappedScreener:
         except Exception as e:
             print(f"[EOD AUTO-CLOSE ERROR]: {e}")
 
-        df = pd.read_excel(daily_xl)
-        df_today = df[df['Date'].astype(str).str.contains(ist_date_str, na=False)] if 'Date' in df.columns else pd.DataFrame()
+        # Prefer CSV (authoritative source of truth); fall back to Excel if CSV missing
+        df = pd.read_csv(csv_path) if os.path.exists(csv_path) else pd.read_excel(daily_xl)
+        df_today = df[df['Date'].astype(str).str.strip().str.lower() == ist_date_str.lower()] if 'Date' in df.columns else pd.DataFrame()
 
         total_trades = len(df_today)
         wins = 0
@@ -1026,17 +1047,20 @@ class AlphaInstitutionalSwappedScreener:
 
         if total_trades > 0:
             for idx, r in df_today.iterrows():
+                status_s = str(r.get('Status', '')).upper().strip()
                 outcome = str(r.get('Trade_Outcome', r.get('Status', '')))
-                sym = r.get('Stock_Index', '')
-                contract = r.get('Option_Contract', '')
-                _raw_pnl = r.get('Net_PnL_INR', 0.0)
+                is_open_row = (status_s == 'SIGNAL_GENERATED_OPEN') or ('SIGNAL_GENERATED_OPEN' in outcome.upper())
+                sym = html.escape(str(r.get('Stock_Index', '')))
+                contract = html.escape(str(r.get('Option_Contract', '')))
+                _raw_pnl = pd.to_numeric(r.get('Net_PnL_INR', 0.0), errors='coerce')
                 pnl = float(_raw_pnl) if pd.notna(_raw_pnl) else 0.0
-                net_pnl += pnl
+                if not is_open_row:
+                    net_pnl += pnl
                 why = str(r.get('Failure_Reason_And_Needed_Correction', r.get('Why_Success_or_Fail', r.get('Rectification_Suggestion', 'Normal execution'))))
                 if why.lower() in ('nan', 'none', ''):
                     why = 'Normal execution'
 
-                if 'OPEN' in outcome.upper():
+                if is_open_row:
                     status_emoji = '⏳ OPEN'
                 elif pnl > 0:
                     wins += 1
@@ -1051,7 +1075,8 @@ class AlphaInstitutionalSwappedScreener:
                     f"• <b>{sym} ({contract}):</b> {status_emoji} | Net PnL: <b>Rs. {pnl:+,.2f}</b>\n"
                     f"  <i>Analysis:</i> {html.escape(why[:120])}..."
                 )
-            win_rate = round((wins / total_trades) * 100.0, 1) if total_trades > 0 else 0.0
+            decided_cnt = wins + losses
+            win_rate = round((wins / decided_cnt) * 100.0, 1) if decided_cnt > 0 else 0.0
         else:
             win_rate = 0.0
             trade_diagnostics.append("• <i>Zero trades executed today. Market maintained in sideways chop; capital 100% protected.</i>")
@@ -1074,22 +1099,24 @@ class AlphaInstitutionalSwappedScreener:
         ]
 
         report_text = "\n".join(report_lines)
-        self.notifier.send_broadcast_message(report_text, is_trade_signal=False)
+        res_rep = self.notifier.send_broadcast_message(report_text, is_trade_signal=False) or {}
 
-        caption_daily = (
-            f"📊 <b>DAILY OFFICIAL LIVE PAPER TRADING JOURNAL (SWAPPED)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📅 <b>DATE:</b> {ist_date_str}\n"
-            f"⏰ <b>DISPATCH TIME:</b> {ist_time_str}\n"
-            f"🎯 <b>MODE:</b> Daily Official Paper Trading Ledger\n"
-            f"🔒 <b>SECURITY:</b> Strictly Confidential (Owner Private DM Only)\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        )
-        res_d = self.notifier.send_document_to_owner_with_approval_prompt(daily_xl, caption=caption_daily) or {}
-        print(f"[EOD AUDIT & DISPATCH]: Delivered daily analysis & journal to Owner DM. Result: {res_d.get('ok')}")
+        res_d = {'ok': False}
+        if os.path.exists(daily_xl):
+            caption_daily = (
+                f"📊 <b>DAILY OFFICIAL LIVE PAPER TRADING JOURNAL (SWAPPED)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📅 <b>DATE:</b> {ist_date_str}\n"
+                f"⏰ <b>DISPATCH TIME:</b> {ist_time_str}\n"
+                f"🎯 <b>MODE:</b> Daily Official Paper Trading Ledger\n"
+                f"🔒 <b>SECURITY:</b> Strictly Confidential (Owner Private DM Only)\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            )
+            res_d = self.notifier.send_document_to_owner_with_approval_prompt(daily_xl, caption=caption_daily) or {}
+            print(f"[EOD AUDIT & DISPATCH]: Delivered daily analysis & journal to Owner DM. Result: {res_d.get('ok')}")
 
-        monthly_ok = True
         monthly_xl = os.path.join(CURRENT_DIR, 'Alpha_Monthly_Paper_Trading_Journal.xlsx')
+        monthly_ok = (not os.path.exists(monthly_xl))
         if os.path.exists(monthly_xl):
             caption_monthly = (
                 f"📈 <b>MONTHLY CUMULATIVE PAPER TRADING JOURNAL (SWAPPED)</b>\n"
@@ -1103,7 +1130,7 @@ class AlphaInstitutionalSwappedScreener:
             res_m = self.notifier.send_document_to_owner_with_approval_prompt(monthly_xl, caption=caption_monthly) or {}
             monthly_ok = bool(res_m.get('ok'))
             print(f"[EOD AUDIT & DISPATCH]: Delivered monthly master journal to Owner DM. Result: {monthly_ok}")
-        if bool(res_d.get('ok')) and monthly_ok:
+        if bool(res_rep.get('ok', True)) and bool(res_d.get('ok')) and monthly_ok:
             self.mark_eod_journal_dispatched()
         return res_d
 
@@ -1190,8 +1217,13 @@ class AlphaInstitutionalSwappedScreener:
         opt_sl = float(opt['sl_price'])
         opt_tgt1 = float(opt['target_1'])
         opt_tgt2 = float(opt['target_2'])
+        if not (math.isfinite(opt_entry) and math.isfinite(opt_sl) and opt_entry > 0.0 and 0.0 < opt_sl < opt_entry):
+            print(f"[DISPATCH SANITY GUARD]: Refusing malformed pricing for {sym} {contract} (entry={opt_entry}, sl={opt_sl}).")
+            return
         opt_sl_pts = round(max(0.0, opt_entry - opt_sl), 2)
-        setup_lbl = cand.get('setup_mode', 'PREBREAKOUT_COIL')
+        setup_lbl = html.escape(str(cand.get('setup_mode', 'PREBREAKOUT_COIL')))
+        sym_esc = html.escape(str(sym))
+        contract_esc = html.escape(str(contract))
         if is_idx:
             idx_sl_str = "-0.30% Spot" if sym == 'BANKNIFTY' else "-0.25% Spot"
             fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / {idx_sl_str}"
@@ -1201,35 +1233,40 @@ class AlphaInstitutionalSwappedScreener:
 
         exit_rule_txt = "11:15 Slab Close (Entries stop 10:35 idx / 10:42 stk)" if ist_now.hour < 12 else "14:15 Slab Close (Entries stop 13:35)"
         chase_txt = "±0.25%" if is_idx else "±0.50%"
+        t1_pts_disp = round(opt_tgt1 - opt_entry, 1)
+        t2_pts_disp = round(opt_tgt2 - opt_entry, 1)
         pure_signal_msg = (
             f"🚀 <b>ALPHA 5-PILLAR CONFIRMED BREAKOUT ({setup_lbl})</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎯 <b>INSTRUMENT:</b> <b>{sym} ({direction})</b>\n"
-            f"⚡ <b>ACTION:</b> <b>{opt_action}</b>\n"
-            f"📌 <b>CONTRACT:</b> <code>{contract}</code>\n"
+            f"🎯 <b>INSTRUMENT:</b> <b>{sym_esc} ({html.escape(str(direction))})</b>\n"
+            f"⚡ <b>ACTION:</b> <b>{html.escape(str(opt_action))}</b>\n"
+            f"📌 <b>CONTRACT:</b> <code>{contract_esc}</code>\n"
             f"💵 <b>BUYING PRICE (ASK):</b> <b>Rs. {opt_entry:,.2f}</b>\n"
             f"🛡️ <b>STOP LOSS (1R):</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
-            f"🎯 <b>TARGET 1 (2R | Lock +1R):</b> <b>Rs. {opt_tgt1:,.2f} (+{2.0*opt_sl_pts:.1f} pts)</b>\n"
-            f"🏆 <b>TARGET 2 (4R | Jackpot):</b> <b>Rs. {opt_tgt2:,.2f} (+{4.0*opt_sl_pts:.1f} pts)</b>\n"
+            f"🎯 <b>TARGET 1 (2R | Lock +1.15R):</b> <b>Rs. {opt_tgt1:,.2f} (+{t1_pts_disp:.1f} pts)</b>\n"
+            f"🏆 <b>TARGET 2 (4R | Jackpot):</b> <b>Rs. {opt_tgt2:,.2f} (+{t2_pts_disp:.1f} pts)</b>\n"
             f"⏱️ <b>EXIT RULE:</b> <b>{exit_rule_txt}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <b>CONFIRMED ENTRY — EXECUTE NOW (MAX CHASE {chase_txt})</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
 
-        self.mark_dispatched(sym, contract, ist_now)
-        if is_idx:
-            self.mark_slab_index_dispatched(ist_now, sym)
-        else:
-            self.mark_slab_stock_dispatched(ist_now, sym)
-        # Send Telegram alert BEFORE Excel I/O (eliminates 2-8s blocking delay!)
+        # Send Telegram alert FIRST; only mark dispatched & record open trade if delivered (prevents phantom un-notified trades!)
         try:
             tg_res = self.notifier.send_broadcast_message(pure_signal_msg, is_trade_signal=True) or {}
         except Exception as _te:
             tg_res = {'ok': False, 'owner_ok': False, 'group_ok': False}
             print(f"[TELEGRAM SEND ERROR]: {_te}")
+        if not (tg_res.get('owner_ok', False) or tg_res.get('group_ok', False) or tg_res.get('simulated', False)):
+            print(f"[DISPATCH ABORTED]: Telegram delivery failed completely for {contract}; NOT recording phantom open trade.")
+            return
         if not tg_res.get('group_ok', False):
             print(f"[TELEGRAM GROUP WARNING]: Signal {contract} owner_ok={tg_res.get('owner_ok')} group_ok={tg_res.get('group_ok')}.")
+        self.mark_dispatched(sym, contract, ist_now)
+        if is_idx:
+            self.mark_slab_index_dispatched(ist_now, sym)
+        else:
+            self.mark_slab_stock_dispatched(ist_now, sym)
         try:
             self._record_signal_to_excel(ist_now, cand, opt, opt_action, contract, opt_entry, opt_sl, opt_tgt1, opt_tgt2, time_sl_time, buffer_end_time)
         except Exception as _xe:
@@ -1238,7 +1275,7 @@ class AlphaInstitutionalSwappedScreener:
     def _record_signal_to_excel(self, ist_now, cand, opt, opt_action, contract, opt_entry, opt_sl, opt_tgt1, opt_tgt2, time_sl_time, buffer_end_time):
         sym = cand['symbol']
         meta = get_instrument_meta(sym)
-        qty = opt.get('quantity') or (meta.get('lot', 25) if meta else 25)
+        qty = int(opt.get('quantity') or (meta.get('lot') if meta and meta.get('lot') else get_symbol_lot_size(sym)))
         trade_uid = f"SIG-{ist_now.strftime('%Y%m%d-%H%M%S')}-{sym}"
         csv_path = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
         daily_xl = os.path.join(CURRENT_DIR, 'Alpha_5Pillar_Live_Paper_Trading_Journal.xlsx')
@@ -1278,33 +1315,52 @@ class AlphaInstitutionalSwappedScreener:
             'Peak_Option_INR': opt_entry
         }
 
+        _ok_cnt = 0
         for fpath in [csv_path, daily_xl, monthly_xl]:
             try:
                 if fpath.endswith('.csv'):
                     df_old = pd.read_csv(fpath) if os.path.exists(fpath) else pd.DataFrame()
+                    if 'Trade_ID' in df_old.columns and trade_uid in set(df_old['Trade_ID'].dropna().astype(str)):
+                        _ok_cnt += 1
+                        continue
                     df_new = pd.concat([df_old, pd.DataFrame([row_dict])], ignore_index=True)
-                    df_new.to_csv(fpath, index=False)
+                    tmp_c = f"{fpath}.tmp"
+                    df_new.to_csv(tmp_c, index=False)
+                    os.replace(tmp_c, fpath)
+                    _ok_cnt += 1
                 elif fpath.endswith('.xlsx'):
                     df_old = pd.read_excel(fpath) if os.path.exists(fpath) else pd.DataFrame()
+                    if 'Trade_ID' in df_old.columns and trade_uid in set(df_old['Trade_ID'].dropna().astype(str)):
+                        _ok_cnt += 1
+                        continue
                     df_new = pd.concat([df_old, pd.DataFrame([row_dict])], ignore_index=True)
-                    df_new.to_excel(fpath, index=False)
+                    tmp_x = f"{fpath}.tmp.xlsx"
+                    df_new.to_excel(tmp_x, index=False)
+                    os.replace(tmp_x, fpath)
+                    _ok_cnt += 1
             except Exception as _fe:
                 print(f"[EXCEL JOURNAL ERROR] ({os.path.basename(fpath)}): {_fe}")
-        print(f"[EXCEL JOURNAL]: Recorded {contract} across Daily & Monthly Ledgers.")
+        print(f"[EXCEL JOURNAL]: Recorded {contract} across {_ok_cnt}/3 ledger files.")
 
     @staticmethod
     def _sync_monthly_journal(df: pd.DataFrame, path: str) -> None:
-        """Updates today's rows in the monthly ledger by Trade_ID and keeps all older history without duplicating NaN rows."""
+        """Atomically updates today's rows in the monthly ledger by Trade_ID and keeps all older history without duplicating NaN/blank rows."""
         if not os.path.exists(path):
-            df.to_excel(path, index=False)
+            tmp_new = f"{path}.tmp.xlsx"
+            df.to_excel(tmp_new, index=False)
+            os.replace(tmp_new, path)
             return
         old = pd.read_excel(path)
         if 'Trade_ID' in old.columns and 'Trade_ID' in df.columns:
-            new_ids = set(df['Trade_ID'].dropna().astype(str))
-            keep_mask = old['Trade_ID'].isna() | (~old['Trade_ID'].astype(str).isin(new_ids))
-            # Exclude NaN-ID rows from re-append so legacy NaN rows are preserved once (never duplicated each sync!)
-            df_to_append = df[df['Trade_ID'].notna()]
-            pd.concat([old[keep_mask], df_to_append], ignore_index=True).to_excel(path, index=False)
+            new_ids = {s for s in df['Trade_ID'].dropna().astype(str).str.strip() if s and s.lower() != 'nan'}
+            old_ids = old['Trade_ID'].astype(str).str.strip()
+            keep_mask = old['Trade_ID'].isna() | (old_ids == '') | (~old_ids.isin(new_ids))
+            df_valid_ids = df['Trade_ID'].notna() & (df['Trade_ID'].astype(str).str.strip() != '')
+            df_to_append = df[df_valid_ids].drop_duplicates(subset=['Trade_ID'], keep='last')
+            merged = pd.concat([old[keep_mask], df_to_append], ignore_index=True)
+            tmp_p = f"{path}.tmp.xlsx"
+            merged.to_excel(tmp_p, index=False)
+            os.replace(tmp_p, path)
         else:
             print("[MONTHLY EXCEL GUARD]: No Trade_ID column; monthly ledger left unchanged.")
 
@@ -1338,14 +1394,18 @@ class AlphaInstitutionalSwappedScreener:
                 row = df.loc[idx]
                 sym = str(row['Stock_Index'])
                 contract = str(row['Option_Contract'])
-                buy_p = float(row['Buying_Price_INR']) if pd.notna(row.get('Buying_Price_INR')) else 0.0
+                _bp_num = pd.to_numeric(row.get('Buying_Price_INR', 0.0), errors='coerce')
+                buy_p = float(_bp_num) if (pd.notna(_bp_num) and math.isfinite(float(_bp_num))) else 0.0
                 if buy_p <= 0.0:
                     continue
-                sl_p = float(row['Trailing_SL_INR']) if pd.notna(row.get('Trailing_SL_INR')) else 0.0
-                t1_p = float(row['Target_1_INR']) if pd.notna(row.get('Target_1_INR')) else (buy_p * 1.5)
-                t2_p = float(row['Target_Price_INR']) if pd.notna(row.get('Target_Price_INR')) else (buy_p * 2.0)
-                _raw_ep = row.get('Signal_Timestamp_Epoch', now_epoch)
-                sig_epoch = float(_raw_ep) if pd.notna(_raw_ep) else now_epoch
+                _sl_num = pd.to_numeric(row.get('Trailing_SL_INR', 0.0), errors='coerce')
+                sl_p = float(_sl_num) if (pd.notna(_sl_num) and math.isfinite(float(_sl_num))) else 0.0
+                _t1_num = pd.to_numeric(row.get('Target_1_INR', None), errors='coerce')
+                _t2_num = pd.to_numeric(row.get('Target_Price_INR', None), errors='coerce')
+                t1_p = float(_t1_num) if (pd.notna(_t1_num) and math.isfinite(float(_t1_num)) and float(_t1_num) > buy_p) else (buy_p * 1.5)
+                t2_p = float(_t2_num) if (pd.notna(_t2_num) and math.isfinite(float(_t2_num)) and float(_t2_num) > t1_p) else (buy_p * 2.0)
+                _ep_num = pd.to_numeric(row.get('Signal_Timestamp_Epoch', now_epoch), errors='coerce')
+                sig_epoch = float(_ep_num) if (pd.notna(_ep_num) and math.isfinite(float(_ep_num)) and float(_ep_num) > 0.0) else now_epoch
                 elapsed_mins = max(1, int((now_epoch - sig_epoch) / 60.0))
                 entry_elapsed_mins = elapsed_mins
                 # Fail-safe overnight leak guard: any open row from a prior calendar date is force-closed immediately!
@@ -1406,12 +1466,12 @@ class AlphaInstitutionalSwappedScreener:
                     init_sl_p = max(0.5, round(buy_p - max(1.0, (t1_p - buy_p) / 2.0), 2))
                     risk_1r_opt = max(1.0, round((t1_p - buy_p) / 2.0, 2))
                 idx_sl_pct = 0.0030 if sym == 'BANKNIFTY' else 0.0025
-                _raw_rp = row.get('Risk_Pct', None)
-                stk_sl_pct = float(_raw_rp) if (pd.notna(_raw_rp) and 0.0040 <= float(_raw_rp) <= 0.0150) else 0.0070
+                _raw_rp = pd.to_numeric(row.get('Risk_Pct', None), errors='coerce')
+                stk_sl_pct = float(_raw_rp) if (pd.notna(_raw_rp) and 0.0050 <= float(_raw_rp) <= 0.0100) else 0.0070
                 spot_1r_pct = idx_sl_pct if is_index_trade else stk_sl_pct
 
-                was_be_armed_prior = (sl_p >= round(buy_p + 0.12 * risk_1r_opt, 2))
-                was_profit_locked_prior = (sl_p >= round(buy_p + 0.55 * risk_1r_opt, 2))
+                was_be_armed_prior = (sl_p >= buy_p)
+                was_profit_locked_prior = (sl_p >= round(buy_p + 0.50 * risk_1r_opt, 2))
 
                 # Persist Peak_Option_INR high-water mark safely (coerce malformed CSV strings without aborting loop!)
                 _prev_peak_num = pd.to_numeric(row.get('Peak_Option_INR', buy_p), errors='coerce')
@@ -1421,18 +1481,20 @@ class AlphaInstitutionalSwappedScreener:
                     df.at[idx, 'Peak_Option_INR'] = round(peak_bid, 2)
                     dirty_journal = True
 
-                # Unified High R:R 1R:2R:4R Milestones (NO premature 0.80R/1.00R BE choke — 60d verified)
+                # Unified High R:R 1R:2R:4R Milestones (unified +1.15R lock; single atomic write below)
                 t1_mult = 2.00
-                t1_lock_mult = 1.00
+                t1_lock_mult = 1.15
                 m2_hit = (spot_pct_gain >= t1_mult * spot_1r_pct) or ((peak_bid - buy_p) >= t1_mult * risk_1r_opt)
 
-                if m2_hit and quote_valid:
+                if m2_hit and quote_valid and (peak_bid < t1_p):
                     profit_sl = round(buy_p + t1_lock_mult * risk_1r_opt, 2)
                     if sl_p < profit_sl and cur_bid > round(profit_sl + 0.15 * risk_1r_opt, 2):
                         df.at[idx, 'Trailing_SL_INR'] = profit_sl
                         sl_p = profit_sl
                         dirty_journal = True
-                        df.to_csv(csv_path, index=False)
+                        tmp_c = f"{csv_path}.tmp"
+                        df.to_csv(tmp_c, index=False)
+                        os.replace(tmp_c, csv_path)
                         print(f"[MILESTONE - {t1_mult:.2f}R T1 HIT (+{t1_lock_mult:.2f}R LOCK)]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {profit_sl:.2f}!")
 
                 # End-of-Day Early Profit Lock: only lock at 15:10+ true EOD when >= +1.50R (never choke morning trend runners)
@@ -1473,8 +1535,8 @@ class AlphaInstitutionalSwappedScreener:
                         dirty_journal = True
                         df.to_csv(csv_path, index=False)
                         print(f"[TRAILING SL]: {contract} 2R T1 reached (peak Rs {peak_bid:.2f}). SL trailed to Rs {new_sl:.2f}")
-                    # Protect +1.15R floor even if option spiked >=T1 & pulled back within the same cycle!
-                    if cur_bid <= max(prior_sl_p, base_t1_sl):
+                    # Protect FULL trailed floor (max(prior_sl_p, new_sl) — fixes 3R +2R/65% floor-drop bug!)
+                    if cur_bid <= max(prior_sl_p, new_sl):
                         exit_reason = 'T1_PROFIT_LOCKED_EXIT'
                         exit_price = cur_bid
                 # 3. Direct Real Option SL / Trailing Shield Hit (removed -10% spot_adverse_confirm suppression!)
@@ -1499,7 +1561,7 @@ class AlphaInstitutionalSwappedScreener:
                 # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<+0.50R peak & <=0%, live_bid/spot_delta only!)
                 elif (not is_index_trade) and entry_elapsed_mins >= 45 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
                     _peak_under_half_r = ((peak_bid - buy_p) < (0.50 * risk_1r_opt))
-                    if (cur_bid_src in ('live_bid', 'spot_delta')) and _peak_under_half_r and (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0 and spot_pct_gain < (0.50 * spot_1r_pct))):
+                    if (cur_bid_src in ('live_bid', 'spot_delta')) and _peak_under_half_r and (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0)):
                         exit_reason = 'TIMEOUT_NO_MOM_45M'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
@@ -1523,8 +1585,8 @@ class AlphaInstitutionalSwappedScreener:
                         exit_reason = f'{_base_close_lbl} (NO_QUOTE_NO_SPOT_EST_ENTRY)'
 
                 if exit_reason:
-                    _raw_qty = row.get('Quantity', 25)
-                    qty = int(float(_raw_qty)) if pd.notna(_raw_qty) else 25
+                    _raw_qty = pd.to_numeric(row.get('Quantity', None), errors='coerce')
+                    qty = int(float(_raw_qty)) if (pd.notna(_raw_qty) and float(_raw_qty) > 0) else int(get_symbol_lot_size(sym))
                     pts = round(exit_price - buy_p, 2)
                     gross = round(pts * qty, 2)
                     # Exact post-April 1, 2026 Budget India F&O statutory charges (0.15% sell STT + NSE txn + SEBI + stamp + GST + Rs 40 brok)
@@ -1543,18 +1605,24 @@ class AlphaInstitutionalSwappedScreener:
                     if 'Failure_Reason_And_Needed_Correction' in df.columns:
                         df.at[idx, 'Failure_Reason_And_Needed_Correction'] = exit_reason
 
-                    # Persist CSV/Excel BEFORE sending Telegram exit alert (prevents endless re-alerts if notify fails!)
-                    dirty_journal = False
-                    df.to_csv(csv_path, index=False)
+                    # Persist CSV/Excel atomically BEFORE sending Telegram exit alert; keep dirty_journal=True if any xlsx write fails!
+                    _tmp_c = f"{csv_path}.tmp"
+                    df.to_csv(_tmp_c, index=False)
+                    os.replace(_tmp_c, csv_path)
+                    _xl_all_ok = True
                     for xl in [daily_xl, monthly_xl]:
                         if os.path.exists(xl):
                             try:
                                 if xl == monthly_xl:
                                     self._sync_monthly_journal(df, xl)
                                 else:
-                                    df.to_excel(xl, index=False)
+                                    _tmp_x = f"{xl}.tmp.xlsx"
+                                    df.to_excel(_tmp_x, index=False)
+                                    os.replace(_tmp_x, xl)
                             except Exception as _xle:
+                                _xl_all_ok = False
                                 print(f"[EXCEL UPDATE WARNING] ({os.path.basename(xl)}): {_xle}")
+                    dirty_journal = (not _xl_all_ok)
 
                     exit_trade_dict = {
                         'Strike_Contract': contract,
@@ -1628,13 +1696,14 @@ class AlphaInstitutionalSwappedScreener:
             if wait_s > 0:
                 print(f"[PRE-SLAB WARMUP]: Data pre-warmed. Sleeping {wait_s}s until {lbl_s}:15 IST...")
                 time.sleep(wait_s)
-            # Evict warmup NIFTY/constituent frames so Cycle #1 reads finalized 09:27/13:12 bar (never stale 09:24/13:09!)
+            # Evict warmup NIFTY/BANKNIFTY/constituent frames so Cycle #1 reads finalized 09:27/13:12 bar!
             try:
-                if hasattr(self.data_feed, '_intraday_cache'):
-                    self.data_feed._intraday_cache.pop('NIFTY', None)
-                    self.data_feed._intraday_ts.pop('NIFTY', None)
-                if hasattr(self.data_feed, '_const_cache'):
-                    self.data_feed._const_cache.pop('NIFTY', None)
+                for _w_ix in ('NIFTY', 'BANKNIFTY'):
+                    if hasattr(self.data_feed, '_intraday_cache'):
+                        self.data_feed._intraday_cache.pop(_w_ix, None)
+                        self.data_feed._intraday_ts.pop(_w_ix, None)
+                    if hasattr(self.data_feed, '_const_cache'):
+                        self.data_feed._const_cache.pop(_w_ix, None)
             except Exception:
                 pass
 

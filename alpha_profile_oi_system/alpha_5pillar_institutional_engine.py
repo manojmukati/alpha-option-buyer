@@ -164,28 +164,35 @@ def day_rvol_entry(sym_clean: str, df: pd.DataFrame, live_q: Optional[Dict[str, 
     """Eligibility for the day-level Stocks-in-Play pool. Shared by live scan and backtest."""
     if df is None or len(df) < 5 or bool(df.attrs.get('is_stale_lag', False)):
         return None
-    spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else float(df['close'].iloc[-1])
-    if spot < 150.0 or not hasattr(df.index, 'date') or not hasattr(df.index, 'hour') or df.index[-1].date() != day:
+    _lq_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+    spot = _lq_spot if (np.isfinite(_lq_spot) and _lq_spot > 0.0) else float(df['close'].iloc[-1])
+    if (not np.isfinite(spot)) or spot < 150.0 or not hasattr(df.index, 'date') or not hasattr(df.index, 'hour') or df.index[-1].date() != day:
         return None
     today = df[df.index.date == day]
     if len(today) < 2:
         return None
     ev_m = int(today.index[-2].hour) * 60 + int(today.index[-2].minute)
-    if ev_m < 570 or bool(df.attrs.get('is_split_glitch', False)):
+    if ev_m < 570 or ev_m > 640 or bool(df.attrs.get('is_split_glitch', False)):
         return None
     pc = float(df.attrs.get('prior_close') or (live_q.get('previous_close', 0.0) if isinstance(live_q, dict) else 0.0) or 0.0)
     op = float(today['open'].iloc[0]) if not today.empty else 0.0
-    if pc > 0.0 and op > 0.0 and abs(op - pc) / pc >= 0.18:
+    if pc > 0.0 and op > 0.0 and np.isfinite(pc) and np.isfinite(op) and abs(op - pc) / pc >= 0.18:
         return None
     mins = today.index.hour * 60 + today.index.minute
     or_df = today[(mins >= 555) & (mins < 570)]
-    or_turn = float((or_df['close'].astype(float) * or_df['volume'].astype(float)).sum() / 1e7) if not or_df.empty else 0.0
+    if len(or_df) < 3:
+        return None
+    or_turn = float((or_df['close'].astype(float) * or_df['volume'].astype(float)).sum() / 1e7)
     closed = today.iloc[:-1]
     w15 = closed[closed.index >= (closed.index[-1] - pd.Timedelta(minutes=14))]
     t15 = float((w15['close'].astype(float) * w15['volume'].astype(float)).sum() / 1e7) if not w15.empty else 0.0
     raw = df.attrs.get('open_15m_rvol', None)
-    if or_turn >= 5.0 and t15 >= (5.0 if ev_m < 585 else 8.0) and raw is not None and float(raw) >= 2.0:
-        return (sym_clean, round(float(raw), 2))
+    try:
+        raw_f = float(raw) if raw is not None else float('nan')
+    except Exception:
+        raw_f = float('nan')
+    if np.isfinite(raw_f) and or_turn >= 5.0 and t15 >= (5.0 if ev_m < 585 else 8.0) and raw_f >= 2.0:
+        return (sym_clean, round(raw_f, 2))
     return None
 
 
@@ -235,38 +242,39 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
     if len(sess_df) < 2:
         return empty_res
 
-    # Pure Data Close Location Value (CLV in [-1, +1]) -> measures buying/selling pressure within bar range
-    hi = sess_df['high'].astype(float).values
-    lo = sess_df['low'].astype(float).values
-    cl = sess_df['close'].astype(float).values
+    # Pure Data Close Location Value (CLV in [-1, +1]) -> finite-guarded against NaN/inf!
+    hi = np.nan_to_num(sess_df['high'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+    lo = np.nan_to_num(sess_df['low'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+    cl = np.nan_to_num(sess_df['close'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
     rng = np.maximum(1e-6, hi - lo)
     clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
 
-    has_real_vol = ('volume' in sess_df.columns and float(np.sum(np.maximum(0.0, sess_df['volume'].astype(float).values))) > 0.0)
+    _raw_v_arr = np.nan_to_num(sess_df['volume'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('volume' in sess_df.columns) else np.zeros(len(sess_df), dtype=float)
+    has_real_vol = ('volume' in sess_df.columns and float(np.sum(np.maximum(0.0, _raw_v_arr))) > 0.0)
     if has_real_vol:
-        weights = np.maximum(0.0, sess_df['volume'].astype(float).values)
+        weights = np.maximum(0.0, _raw_v_arr)
     else:
         weights = rng
 
-    # Use precomputed volume-weighted bvc_est_delta if valid and aligned with current volume weights
-    use_precomp_bvc = ('bvc_est_delta' in sess_df.columns and sess_df['bvc_est_delta'].notna().all())
+    # Use precomputed volume-weighted bvc_est_delta if finite and aligned with current volume weights
+    _bvc_arr_raw = pd.to_numeric(sess_df['bvc_est_delta'], errors='coerce').to_numpy(dtype=float) if ('bvc_est_delta' in sess_df.columns) else None
+    use_precomp_bvc = (_bvc_arr_raw is not None and np.isfinite(_bvc_arr_raw).all())
     if use_precomp_bvc and has_real_vol and is_index:
         # Guard against cached index frames whose bvc_est_delta was filled with range-only values while volume has constituent shares
-        bvc_raw_chk = sess_df['bvc_est_delta'].astype(float).values
-        if float(np.max(np.abs(bvc_raw_chk))) <= float(np.max(rng)) * 1.05 and float(np.max(weights)) > float(np.max(rng)) * 5.0:
+        if float(np.max(np.abs(_bvc_arr_raw))) <= float(np.max(rng)) * 1.05 and float(np.max(weights)) > float(np.max(rng)) * 5.0:
             use_precomp_bvc = False
     if use_precomp_bvc:
-        bar_deltas = sess_df['bvc_est_delta'].astype(float).values
-        # Normalized flow in [-1, +1] for threshold uniformity
-        norm_flow = np.where(weights > 0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), clv)
+        bar_deltas = _bvc_arr_raw
+        # Zero-volume bars have neutral 0.0 flow (never fabricate ±1.0 from illiquid CLV!)
+        norm_flow = np.where(weights > 0.0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), 0.0)
     else:
         bar_deltas = clv * weights
-        norm_flow = clv
+        norm_flow = np.where(weights > 0.0, clv, 0.0)
 
-    if use_precomp_bvc and 'cvd' in sess_df.columns and sess_df['cvd'].notna().all():
+    _cvd_col_arr = pd.to_numeric(sess_df['cvd'], errors='coerce').to_numpy(dtype=float) if (use_precomp_bvc and 'cvd' in sess_df.columns) else None
+    if _cvd_col_arr is not None and np.isfinite(_cvd_col_arr).all():
         # Anchor session CVD to start of today's session so prior-day cumulative offset doesn't bias sign
-        cvd_raw = sess_df['cvd'].astype(float).values
-        cvd_series = cvd_raw - cvd_raw[0] + bar_deltas[0]
+        cvd_series = _cvd_col_arr - _cvd_col_arr[0] + bar_deltas[0]
     else:
         cvd_series = np.cumsum(bar_deltas)
 
@@ -378,20 +386,23 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float = 0.0, is_in
                 'pd_val': round(float(pd_val), 2) if pd_val is not None else None,
             }
         prof_df = today_closed
-    tp_all = ((prof_df['high'] + prof_df['low'] + prof_df['close']) / 3.0).astype(float).values
-    has_prof_vol = ('volume' in prof_df.columns and float(np.sum(np.maximum(0.0, prof_df['volume'].astype(float).values))) > 0.0)
-    if is_index and ('const_turnover' in prof_df.columns) and float(np.sum(np.maximum(0.0, prof_df['const_turnover'].astype(float).values))) > 0.0:
-        weights = np.maximum(0.0, prof_df['const_turnover'].astype(float).values)
+    tp_all = np.nan_to_num(((prof_df['high'] + prof_df['low'] + prof_df['close']) / 3.0).astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+    _pv_clean = np.nan_to_num(prof_df['volume'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('volume' in prof_df.columns) else np.zeros(len(prof_df), dtype=float)
+    _pct_clean = np.nan_to_num(prof_df['const_turnover'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('const_turnover' in prof_df.columns) else np.zeros(len(prof_df), dtype=float)
+    has_prof_vol = ('volume' in prof_df.columns and float(np.sum(np.maximum(0.0, _pv_clean))) > 0.0)
+    if is_index and ('const_turnover' in prof_df.columns) and float(np.sum(np.maximum(0.0, _pct_clean))) > 0.0:
+        weights = np.maximum(0.0, _pct_clean)
     elif has_prof_vol:
-        weights = np.maximum(1.0, prof_df['volume'].astype(float).values)
+        weights = np.maximum(1.0, _pv_clean)
     else:
-        weights = np.maximum(0.5, (prof_df['high'] - prof_df['low']).astype(float).values)
+        weights = np.maximum(0.5, np.nan_to_num((prof_df['high'] - prof_df['low']).astype(float).values, nan=0.5, posinf=0.5, neginf=0.5))
     tot_w = float(weights.sum())
-    vwap_calc = float((tp_all * weights).sum() / tot_w) if tot_w > 0 else float(np.mean(tp_all))
+    vwap_calc = float((tp_all * weights).sum() / tot_w) if tot_w > 0 else float(np.mean(tp_all[tp_all > 0])) if (tp_all > 0).any() else float(eval_bar['close'])
     variance = max(0.0, float(((tp_all ** 2) * weights).sum() / tot_w) - (vwap_calc ** 2)) if tot_w > 0 else 0.0
     std_dev = math.sqrt(variance) if variance > 0 else (0.005 * float(eval_bar['close']))
 
-    vwap = float(eval_bar['vwap']) if ('vwap' in eval_bar and pd.notna(eval_bar['vwap']) and float(eval_bar['vwap']) > 0) else vwap_calc
+    _ev_vw_raw = float(eval_bar['vwap']) if ('vwap' in eval_bar and pd.notna(eval_bar['vwap'])) else float('nan')
+    vwap = _ev_vw_raw if (np.isfinite(_ev_vw_raw) and _ev_vw_raw > 0.0) else vwap_calc
     base_p = float(prof_df['open'].astype(float).iloc[0]) if len(prof_df) > 0 else float(eval_bar['close'])
     if is_index:
         fb_poc, fb_vah, fb_val = compute_true_vap_70(tp_all, weights, base_price=base_p) if len(tp_all) > 0 else (vwap, round(vwap + 1.28 * std_dev, 2), round(vwap - 1.28 * std_dev, 2))
@@ -422,7 +433,7 @@ def is_straddle_pinning_chop(atm_info: Dict[str, Any], min_tot_chg: float) -> bo
         return False
     ce_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
     pe_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
-    if ce_chg <= 0.0 or pe_chg <= 0.0:
+    if (not np.isfinite(ce_chg)) or (not np.isfinite(pe_chg)) or ce_chg <= 0.0 or pe_chg <= 0.0:
         return False
     tot_chg = ce_chg + pe_chg
     return bool(tot_chg > min_tot_chg and (abs(ce_chg - pe_chg) / tot_chg) < 0.15)
@@ -459,19 +470,24 @@ def _compute_afternoon_anchors(df_slice: pd.DataFrame, is_index: bool = False) -
     vwap_aft = None
     slab_fuel_aft = None
     if not vw_src.empty:
-        hi_v = vw_src['high'].astype(float)
-        lo_v = vw_src['low'].astype(float)
-        cl_v = vw_src['close'].astype(float)
+        hi_v = np.nan_to_num(vw_src['high'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+        lo_v = np.nan_to_num(vw_src['low'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+        cl_v = np.nan_to_num(vw_src['close'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
         tp_v = (hi_v + lo_v + cl_v) / 3.0
-        if is_index and ('const_turnover' in vw_src.columns) and float(np.sum(np.maximum(0.0, vw_src['const_turnover'].astype(float).values))) > 0.0:
-            w_v = np.maximum(0.0, vw_src['const_turnover'].astype(float))
+        _ct_aft = np.nan_to_num(vw_src['const_turnover'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('const_turnover' in vw_src.columns) else np.zeros(len(vw_src), dtype=float)
+        _vol_aft = np.nan_to_num(vw_src['volume'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('volume' in vw_src.columns) else np.zeros(len(vw_src), dtype=float)
+        if is_index and ('const_turnover' in vw_src.columns) and float(np.sum(np.maximum(0.0, _ct_aft))) > 0.0:
+            w_v = np.maximum(0.0, _ct_aft)
         else:
-            has_v_aft = ('volume' in vw_src.columns and float(np.sum(np.maximum(0.0, vw_src['volume'].astype(float).values))) > 0.0)
-            w_v = np.maximum(1.0, vw_src['volume'].astype(float)) if has_v_aft else np.maximum(0.5, hi_v - lo_v)
-        _ws_aft = float(w_v.sum())
-        vwap_aft = round(float((tp_v * w_v).sum() / _ws_aft) if _ws_aft > 0.0 else float(tp_v.mean()), 2)
+            has_v_aft = ('volume' in vw_src.columns and float(np.sum(np.maximum(0.0, _vol_aft))) > 0.0)
+            w_v = np.maximum(1.0, _vol_aft) if has_v_aft else np.maximum(0.5, hi_v - lo_v)
+        _ws_aft = float(np.sum(w_v))
+        _fin_tp = tp_v[tp_v > 0.0]
+        vwap_aft = round(float(np.sum(tp_v * w_v) / _ws_aft) if _ws_aft > 0.0 else (float(np.mean(_fin_tp)) if len(_fin_tp) > 0 else 0.0), 2)
+        if vwap_aft <= 0.0:
+            vwap_aft = None
         if not g13.empty:
-            slab_fuel_aft = ((float(g13['high'].max()) - float(g13['low'].min())) / max(1.0, float(cl_v.iloc[-1]))) * 100.0
+            slab_fuel_aft = ((float(g13['high'].max()) - float(g13['low'].min())) / max(1.0, float(cl_v[-1]))) * 100.0
 
     cvd_aft = None
     if not g12.empty:
@@ -507,7 +523,10 @@ def build_nifty_macro_regime(
     n_vwap_aft: Optional[float] = None
 ) -> Dict[str, Any]:
     """Single source of truth for Nifty regime & sync flags across both Live and Backtest."""
-    ref_base = float(n_prior_close) if (n_prior_close is not None and float(n_prior_close) > 0.0) else n_open
+    n_cvd = n_cvd if isinstance(n_cvd, dict) else {}
+    n_open = float(n_open) if (n_open is not None and np.isfinite(float(n_open)) and float(n_open) > 0.0) else float(n_eval_close)
+    n_vwap = float(n_vwap) if (n_vwap is not None and np.isfinite(float(n_vwap)) and float(n_vwap) > 0.0) else float(n_eval_close)
+    ref_base = float(n_prior_close) if (n_prior_close is not None and np.isfinite(float(n_prior_close)) and float(n_prior_close) > 0.0) else n_open
     move_pts = n_eval_close - ref_base
     n_pct = round((move_pts / max(1.0, ref_base)) * 100.0, 2)
     n_from_open = round(((n_eval_close - n_open) / max(1.0, n_open)) * 100.0, 2)
@@ -998,6 +1017,23 @@ def evaluate_5pillar_stock_engine(
         p2_score = round(min(25.0, p2_base + min(7.0, max(0.0, dir_bvc) * 7.0)), 2)
         p3_score = round(min(25.0, 18.5 + _vw_pts + min(3.0, max(0.0, rel_alpha_pct if direction == 'CALL' else -rel_alpha_pct) * 2.0)), 2)
 
+        # GATE 5 (pre-G4 fast fail to save Akamai budget): Exhaustion (>2.0%) + adverse rejection wick guard
+        eval_open_g5 = float(eval_bar['open'])
+        eval_high = float(eval_bar['high'])
+        eval_low = float(eval_bar['low'])
+        _bar_rng_g5 = max(0.01, eval_high - eval_low)
+        if (_bar_rng_g5 / max(1.0, eval_close)) > 0.0200:
+            _reject(sym_clean, 'BAR_RANGE_OVER_2PCT')
+            continue
+        _close_pos_g5 = (eval_close - eval_low) / _bar_rng_g5
+        if direction == 'CALL' and (_close_pos_g5 <= 0.15 and eval_close < eval_open_g5):
+            _reject(sym_clean, 'REJECTION_WICK_CALL')
+            continue
+        if direction == 'PUT' and (_close_pos_g5 >= 0.85 and eval_close > eval_open_g5):
+            _reject(sym_clean, 'REJECTION_WICK_PUT')
+            continue
+        p5_score = 5.0 if coil_span_pct <= 1.25 else 4.0
+
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
         # ---------------------------------------------------------------------
@@ -1050,23 +1086,6 @@ def evaluate_5pillar_stock_engine(
             continue
 
         p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt['oi_score']) if opt.get('oi_score') is not None else 10.0)
-
-        # GATE 5: Exhaustion (>2.0%) + adverse rejection wick guard (blocks shooting-star red CALL / hammer green PUT)
-        eval_open_g5 = float(eval_bar['open'])
-        eval_high = float(eval_bar['high'])
-        eval_low = float(eval_bar['low'])
-        _bar_rng_g5 = max(0.01, eval_high - eval_low)
-        if (_bar_rng_g5 / max(1.0, eval_close)) > 0.0200:
-            _reject(sym_clean, 'BAR_RANGE_OVER_2PCT')
-            continue
-        _close_pos_g5 = (eval_close - eval_low) / _bar_rng_g5
-        if direction == 'CALL' and (_close_pos_g5 <= 0.15 and eval_close < eval_open_g5):
-            _reject(sym_clean, 'REJECTION_WICK_CALL')
-            continue
-        if direction == 'PUT' and (_close_pos_g5 >= 0.85 and eval_close > eval_open_g5):
-            _reject(sym_clean, 'REJECTION_WICK_PUT')
-            continue
-        p5_score = 5.0 if coil_span_pct <= 1.25 else 4.0
 
         # Score is strictly for RANKING among candidates passing Gates 1-5 (removed hidden total_score >= 68.0 second veto!)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
@@ -1346,6 +1365,23 @@ def evaluate_5pillar_index_engine(
         p2_score = round(max(0.0, min(25.0, 12.5 + 12.5 * dir_bvc_i)), 2)
         p3_score = round(min(25.0, 15.0 + _vw_i_pts), 2)
 
+        # GATE 5 (pre-G4 fast fail to save Akamai budget): R-normalized exhaustion + adverse rejection-wick guard
+        eval_open_i = float(eval_bar['open'])
+        eval_high = float(eval_bar['high'])
+        eval_low = float(eval_bar['low'])
+        _i_rng = max(0.5, eval_high - eval_low)
+        if (_i_rng / max(1.0, eval_close)) > (1.40 * idx_1r_pct):
+            _reject(sym_clean, 'BAR_RANGE_EXHAUSTION')
+            continue
+        _i_cpos = (eval_close - eval_low) / _i_rng
+        if direction == 'CALL' and (_i_cpos <= 0.15 and eval_close < eval_open_i):
+            _reject(sym_clean, 'REJECTION_WICK_CALL')
+            continue
+        if direction == 'PUT' and (_i_cpos >= 0.85 and eval_close > eval_open_i):
+            _reject(sym_clean, 'REJECTION_WICK_PUT')
+            continue
+        p5_score = 5.0 if coil_span_pct <= 0.20 else 4.0
+
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
         # ---------------------------------------------------------------------
@@ -1387,23 +1423,6 @@ def evaluate_5pillar_index_engine(
 
         # Live-only fetch_index_futures_flow veto removed (saves 20s Akamai budget & aligns live/backtest parity)
         p4_score = _compute_graduated_p4_score(float(opt.get('oi_score', 10.0)))
-
-        # GATE 5: R-normalized exhaustion (1.40R -> 0.35% NIFTY / 0.42% BANKNIFTY) + adverse rejection-wick guard
-        eval_open_i = float(eval_bar['open'])
-        eval_high = float(eval_bar['high'])
-        eval_low = float(eval_bar['low'])
-        _i_rng = max(0.5, eval_high - eval_low)
-        if (_i_rng / max(1.0, eval_close)) > (1.40 * idx_1r_pct):
-            _reject(sym_clean, 'BAR_RANGE_EXHAUSTION')
-            continue
-        _i_cpos = (eval_close - eval_low) / _i_rng
-        if direction == 'CALL' and (_i_cpos <= 0.15 and eval_close < eval_open_i):
-            _reject(sym_clean, 'REJECTION_WICK_CALL')
-            continue
-        if direction == 'PUT' and (_i_cpos >= 0.85 and eval_close > eval_open_i):
-            _reject(sym_clean, 'REJECTION_WICK_PUT')
-            continue
-        p5_score = 5.0 if coil_span_pct <= 0.20 else 4.0
 
         # Score is strictly for RANKING (removed hidden INSTITUTIONAL_INDEX_THRESHOLD >= 68.0 disguised CLV veto!)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
@@ -1828,8 +1847,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     # Evict split-poisoned symbol from Top-5 lock immediately so healthy runners aren't starved
                     _chk_oc_rej = ''
                     try:
-                        _last_oi = getattr(self.data_feed, '_oc_cache', {})
-                        _rec_u = float((_last_oi[sig_p1['symbol']].get('records') or {}).get('underlyingValue', 0.0) or 0.0) if sig_p1['symbol'] in _last_oi else 0.0
+                        _last_oi = getattr(self.data_feed, '_oc_cache', {}) or {}
+                        _oc_entry = _last_oi.get(sig_p1['symbol']) or {}
+                        _rec_u = float((_oc_entry.get('records') or {}).get('underlyingValue', 0.0) or 0.0) if isinstance(_oc_entry, dict) else 0.0
                         _sp_p1 = float(sig_p1.get('spot_price', 0.0) or 0.0)
                         if _rec_u <= 0.0 and bool(df_s.attrs.get('is_split_glitch', False)):
                             _chk_oc_rej = 'SPLIT_OR_STRIKE_MISMATCH'
@@ -2149,7 +2169,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             rng = np.maximum(1e-6, hi - lo)
             clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
             wts = np.maximum(0.0, df_e['volume'].astype(float).values) if (not is_idx and 'volume' in df_e.columns) else rng
-            if 'bvc_est_delta' not in df_e.columns or df_e['bvc_est_delta'].isna().all():
+            if 'bvc_est_delta' not in df_e.columns or df_e['bvc_est_delta'].isna().any():
                 df_e['bvc_est_delta'] = clv * wts
             df_e['cvd'] = df_e.groupby(df_e.index.date)['bvc_est_delta'].cumsum()
 
@@ -2275,6 +2295,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_BHAV_LTP'}
                 if (not is_index) and bhav_ltp < 6.0:
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_6'}
+                if is_index and ((('BANK' in sym_c) and (bhav_ltp < 140.0)) or (('BANK' not in sym_c) and (bhav_ltp < 42.0))):
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_LOW_DTE_INDEX_OPTION'}
                 entry_p = round(bhav_ltp, 2)
                 if is_index:
                     idx_sl_pct = 0.0030 if 'BANK' in sym_c else 0.0025
@@ -2285,23 +2307,26 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     raw_opt_sl = 0.50 * (spot_sl_pct * spot_price)
                     sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
                 sl_val = round(max(0.5, entry_p - sl_pts), 2)
-                risk_rs = round(max(0.01, entry_p - sl_val), 2)
+                risk_rs = round(max(1.0, entry_p - sl_val), 2)
                 t1_pts = round(2.0 * risk_rs, 2)
                 t2_pts = round(4.0 * risk_rs, 2)
                 _bt_atm = oi_res.get('atm_strike')
-                _bt_stk = int(_bt_atm) if (_bt_atm is not None and float(_bt_atm) > 0.0) else int(spot_price)
+                _bt_stk = float(_bt_atm) if (_bt_atm is not None and float(_bt_atm) > 0.0) else float(spot_price)
+                _bt_stk_s = f"{int(_bt_stk)}" if _bt_stk == int(_bt_stk) else f"{_bt_stk:.1f}"
                 return {
                     'is_live_chain_verified': True,
                     'is_liquid': True,
                     'oi_score': float(oi_res.get('score', 12.0)),
                     'entry_price': entry_p,
                     'entry_premium': entry_p,
+                    'live_spot': round(float(spot_price), 2),
+                    'quantity': int(lot_map.get(sym_c) or get_symbol_lot_size(sym_c)),
                     'sl_price': sl_val,
                     'stop_loss': sl_val,
                     'target_1': round(entry_p + t1_pts, 2),
                     'target_2': round(entry_p + t2_pts, 2),
-                    'contract': f"{sym_c} {_bt_stk} {'CE' if direction == 'CALL' else 'PE'}",
-                    'contract_name': f"{sym_c} {_bt_stk} {'CE' if direction == 'CALL' else 'PE'}",
+                    'contract': f"{sym_c} {_bt_stk_s} {'CE' if direction == 'CALL' else 'PE'}",
+                    'contract_name': f"{sym_c} {_bt_stk_s} {'CE' if direction == 'CALL' else 'PE'}",
                     'atm_strike': _bt_stk,
                     'atm_info': oi_res.get('atm_info', {})
                 }
@@ -2329,8 +2354,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 hv_s = np.maximum(1.0, sdf_d['hist_slot_vol'].astype(float))
                 rv_m = np.where(sdf_d['hist_slot_vol'].astype(float) > 0.0, sdf_d['volume'].astype(float) / hv_s, 1.0)
                 rv_boost = 1.0 + np.minimum(2.0, np.maximum(0.0, rv_m - 1.0) * 0.35)
+                _liq_m = (sdf_d.index.hour * 60 + sdf_d.index.minute)
+                _liq_fl_s = np.where(_liq_m < 585, 5.0, 6.0)
                 raw_score = pd.Series(
-                    np.where(roll15 >= 6.0, np.log1p(roll15) * rv_boost, roll15 / 10.0),
+                    np.where(roll15 >= _liq_fl_s, np.log1p(roll15) * rv_boost, roll15 / 10.0),
                     index=sdf_d.index
                 )
                 # Shift by 1 bar so score at curr_t uses strictly closed bars (< curr_t, zero lookahead!)
@@ -2367,7 +2394,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                                 cvd_flipped = (cvd_now['cvd_slope3'] < 0.0 and cvd_now['eval_bvc'] < 0.0)
                             else:
                                 cvd_flipped = (cvd_now['cvd_slope3'] > 0.0 and cvd_now['eval_bvc'] > 0.0)
-                        if 'vwap' in b_row and float(b_row['vwap']) > 0:
+                        if 'vwap' in b_row and pd.notna(b_row['vwap']) and np.isfinite(float(b_row['vwap'])) and float(b_row['vwap']) > 0:
                             b_vwap = float(b_row['vwap'])
                             b_cl = float(b_row['close'])
                             holding_vwap = (b_cl >= b_vwap * 0.999) if tr.direction == 'CALL' else (b_cl <= b_vwap * 1.001)
@@ -2520,7 +2547,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         print(f"=======================================================")
         if not df_res.empty:
             win_cnt = int((df_res['Net_PnL'] > 0).sum())
-            be_cnt = int(df_res['Exit_Reason'].str.contains('BREAKEVEN|SHIELD', na=False).sum())
+            be_cnt = int(df_res['Exit_Reason'].str.contains('BREAKEVEN|SHIELD|T1_PROFIT_LOCKED', na=False).sum())
             tot_pnl = float(df_res['Net_PnL'].sum())
             win_rate = (win_cnt / len(df_res)) * 100.0
             print(f"Win Rate: {win_rate:.1f}% ({win_cnt}/{len(df_res)}) | BE Protected: {be_cnt} | Net PnL: Rs {tot_pnl:+,.2f}")

@@ -442,11 +442,18 @@ def compute_true_vap_70(tp_arr: np.ndarray, vol_arr: np.ndarray, base_price: Opt
     """Computes genuine 70% Histogram Volume-at-Price (POC, VAH, VAL) without Gaussian std_dev distortion."""
     if len(tp_arr) == 0:
         return 0.0, 0.0, 0.0
-    anchor = float(base_price) if (base_price is not None and base_price > 0.0) else float(tp_arr[0])
+    tp_f = np.asarray(tp_arr, dtype=float)
+    vol_f = np.nan_to_num(np.asarray(vol_arr, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    finite_mask = np.isfinite(tp_f) & (tp_f > 0.0)
+    if not finite_mask.any():
+        return 0.0, 0.0, 0.0
+    tp_f = tp_f[finite_mask]
+    vol_f = vol_f[finite_mask]
+    anchor = float(base_price) if (base_price is not None and np.isfinite(float(base_price)) and float(base_price) > 0.0) else float(tp_f[0])
     bin_sz = max(0.05, round(max(1.0, anchor) * 0.001, 2))
-    bins = np.round(tp_arr / bin_sz) * bin_sz
+    bins = np.round(tp_f / bin_sz) * bin_sz
     u_bins, inv = np.unique(bins, return_inverse=True)
-    safe_vols = np.maximum(1.0, np.nan_to_num(np.asarray(vol_arr, dtype=float), nan=0.0, posinf=0.0, neginf=0.0))
+    safe_vols = np.maximum(1.0, vol_f)
     bvol = np.bincount(inv, weights=safe_vols)
     poc_idx = int(np.argmax(bvol))
     poc = float(u_bins[poc_idx])
@@ -546,6 +553,7 @@ def detect_latest_corp_action_date(df: pd.DataFrame, gap_thresh: float = 0.18) -
     by scanning explicit `stock splits` > 0 AND consecutive session open-vs-prior-close jumps >= gap_thresh."""
     if df is None or df.empty or (not hasattr(df.index, 'date')):
         return None
+    df = df.sort_index()
     corp_dates: List[datetime.date] = []
     cols_lower = {c.lower(): c for c in df.columns}
     if 'stock splits' in cols_lower:
@@ -573,16 +581,27 @@ def detect_latest_corp_action_date(df: pd.DataFrame, gap_thresh: float = 0.18) -
 
 
 def calculate_wilder_atr(df: pd.DataFrame, period: int = 14) -> float:
-    """Computes true Wilder's 14-day ATR from daily OHLC bars."""
+    """Computes true Wilder's 14-day ATR (SMA-seeded on first `period` TRs). Returns 0.0 if insufficient/invalid."""
     if df is None or len(df) < 2:
-        return 15.0
-    h = df['high']
-    l = df['low']
-    c_prev = df['close'].shift(1)
-    tr = pd.concat([h - l, (h - c_prev).abs(), (l - c_prev).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1.0 / period, adjust=False).mean()
-    val = float(atr.iloc[-1])
-    return val if not np.isnan(val) and val > 0 else 15.0
+        return 0.0
+    h = pd.to_numeric(df['high'], errors='coerce')
+    l = pd.to_numeric(df['low'], errors='coerce')
+    c_prev = pd.to_numeric(df['close'], errors='coerce').shift(1)
+    tr = pd.concat([h - l, (h - c_prev).abs(), (l - c_prev).abs()], axis=1).max(axis=1).dropna()
+    if tr.empty:
+        return 0.0
+    tr_vals = tr.to_numpy(dtype=float)
+    tr_vals = tr_vals[np.isfinite(tr_vals) & (tr_vals >= 0.0)]
+    if len(tr_vals) == 0:
+        return 0.0
+    if len(tr_vals) <= period:
+        val = float(np.mean(tr_vals))
+    else:
+        atr = float(np.mean(tr_vals[:period]))
+        for x in tr_vals[period:]:
+            atr = ((atr * (period - 1)) + float(x)) / float(period)
+        val = atr
+    return val if (np.isfinite(val) and val > 0.0) else 0.0
 
 _BULK_CACHE = None
 _BULK_CACHE_TIME = 0.0
@@ -612,9 +631,10 @@ def _resolve_yf_ticker_static(sym_clean: str) -> str:
 def fetch_batch_stock_turnover(all_raw_symbols: List[str]) -> Dict[str, float]:
     """Safely computes live daily cash turnover (Close * Volume) across F&O stocks in one batch call."""
     yf_to_sym = {}
+    _EXCLUDED_IDX = {'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50'}
     for s in all_raw_symbols:
         su = str(s).strip().upper().replace('.NS', '')
-        if not su or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
+        if not su or su in _EXCLUDED_IDX or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
             continue
         yf_to_sym[f"{su}.NS"] = su
     if not yf_to_sym:
@@ -654,7 +674,7 @@ def _extract_ticker_df(raw_df: pd.DataFrame, yf_ticker: str, single_ticker: bool
             elif 'Close' in lvl0:
                 sub = pd.DataFrame({
                     c: raw_df[c][yf_ticker]
-                    for c in ['Open', 'High', 'Low', 'Close', 'Volume']
+                    for c in ['Open', 'High', 'Low', 'Close', 'Volume', 'Stock Splits']
                     if c in raw_df.columns and yf_ticker in raw_df[c].columns
                 })
             else:
@@ -665,7 +685,10 @@ def _extract_ticker_df(raw_df: pd.DataFrame, yf_ticker: str, single_ticker: bool
             return None
         if sub is None or sub.empty or 'Close' not in sub.columns:
             return None
-        sub = sub.dropna(subset=['Open', 'High', 'Low', 'Close']).copy()
+        _req_ohlc = [c for c in ['Open', 'High', 'Low', 'Close'] if c in sub.columns]
+        if len(_req_ohlc) < 4:
+            return None
+        sub = sub.dropna(subset=_req_ohlc).copy()
         return sub if not sub.empty else None
     except Exception:
         return None
@@ -713,9 +736,10 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
     Returns (turnover_15m_map, intraday_pct_map, intraday_range_map, intraday_rvol_map).
     """
     yf_to_sym = {}
+    _EXCLUDED_IDX = {'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50'}
     for s in all_raw_symbols:
         su = str(s).strip().upper().replace('.NS', '')
-        if not su or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
+        if not su or su in _EXCLUDED_IDX or su.startswith('^') or su.startswith('NIFTY') or su.endswith('FPI'):
             continue
         yf_to_sym[f"{su}.NS"] = su
     if not yf_to_sym:
@@ -731,6 +755,7 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
             bulk_snap = dict(_BULK_CACHE) if _BULK_CACHE else {}
         batch_map = _batch_yf_download(list(yf_to_sym.keys()), period='1d', interval='1m', chunk_size=55)
         _ist_today_s = str(ist_today)
+        seen_1m_syms = set()
         for yf_t, clean_sym in yf_to_sym.items():
             try:
                 sub = batch_map.get(yf_t)
@@ -746,18 +771,21 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
                     # Pre-market/holiday guard: ignore stale prior-day session returned by period='1d'
                     if sub.empty or sub.index[-1].date() != ist_today:
                         continue
+                    sub = sub[sub.index.date == ist_today]
                 if sub.index.has_duplicates:
                     sub = sub[~sub.index.duplicated(keep='last')]
+                sub = sub.sort_index()
                 c_s = sub['Close'].dropna()
                 v_s = sub['Volume'].reindex(c_s.index).fillna(0.0)
                 if len(c_s) < 3:
                     continue
+                seen_1m_syms.add(clean_sym)
                 # Wall-clock 15m window (not raw tail(15) rows which overstate on gapped 1m series!)
                 _cut_15m = c_s.index[-1] - pd.Timedelta(minutes=14)
                 _w15_c = c_s[c_s.index >= _cut_15m]
                 _w15_v = v_s.reindex(_w15_c.index).fillna(0.0)
                 t15_val = float((_w15_c * _w15_v).sum())
-                if not np.isnan(t15_val) and t15_val > 0.0:
+                if np.isfinite(t15_val) and t15_val > 0.0:
                     t15_map[clean_sym] = t15_val
                 o_s = sub['Open'].reindex(c_s.index).dropna() if 'Open' in sub.columns else c_s
                 op0 = float(o_s.iloc[0]) if not o_s.empty else float(c_s.iloc[0])
@@ -799,7 +827,7 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
             _ist_today_str = str(ist_today)
             _turn_frac = min(1.0, 15.0 / float(max(15, _ist_cur_m - 555)))
             for clean_sym in yf_to_sym.values():
-                if clean_sym not in t15_map:
+                if clean_sym not in t15_map and clean_sym not in seen_1m_syms:
                     b_q = bulk_snap.get(clean_sym, {})
                     if str(b_q.get('quote_date') or '') != _ist_today_str:
                         continue
@@ -843,9 +871,16 @@ def _populate_bulk_quotes_from_yf(result_map: Dict[str, Dict[str, Any]]) -> None
             sub = sub.loc[sub['Close'].notna()]
             if sub.empty:
                 continue
+            if sub.index.has_duplicates:
+                sub = sub[~sub.index.duplicated(keep='last')]
+            sub = sub.sort_index()
             s_cl = sub['Close']
             last_p = float(s_cl.iloc[-1])
+            if not np.isfinite(last_p) or last_p <= 0.0:
+                continue
             prev_c = float(s_cl.iloc[-2]) if len(s_cl) >= 2 else last_p
+            if not np.isfinite(prev_c) or prev_c <= 0.0:
+                prev_c = last_p
             if len(s_cl) < 2 and s == 'MIDCPNIFTY':
                 try:
                     df_mid_15 = yf.Ticker(yf_t).history(period='5d', interval='15m', auto_adjust=False)
@@ -907,7 +942,7 @@ def fetch_bulk_nse_snapshot(force_refresh: bool = False) -> Dict[str, Dict[str, 
 
         result_map = {}
 
-        _idx_default_lots = {'NIFTY': 65, 'BANKNIFTY': 30, 'FINNIFTY': 60, 'MIDCPNIFTY': 120}
+        _idx_default_lots = {'NIFTY': 65, 'BANKNIFTY': 30, 'FINNIFTY': 60, 'MIDCPNIFTY': 120, 'NIFTYNXT50': 25}
         # 1. Load official lot_size & step_size from local F&O universe cache
         fb_cache_p = os.path.join(SYSTEM_ROOT, "modules", "fno_universe_cache.json")
         if os.path.exists(fb_cache_p):
@@ -955,10 +990,10 @@ def fetch_bulk_nse_snapshot(force_refresh: bool = False) -> Dict[str, Dict[str, 
                     target_key = idx_alias_map.get(idx_name)
                     if target_key and target_key in result_map:
                         last_p = clean_num(row.get('last', 0.0))
-                        open_p = clean_num(row.get('open', last_p))
-                        high_p = clean_num(row.get('high', last_p))
-                        low_p = clean_num(row.get('low', last_p))
-                        prev_c = clean_num(row.get('previousClose', last_p))
+                        open_p = clean_num(row.get('open', last_p), default=last_p)
+                        high_p = clean_num(row.get('high', last_p), default=last_p)
+                        low_p = clean_num(row.get('low', last_p), default=last_p)
+                        prev_c = clean_num(row.get('previousClose', last_p), default=last_p)
                         pct_chg = clean_num(row.get('percentChange', 0.0))
                         if last_p > 0.0:
                             result_map[target_key].update({
@@ -1049,7 +1084,7 @@ class LiveMarketDataFeed:
         yf_sym = self._resolve_yf_symbol(sym_clean)
         try:
             t = yf.Ticker(yf_sym)
-            df_d = t.history(period='1mo', interval='1d', auto_adjust=True)
+            df_d = t.history(period='3mo', interval='1d', auto_adjust=True)
             if df_d is None or len(df_d) < 5:
                 # Some index tickers (e.g. NIFTY_MID_SELECT.NS) return incomplete daily bars on yfinance; aggregate completed 15m sessions cleanly.
                 df_15m = t.history(period='1mo', interval='15m', auto_adjust=True)
@@ -1063,7 +1098,7 @@ class LiveMarketDataFeed:
                 df_d.columns = [c.lower() for c in df_d.columns]
                 last_d_date = str(df_d.index[-1].date()) if hasattr(df_d.index, 'date') else ''
                 # Exclude partial today bar if prior completed sessions exist (matches backtest)
-                completed_df = df_d.iloc[:-1] if (last_d_date == today_str and len(df_d) >= 15) else df_d
+                completed_df = df_d.iloc[:-1] if (last_d_date == today_str and len(df_d) >= 2) else df_d
                 atr_val = calculate_wilder_atr(completed_df, period=14)
                 if atr_val > 0.0:
                     self._live_atr_cache[sym_clean] = round(atr_val, 2)
@@ -1101,8 +1136,10 @@ class LiveMarketDataFeed:
                 pct = round(((c - prev_c) / prev_c) * 100.0, 2) if (np.isfinite(prev_c) and prev_c > 0.0) else 0.0
                 vol_sum = float(df['volume'].sum()) if 'volume' in df.columns else 0.0
                 merged = dict(bulk_entry) if bulk_entry else {}
-                _is_idx_q = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']
-                _t_cr = round(float(df['const_turnover'].sum()) / 1e7, 2) if (_is_idx_q and 'const_turnover' in df.columns and float(df['const_turnover'].sum()) > 0.0) else (round((c * vol_sum) / 1e7, 2) if (vol_sum > 0.0 and not _is_idx_q) else float(merged.get('turnover_cr', 0.0) or 0.0))
+                _is_idx_q = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']
+                _bar_turn = float((df['close'].astype(float) * df['volume'].astype(float)).sum()) if ('volume' in df.columns and vol_sum > 0.0 and not _is_idx_q) else 0.0
+                _t_cr = round(float(df['const_turnover'].sum()) / 1e7, 2) if (_is_idx_q and 'const_turnover' in df.columns and float(df['const_turnover'].sum()) > 0.0) else (round(_bar_turn / 1e7, 2) if _bar_turn > 0.0 else float(merged.get('turnover_cr', 0.0) or 0.0))
+                _q_ts_src = self._intraday_ts.get(sym_clean, time.time())
                 merged.update({
                     'symbol': sym_clean,
                     'live_spot': c,
@@ -1116,9 +1153,9 @@ class LiveMarketDataFeed:
                     'turnover': round(_t_cr * 1e7, 2),
                     'turnover_cr': _t_cr,
                     'quote_date': str(df.index[-1].date()) if hasattr(df.index, 'date') else _ist_today_str_q,
-                    'quote_ts': time.time(),
+                    'quote_ts': _q_ts_src,
                     'quote_source': 'yf_1m_live',
-                    'is_stale_quote': False,
+                    'is_stale_quote': bool(df.attrs.get('is_stale_lag', False)),
                     'is_index': _is_idx_q
                 })
                 return merged
@@ -1151,6 +1188,7 @@ class LiveMarketDataFeed:
                     sub.index = sub.index.tz_localize('Asia/Kolkata')
                 if sub.index.has_duplicates:
                     sub = sub[~sub.index.duplicated(keep='last')]
+                sub = sub.sort_index()
                 try:
                     sub = sub.between_time('09:15', '15:29')
                 except Exception:
@@ -1172,8 +1210,11 @@ class LiveMarketDataFeed:
                 continue
         if not parts:
             return None
+        # Coverage counts ONLY constituents reporting bars on the latest session date (no stale prior-day dilution!)
+        _max_part_dt = max(p.index.max().date() for p in parts if not p.empty)
+        _fresh_parts = [p for p in parts if (not p.empty and p.index.max().date() == _max_part_dt)]
         agg_df = pd.concat(parts).groupby(level=0).sum().sort_index()
-        agg_df.attrs['coverage_pct'] = len(parts) / float(max(1, len(constituents)))
+        agg_df.attrs['coverage_pct'] = len(_fresh_parts) / float(max(1, len(constituents)))
         return agg_df
 
     def _build_3m_bars_from_1m(self, sym_clean: str, df_1m_raw: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -1205,6 +1246,8 @@ class LiveMarketDataFeed:
             if df_1m.empty:
                 return None
 
+            if 'volume' not in df_1m.columns:
+                df_1m['volume'] = 0.0
             flow_1m, clv_1m, rng_1m = compute_flow_ratio_1m(df_1m, is_spot_index=is_spot_index)
             df_1m['delta'] = (rng_1m * clv_1m) if is_spot_index else (df_1m['volume'].astype(float).fillna(0.0).to_numpy(dtype=float) * flow_1m)
             has_splits_col = ('stock splits' in df_1m.columns)
@@ -1408,8 +1451,14 @@ class LiveMarketDataFeed:
                         if p_op > 0.0:
                             adr_list.append(((float(p_df['high'].max()) - float(p_df['low'].min())) / p_op) * 100.0)
                 df_today.attrs['adr_pct'] = round(float(np.median(adr_list)), 2) if adr_list else None
-                # Causal Opening 15m RVOL: require >=2 clean prior full sessions (len>=20), intersect >=3 positive OR slots (zero 09:15 cliff!)
-                _rvol_src = df_today.iloc[:-1] if (latest_date == ist_now.date() and ist_m < 570 and len(df_today) >= 2) else df_today
+                # Causal Opening 15m RVOL: drop trailing row ONLY when it is actually the still-forming current 3m bucket!
+                _cur_bucket_now = pd.Timestamp(ist_now.replace(minute=(ist_now.minute // 3) * 3, second=0, microsecond=0))
+                if _cur_bucket_now.tzinfo is None and df_today.index.tz is not None:
+                    _cur_bucket_now = _cur_bucket_now.tz_localize(df_today.index.tz)
+                elif _cur_bucket_now.tzinfo is not None and df_today.index.tz is not None:
+                    _cur_bucket_now = _cur_bucket_now.tz_convert(df_today.index.tz)
+                _last_bar_is_forming = (latest_date == ist_now.date() and ist_m < 570 and df_today.index[-1] >= _cur_bucket_now and len(df_today) >= 2)
+                _rvol_src = df_today.iloc[:-1] if _last_bar_is_forming else df_today
                 _t_mins = _rvol_src.index.hour * 60 + _rvol_src.index.minute
                 _t_or = _rvol_src[(_t_mins >= 555) & (_t_mins < 570)]
                 _t_or_map = _t_or.groupby(_t_or.index.strftime('%H:%M'))['volume'].sum().to_dict()
@@ -1557,6 +1606,10 @@ class LiveMarketDataFeed:
             else:
                 yf_syms = [f"{s}.NS" for s in constituents]
                 batch_c = _batch_yf_download(yf_syms, period='7d', interval='1m', chunk_size=15)
+                missing_c = [t for t in yf_syms if t not in (batch_c or {})]
+                if missing_c:
+                    batch_c = dict(batch_c or {})
+                    batch_c.update(_batch_yf_download(missing_c, period='5d', interval='1m', chunk_size=15))
                 if not batch_c:
                     return None, None, None
                 df_agg = self._aggregate_constituent_flow(constituents, batch_c)
@@ -1647,14 +1700,14 @@ class LiveMarketDataFeed:
         """
         now = time.time()
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
-        hint_up = str(target_expiry_hint).strip().upper() if target_expiry_hint else ""
+        hint_up = _expiry_key(target_expiry_hint) if target_expiry_hint else ""
         cache_key = f"{sym_clean}::{hint_up}" if hint_up else sym_clean
         if (now - self._last_oc_fetch.get(cache_key, 0.0) < 60.0) and (cache_key in self._oc_cache):
             return self._oc_cache[cache_key]
         if (now - self._last_oc_fail.get(cache_key, 0.0) < 15.0):
             return None
 
-        is_idx = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']
+        is_idx = sym_clean in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']
         type_str = "Indices" if is_idx else "Equity"
         today_str = get_ist_time().strftime('%Y-%m-%d')
 
@@ -1735,16 +1788,17 @@ class LiveMarketDataFeed:
             chain_resp = _safe_nse_fetch(data_url, origin_url=NSE_OC_PAGE_URL)
 
             if chain_resp:
-                raw_data = chain_resp.get('data') or chain_resp.get('records', {}).get('data', [])
+                _cr_rec = chain_resp.get('records') or {}
+                raw_data = chain_resp.get('data') or _cr_rec.get('data') or []
                 if raw_data:
                     package = {
                         'records': {
                             'expiryDates': expiry_dates,
                             'selected_expiry': active_expiry,
-                            'underlyingValue': clean_num(chain_resp.get('underlyingValue') or chain_resp.get('records', {}).get('underlyingValue', 0.0)),
+                            'underlyingValue': clean_num(chain_resp.get('underlyingValue') or _cr_rec.get('underlyingValue', 0.0)),
                             'data': raw_data,
-                            'strikePrices': chain_resp.get('strikePrices') or chain_resp.get('records', {}).get('strikePrices', []),
-                            'timestamp': chain_resp.get('timestamp') or chain_resp.get('records', {}).get('timestamp', '')
+                            'strikePrices': chain_resp.get('strikePrices') or _cr_rec.get('strikePrices', []),
+                            'timestamp': chain_resp.get('timestamp') or _cr_rec.get('timestamp', '')
                         }
                     }
                     _ts_ok = time.time()
@@ -1892,7 +1946,7 @@ class LiveMarketDataFeed:
                         'ce_vol': _ce_vol_cur,
                         'ce_recent_vol_diff': round(_ce_vdiff, 2),
                         'ce_ltp': clean_num(ce.get('lastPrice', 0.0)),
-                        'ce_bid': clean_num(ce.get('buyPrice1') or ce.get('bidprice') or 0.0),
+                        'ce_bid': clean_num(ce.get('buyPrice1') or ce.get('bidprice') or ce.get('bidPrice') or 0.0),
                         'ce_ask': clean_num(ce.get('sellPrice1') or ce.get('askPrice') or 0.0),
                         'ce_bid_qty': clean_num(ce.get('buyQuantity1') or ce.get('bidQty') or 0.0),
                         'ce_ask_qty': clean_num(ce.get('sellQuantity1') or ce.get('askQty') or 0.0),
@@ -2059,8 +2113,8 @@ class LiveMarketDataFeed:
             is_stock_buying_squeeze_call = is_stock_buy_surge or (
                 (not is_index)
                 and (
-                    (atm_ce_vol_chk >= _squeeze_vol_mult * max(_min_prev_oi, atm_ce_oi_chk))
-                    or (tot_upper_ce_vol >= _trend_vol_mult * max(_min_prev_oi, tot_upper_ce_oi_chk) and tot_upper_ce_vol >= 250.0)
+                    (_atm_prev_ok and atm_ce_vol_chk >= _squeeze_vol_mult * atm_ce_prev_raw and atm_ce_vol_chk >= 150.0)
+                    or (_upp_prev_ok and tot_upper_ce_vol >= _trend_vol_mult * upper_ce_prev_raw and tot_upper_ce_vol >= 250.0)
                 )
                 and (
                     (eff_lower_pe_sup > max(50.0, net_ce_chg_chk))
@@ -2417,7 +2471,7 @@ class LiveMarketDataFeed:
         mid_p = max(0.5, 0.5 * (bid + ask))
         spread_abs = round(ask - bid, 2)
         spread_pct = round((spread_abs / mid_p) * 100.0, 2)
-        max_abs_cap = 12.0 if is_index else 15.0
+        max_abs_cap = 20.0 if is_index else 15.0
         max_spread_pct = 0.025 if is_index else 0.045
         max_allowed_spread = round(min(max_abs_cap, max_spread_pct * mid_p), 2)
         if spread_abs > max_allowed_spread:
@@ -2448,7 +2502,7 @@ class LiveMarketDataFeed:
 
         exp_str = str(oi_res.get('expiry_date', ''))
         try:
-            exp_dt = datetime.datetime.strptime(exp_str, '%d-%b-%Y')
+            exp_dt = datetime.datetime.strptime(_expiry_key(exp_str), '%d-%b-%Y')
             exp_tag = exp_dt.strftime('%d%b').upper()
         except Exception:
             return {
@@ -2474,13 +2528,13 @@ class LiveMarketDataFeed:
             raw_opt_sl = 0.50 * (spot_sl_pct * ref_spot)
             sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
 
-        # Exact Executable 1R Risk Budget — fail-closed if bid-ask spread consumes the stop!
+        # Exact Executable 1R Risk Budget — fail-closed if bid-ask spread consumes the stop or >40% of 1R!
         opt_sl = round(max(0.5, entry_p - sl_pts), 2)
-        if bid > 1.0 and opt_sl >= bid - 0.5:
+        if (bid > 1.0 and opt_sl >= bid - 0.5) or (sl_pts > 0.0 and spread_abs > 0.40 * sl_pts):
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
-                'rejected_reason': f'SL_INSIDE_BID_ASK_SPREAD (SL Rs {opt_sl:.2f} >= Bid Rs {bid:.2f} - 0.50)'
+                'rejected_reason': f'SL_INSIDE_BID_ASK_SPREAD (SL Rs {opt_sl:.2f}, Bid Rs {bid:.2f}, Spread Rs {spread_abs:.2f} vs 1R {sl_pts:.2f})'
             }
         risk_rs = round(max(1.0, entry_p - opt_sl), 2)
         sl_pts = risk_rs
@@ -2490,7 +2544,7 @@ class LiveMarketDataFeed:
         opt_t2 = round(entry_p + t2_pts, 2)
         dte_days = None
         try:
-            dte_days = (datetime.datetime.strptime(exp_str, '%d-%b-%Y').date() - get_ist_time().date()).days
+            dte_days = (exp_dt.date() - get_ist_time().date()).days
         except Exception:
             dte_days = None
 
@@ -2533,28 +2587,46 @@ class LiveMarketDataFeed:
         """
         import re
         sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
-        def _parse_contract_exp_hint(cid_raw: str) -> Optional[str]:
+        def _parse_contract_exp_hint(cid_raw: str) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
             c_up_h = str(cid_raw).upper()
-            m_a = re.search(r'(\d{2})-?(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)', c_up_h)
+            # 1. ISO YYYY-MM-DD first (avoids mis-matching MM-DD as DD-MM!)
+            m_iso = re.search(r'(\d{4})-(\d{2})-(\d{2})', c_up_h)
+            if m_iso:
+                try:
+                    dt_h = datetime.datetime(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+                    return dt_h.strftime('%d-%b'), m_iso.span()
+                except ValueError:
+                    return None, None
+            # 2. DD-MMM[-20YY] or DDMMM[20YY] (only consume 4-digit year 20xx or hyphenated -YY, NEVER strike digits!)
+            m_a = re.search(r'(\d{2})-?(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:-20\d{2}|20\d{2}|-\d{2}\b)?', c_up_h)
             if m_a:
-                return f"{m_a.group(1)}-{m_a.group(2).title()}"
-            m_n = re.search(r'(\d{2})-(\d{2})(?:-\d{2,4})?', c_up_h)
+                return f"{m_a.group(1)}-{m_a.group(2).title()}", m_a.span()
+            # 3. DD-MM[-YYYY]
+            m_n = re.search(r'(\d{2})-(\d{2})(?:-20\d{2}|-\d{2}\b)?', c_up_h)
             if m_n:
                 try:
-                    dt_h = datetime.datetime(2026, int(m_n.group(2)), int(m_n.group(1)))
-                    return dt_h.strftime('%d-%b')
+                    _yr_now = get_ist_time().year
+                    # Leap-safe: try current year, then next leap year if 29-02
+                    try:
+                        dt_h = datetime.datetime(_yr_now, int(m_n.group(2)), int(m_n.group(1)))
+                    except ValueError:
+                        dt_h = datetime.datetime(2028, int(m_n.group(2)), int(m_n.group(1)))
+                    return dt_h.strftime('%d-%b'), m_n.span()
                 except ValueError:
-                    return None
-            return None
+                    return None, None
+            return None, None
 
         target_exp_hint = None
+        _exp_span = None
         if contract_identifier:
-            target_exp_hint = _parse_contract_exp_hint(str(contract_identifier))
+            target_exp_hint, _exp_span = _parse_contract_exp_hint(str(contract_identifier))
             if not target_exp_hint:
                 # Fail-closed: never silently query a default/wrong expiry for an unparsed contract identifier!
                 return None
         oc_data = self.fetch_live_option_chain_data(sym_clean, target_expiry_hint=target_exp_hint)
-        if not oc_data or 'records' not in oc_data or 'data' not in oc_data['records']:
+        _oc_recs = (oc_data.get('records') or {}) if isinstance(oc_data, dict) else {}
+        _oc_rows = _oc_recs.get('data') or []
+        if not _oc_rows:
             return None
 
         target_strike = float(strike) if strike is not None else None
@@ -2562,7 +2634,7 @@ class LiveMarketDataFeed:
 
         if contract_identifier:
             c_str = str(contract_identifier).strip()
-            for item in oc_data['records']['data']:
+            for item in _oc_rows:
                 item_strike = clean_num(item.get('strikePrice', 0.0))
                 for s in ['CE', 'PE']:
                     side_dict = item.get(s)
@@ -2584,11 +2656,13 @@ class LiveMarketDataFeed:
                             'change_oi': int(clean_num(side_dict.get('changeinOpenInterest', 0.0))),
                             'iv': clean_num(side_dict.get('impliedVolatility', 0.0)),
                             'timestamp': time.time(),
-                            'valid': (bid > 0 and ask >= bid and vol > 0)
+                            'valid': (bid > 0 and (ask >= bid or ask == 0) and vol > 0)
                         }
 
-            m_after = re.search(r'(CE|PE)(\d+(?:\.\d+)?)$', c_str, re.IGNORECASE)
-            m_before = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)$', c_str, re.IGNORECASE)
+            # Strip matched expiry substring BEFORE parsing strike (prevents year '2026' being misread as strike!)
+            _c_for_stk = (c_str[:_exp_span[0]] + ' ' + c_str[_exp_span[1]:]).strip() if _exp_span else c_str
+            m_after = re.search(r'(CE|PE)\s*(\d+(?:\.\d+)?)$', _c_for_stk, re.IGNORECASE)
+            m_before = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)$', _c_for_stk, re.IGNORECASE)
             if m_before:
                 target_strike = float(m_before.group(1))
                 target_side = m_before.group(2).upper()
@@ -2596,7 +2670,7 @@ class LiveMarketDataFeed:
                 target_side = m_after.group(1).upper()
                 target_strike = float(m_after.group(2))
             else:
-                m_before_any = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)', c_str, re.IGNORECASE)
+                m_before_any = re.search(r'(\d+(?:\.\d+)?)\s*(CE|PE)', _c_for_stk, re.IGNORECASE)
                 if m_before_any:
                     target_strike = float(m_before_any.group(1))
                     target_side = m_before_any.group(2).upper()
@@ -2608,8 +2682,8 @@ class LiveMarketDataFeed:
 
         # Strict Fail-Closed: NEVER fall back to a different expiry's premium (check row expiryDates & selected_expiry!)
         require_exp = bool(target_exp_pat)
-        _sel_exp_hdr = str((oc_data.get('records') or {}).get('selected_expiry', '') or '')
-        for item in oc_data['records']['data']:
+        _sel_exp_hdr = str(_oc_recs.get('selected_expiry', '') or '')
+        for item in _oc_rows:
             item_strike = clean_num(item.get('strikePrice', 0.0))
             side_dict = item.get(target_side)
             if not side_dict:
@@ -2637,7 +2711,7 @@ class LiveMarketDataFeed:
                     'change_oi': int(clean_num(side_dict.get('changeinOpenInterest', 0.0))),
                     'iv': clean_num(side_dict.get('impliedVolatility', 0.0)),
                     'timestamp': time.time(),
-                    'valid': (bid > 0 and ask >= bid and vol > 0)
+                    'valid': (bid > 0 and (ask >= bid or ask == 0) and vol > 0)
                 }
 
         return None
