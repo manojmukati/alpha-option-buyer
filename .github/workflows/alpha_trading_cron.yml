@@ -3,12 +3,12 @@ name: Alpha Option Buyer - Cloud Cron Automation
 on:
   schedule:
     # =========================================================================
-    # SLAB 1 (MORNING): Pre-Warm at 09:27 AM IST (03:57 UTC), Active 09:30-10:45 AM IST
-    # Runs every 5 mins fallback: 09:27, 09:30..10:45 AM IST (Mon-Fri)
+    # SLAB 1 (MORNING): Pre-Warm at 09:27 AM IST (03:57 UTC), Active 09:30-11:15 AM IST
+    # Runs every 5 mins fallback: 09:27, 09:30..11:15 AM IST (Mon-Fri)
     # =========================================================================
     - cron: '57 3 * * 1-5'
     - cron: '0,5,10,15,20,25,30,35,40,45,50,55 4 * * 1-5'
-    - cron: '0,5,10,15 5 * * 1-5'
+    - cron: '0,5,10,15,20,25,30,35,40,45 5 * * 1-5'
 
     # =========================================================================
     # SLAB 2 (AFTERNOON): Pre-Warm at 01:12 PM IST (07:42 UTC), Active 01:15-02:15 PM IST
@@ -40,13 +40,14 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   run-alpha-trading:
     runs-on: ubuntu-latest
     timeout-minutes: 125
     concurrency:
-      group: v1-alpha-slab
+      group: "${{ (github.event.schedule == '5 10 * * 1-5' || github.event.inputs.action == 'send_journal') && 'v1-eod-journal' || 'v1-alpha-slab' }}"
       cancel-in-progress: false
 
     steps:
@@ -63,7 +64,7 @@ jobs:
       - name: Install Dependencies
         run: |
           pip install --upgrade pip
-          pip install requests openpyxl pandas rich reportlab numpy nselib yfinance
+          pip install requests curl_cffi pyarrow openpyxl pandas rich reportlab numpy nselib yfinance
 
       - name: Execute Autonomous Screener
         if: "${{ (github.event_name == 'schedule' && github.event.schedule != '5 10 * * 1-5') || github.event.inputs.action == 'screener' || github.event.inputs.action == 'force_screener' || github.event_name == 'repository_dispatch' }}"
@@ -98,14 +99,26 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add alpha_profile_oi_system/*.xlsx alpha_profile_oi_system/*.csv alpha_profile_oi_system/config/dispatched_signals_today.json alpha_profile_oi_system/config/daily_rvol_lock.json || true
+          for f in alpha_profile_oi_system/*.xlsx alpha_profile_oi_system/*.csv alpha_profile_oi_system/config/dispatched_signals_today.json alpha_profile_oi_system/config/daily_rvol_lock.json; do
+            if [ -e "$f" ]; then git add "$f"; fi
+          done
           if git diff --staged --quiet; then
             echo "No changes in Excel journals or cache. Clean exit."
           else
             git commit -m "Auto-update Trading Journals & Dispatched Signals [skip ci]"
+            pushed=0
             for i in 1 2 3; do
-              git pull --rebase --autostash origin main && git push && break || sleep 3
+              if git pull --rebase --autostash origin main; then
+                if git push; then pushed=1; break; fi
+              else
+                git rebase --abort || true
+              fi
+              sleep 3
             done
+            if [ "$pushed" -ne 1 ]; then
+              echo "ERROR: Failed to push updated journals/cache after 3 attempts."
+              exit 1
+            fi
           fi
 
       - name: Execution Summary
