@@ -118,8 +118,11 @@ CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 INSTITUTIONAL_STOCK_THRESHOLD = 75.0
 INSTITUTIONAL_INDEX_THRESHOLD = 68.0
 INSTITUTIONAL_INDEX_MAX_SCORE = 100.0
-ALLOWED_MORNING_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
-ALLOWED_AFTERNOON_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
+# S11_ONLY_NO_IDX (56d IS+OOS BS verified best: WR 54.0%, PF 1.17 vs 1.00 baseline; 1b/-1vp PF 0.77 vs 0.58)
+# Keep I02 & RUNAWAY code intact behind clean 1-line module flags for reversible testing.
+ENABLE_RUNAWAY_LANE = False
+ALLOWED_MORNING_INDEX_SYMBOLS = set()
+ALLOWED_AFTERNOON_INDEX_SYMBOLS = set()
 
 STOCKS_IN_PLAY_TOP_N = 5
 
@@ -957,11 +960,11 @@ def evaluate_5pillar_stock_engine(
     dir_setup_mode = {}
     if s11_call_ok:
         dir_setup_mode['CALL'] = 'ORB15_RECLAIM_S11'
-    elif run_call_ok:
+    elif ENABLE_RUNAWAY_LANE and run_call_ok:
         dir_setup_mode['CALL'] = 'ORB15_RUNAWAY_CONT'
     if s11_put_ok:
         dir_setup_mode['PUT'] = 'ORB15_RECLAIM_S11'
-    elif run_put_ok:
+    elif ENABLE_RUNAWAY_LANE and run_put_ok:
         dir_setup_mode['PUT'] = 'ORB15_RUNAWAY_CONT'
 
     if target_direction:
@@ -1689,9 +1692,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
         ] if allow_stock_runway else []
 
-        # Synchronized Chunked Batch Prefetch (ACTIVE Indices + Constituents + Top-120 Stocks; skip disabled FINNIFTY/MIDCPNIFTY!)
-        active_idx_scan = [ix for ix in INDEX_NAMES if ix in ('NIFTY', 'BANKNIFTY')]
-        prefetch_targets = active_idx_scan + (symbols_to_scan if allow_stock_runway else [])
+        # Synchronized Chunked Batch Prefetch (always prefetch NIFTY for macro regime VWAP; only scan enabled indices!)
+        _enabled_idx_all = ALLOWED_MORNING_INDEX_SYMBOLS | ALLOWED_AFTERNOON_INDEX_SYMBOLS
+        active_idx_scan = [ix for ix in INDEX_NAMES if ix in _enabled_idx_all]
+        prefetch_targets = list(dict.fromkeys(['NIFTY'] + active_idx_scan + (symbols_to_scan if allow_stock_runway else [])))
         self.data_feed.prefetch_intraday_batch(prefetch_targets)
 
         regime = self.get_nifty_market_regime(force_refresh=True)
@@ -2443,7 +2447,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 # Evaluate Indices strictly Data-First (Golden Index Window: 09:45-10:45 / 13:15-13:35)
                 cur_slab_traded = m_slab_traded if is_m_fresh else a_slab_traded
                 if cur_idx_count < MAX_INDEX_PER_SLAB and (cur_idx_count + cur_stk_count) < MAX_SLAB_TRADES and is_in_index_fresh_signal_window(curr_t):
+                    _bt_allowed_idx = ALLOWED_MORNING_INDEX_SYMBOLS if is_m_fresh else ALLOWED_AFTERNOON_INDEX_SYMBOLS
                     for isym in INDEX_NAMES:
+                        if isym not in _bt_allowed_idx:
+                            continue
                         if cur_idx_count >= MAX_INDEX_PER_SLAB or (cur_idx_count + cur_stk_count) >= MAX_SLAB_TRADES:
                             break
                         if isym in cur_slab_traded or isym not in asset_data:
