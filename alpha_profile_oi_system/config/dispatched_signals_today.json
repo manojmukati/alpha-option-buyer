@@ -13,5 +13,7 @@
     "dispatched_2026-12-31_morning_NATIONALUM_contract": "NATIONALUM25JAN290CE",
     "NATIONALUM": 1798690586.054645,
     "NATIONALUM_contract": "NATIONALUM25JAN290CE"
-  }
+  },
+  "eod_journal_dispatched": true,
+  "eod_dispatched_time": "03:35:48 PM IST"
 }
