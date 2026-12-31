@@ -13,7 +13,6 @@ To prevent late-candle exhaustion chasing & lagging option-writer traps, this en
   2. PANIC_GAP_DOWN_NO_PUT_CHASE veto (gap_pct <= -1.50% stk / -1.00% idx blocks PUT chasing).
   3. Extended-move OI unwinding requirement (is_extended_move=True blocks lagging same-side writing alone).
   4. Broad-panic gap-down reversal CE lane (evaluate_panic_gap_reversal_ce, 09:20-09:45, NIFTY gap <= -1.00%).
-  5. Plug-in TickOrderFlowProvider hook in modules/live_data_feed.py for real broker WebSocket ticks.
 
 STRICT 5-PILLAR HIERARCHY:
 ----------------------------------------------------------------------------------------
@@ -23,9 +22,9 @@ PILLAR 1: Cash Turnover & Volume Proxy Gate (OHLCV-derived)
   - Hard Gate: If turnover or volume fails, instant rejection (0 points).
 
 PILLAR 2: Bar Close-Location Proxy (CLV = (2*C - H - L)/(H - L)) Directional Gate (ZERO abs())
-  - NOTE: This is a bar close-location proxy from Yahoo OHLCV unless TickOrderFlowProvider is wired.
-  - CALL: eval_bvc >= +0.15 AND session_bvc_ratio > 0 AND (bvc_cum_ratio >= +0.10 OR cvd_slope_ratio >= +0.05).
-  - PUT:  eval_bvc <= -0.15 AND session_bvc_ratio < 0 AND (bvc_cum_ratio <= -0.10 OR cvd_slope_ratio <= -0.05).
+  - CALL: eval_bvc >= +0.15 AND bvc_cum_ratio (5-bar) >= +0.05 AND cvd_slope_ratio >= +0.05.
+  - PUT:  eval_bvc <= -0.15 AND bvc_cum_ratio (5-bar) <= -0.05 AND cvd_slope_ratio <= -0.05.
+  - Uses recent 5-bar & 3-bar slope flow so an early 09:15 wick cannot permanently invert the session.
   - Zero tolerance for abs() converting heavy dumping into positive call points!
 
 PILLAR 3: Wyckoff Market Profile & VWAP Acceptance Gate
@@ -241,9 +240,7 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
     """
     Computes Session Cumulative bar_close_location_proxy (CLV = (2*Close - High - Low)/(High - Low))
     weighted by Volume (Stocks) or Range (Indices), or 1m constituent rupee proxy.
-    HONEST LABEL: Yahoo OHLCV CLV is a bar close-location proxy — NOT tick-level aggressive
-    Bid/Ask Order Flow! Attach a broker WebSocket TickOrderFlowProvider in live_data_feed.py
-    for real aggressive buy/sell delta.
+    HONEST LABEL: Yahoo OHLCV CLV is a bar close-location proxy (not tick-level Bid/Ask delta).
     """
     empty_res = {
         'eval_bvc': 0.0, 'prev_bvc': 0.0, 'delta_inflection': 0.0,
@@ -499,7 +496,7 @@ def is_straddle_pinning_chop(atm_info: Dict[str, Any], min_tot_chg: float = 0.0,
     if prev_tot <= 0.0:
         return False
     em = int(eval_mins) if eval_mins is not None else 630
-    time_frac = max(0.20, min(1.0, (float(em) - 555.0) / 180.0))
+    time_frac = max(0.25, min(1.0, (float(em) - 555.0) / 180.0))
     return bool((tot_chg / prev_tot) >= (0.08 * time_frac) and (abs(ce_chg - pe_chg) / tot_chg) < 0.15)
 
 
@@ -1167,8 +1164,8 @@ def evaluate_5pillar_stock_engine(
     # Structural OR-Mid SL clamped [0.50%, 1.00%]
     raw_or_dist = abs(eval_close - or_mid) / max(1.0, eval_close)
     risk_pct = round(max(0.0050, min(0.0100, raw_or_dist)), 4)
-    # Zero-free-base Pillar 1 ratio score (0 - 25 pts)
-    p1_score = round(min(25.0, (min(open_15m_rvol, 5.0) / 5.0) * 15.0 + (min(_t15_ratio, 4.0) / 4.0) * 10.0), 2)
+    # Zero-free-base Pillar 1 ratio score (0 - 25 pts; calibrated to passing ORV>=2 / t15>=1.5 operating range)
+    p1_score = round(min(25.0, min(15.0, (open_15m_rvol / 4.0) * 15.0) + min(10.0, (_t15_ratio / 2.5) * 10.0)), 2)
     nifty_pct = float(nifty_regime['nifty_pct']) if nifty_regime.get('nifty_pct') is not None else 0.0
     rel_alpha_pct = pct_change - nifty_pct
 
@@ -1207,12 +1204,11 @@ def evaluate_5pillar_stock_engine(
             _reject(sym_clean, f"EXHAUSTION_POS_IN_DAY_RANGE ({exh['pos_chase']:.2f} > {_pos_cap:.2f}, pre={exh['pre_move_pct']:.2f}%)")
             continue
 
-        # PILLAR 2 MANDATORY HARD GATE (bar_close_location_proxy CLV; NOT tick-level order flow!)
+        # PILLAR 2 HARD GATE (bar_close_location_proxy CLV; recent 5-bar + slope avoids 09:15 wick distortion!)
         _dir_bvc = _sgn * eval_bvc
-        _dir_sess = _sgn * _sess_bvc_r
         _dir_5b = _sgn * _bvc_5b_r
         _dir_slope = _sgn * _cvd_slope_r
-        if not (_dir_bvc >= 0.15 and _dir_sess > 0.0 and (_dir_5b >= 0.10 or _dir_slope >= 0.05)):
+        if not (_dir_bvc >= 0.15 and _dir_5b >= 0.05 and _dir_slope >= 0.05):
             _reject(sym_clean, f'P2_CVD_DELTA_FAIL_{direction}')
             continue
 
@@ -1263,8 +1259,8 @@ def evaluate_5pillar_stock_engine(
                 _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_PUT')
                 continue
 
-        # Zero-free-base Pillar 2 & Pillar 3 ratio scoring (0 - 25 pts each)
-        p2_score = round(min(25.0, max(0.0, _dir_bvc * 12.0 + _dir_sess * 18.0 + _dir_slope * 8.0)), 2)
+        # Zero-free-base Pillar 2 & Pillar 3 ratio scoring (0 - 25 pts each; calibrated to real intraday flow range!)
+        p2_score = round(min(25.0, max(0.0, _dir_bvc * 15.0 + max(0.0, _dir_5b) * 15.0 + max(0.0, _dir_slope) * 15.0)), 2)
         _dir_rel_alpha = max(0.0, _sgn * rel_alpha_pct)
         p3_score = round(min(25.0, max(0.0, (1.0 - min(1.0, max(0.0, _vw_ext_adr - 0.25))) * 14.0 + (_ev_body_r * 8.0) + min(3.0, _dir_rel_alpha * 1.5))), 2)
 
@@ -1647,8 +1643,8 @@ def evaluate_5pillar_index_engine(
 
     idx_1r_pct = 0.0030 if sym_clean == 'BANKNIFTY' else 0.0025
     _max_idx_chase = 0.35 * idx_1r_pct
-    # Zero-free-base Pillar 1 ratio score
-    p1_score = round(min(25.0, (min(idx_rvol, 3.0) / 3.0) * 18.0 + (7.0 if nr_ratio <= 0.45 else 3.5)), 2)
+    # Zero-free-base Pillar 1 ratio score (calibrated to real index RVOL operating range)
+    p1_score = round(min(25.0, min(18.0, (idx_rvol / 2.2) * 18.0) + (7.0 if nr_ratio <= 0.45 else 3.5)), 2)
     _vw_i_r = abs(vwap_dist_pct) / max(0.15, idx_1r_pct * 100.0)
     _vw_i_pts = 15.0 if (0.20 <= _vw_i_r <= 1.50) else (8.0 if _vw_i_r < 0.20 else max(0.0, 15.0 - (_vw_i_r - 1.50) * 10.0))
 
@@ -1688,8 +1684,8 @@ def evaluate_5pillar_index_engine(
         _dir_5b_i = _sgn_i * bvc_cum_ratio
         _dir_infl_i = _sgn_i * delta_inflection
         _dir_slope_i = _sgn_i * cvd_slope_ratio_i
-        # PILLAR 2 HARD GATE: Require positive SESSION CVD + active directional BVC (no redundant clause!)
-        if not (_dir_bvc_i >= 0.15 and _dir_sess_i > 0.0 and (_dir_5b_i >= 0.10 or _dir_infl_i >= 0.10 or _dir_slope_i >= 0.05)):
+        # PILLAR 2 HARD GATE (recent 5-bar + slope/inflection avoids 09:15 wick distortion!)
+        if not (_dir_bvc_i >= 0.15 and _dir_5b_i >= 0.05 and (_dir_slope_i >= 0.05 or _dir_infl_i >= 0.10)):
             _reject(sym_clean, f'P2_CVD_DELTA_FAIL_{direction}')
             continue
 
@@ -1717,7 +1713,7 @@ def evaluate_5pillar_index_engine(
                     _reject(sym_clean, 'LIVE_SPOT_CHASE_PUT')
                     continue
 
-        p2_score = round(min(25.0, max(0.0, _dir_bvc_i * 12.0 + _dir_sess_i * 18.0 + _dir_slope_i * 8.0)), 2)
+        p2_score = round(min(25.0, max(0.0, _dir_bvc_i * 15.0 + max(0.0, _dir_5b_i) * 15.0 + max(0.0, _dir_slope_i) * 15.0)), 2)
         eval_open_i = float(eval_bar['open'])
         eval_high = float(eval_bar['high'])
         eval_low = float(eval_bar['low'])
@@ -2082,9 +2078,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 def _intraday_liq_key(s: str) -> float:
                     su = s.upper().replace('.NS', '').replace('^', '').strip()
                     t15_cr = float(t15_map.get(su, 0.0) or 0.0) / 1e7
-                    _cur_m_liq = _cur_m_liq_chk
-                    _liq_floor = 5.0 if _cur_m_liq < 585 else 6.0
-                    if t15_cr < _liq_floor:
+                    if t15_cr < 1.0:
                         return t15_cr / 10.0
                     rv_boost = 1.0 + min(2.0, max(0.0, float(rv_map.get(su, 1.0) or 1.0) - 1.0) * 0.35)
                     # S11 "Stocks in Play": do NOT penalize active high-range / moving stocks

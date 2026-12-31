@@ -117,7 +117,7 @@ _MAX_CALLS_PER_MINUTE: int = 6          # Strict ceiling: max 6 requests per 60-
 _AKAMAI_BACKOFF_UNTIL: float = 0.0      # Timestamp if Akamai 429/403 triggers 120s cooldown
 _GLOBAL_SESSION = None
 _LAST_COOKIE_TIME = 0.0
-_COOKIE_TTL = 300.0                     # Reusable session lifespan (5 minutes)
+_COOKIE_TTL = 600.0                     # Reusable session lifespan (10 minutes; cuts cold handshake stalls in half)
 
 def _acquire_nse_request_slot(timeout: float = 120.0) -> bool:
     """
@@ -1263,31 +1263,10 @@ def fetch_bulk_nse_snapshot(force_refresh: bool = False) -> Dict[str, Dict[str, 
         return _BULK_CACHE if _BULK_CACHE is not None else {}
 
 
-class TickOrderFlowProvider:
-    """
-    Pluggable broker WebSocket interface (e.g. Zerodha Kite / Dhan / Fyers) for REAL
-    tick-level aggressive Bid/Ask delta & sub-second Option Chain OI snapshots.
-
-    Honest note: Free Yahoo Finance 1m/3m OHLCV only provides bar Close Location Value
-    (CLV = (2*C - H - L)/(H - L)), which is a bar close-location proxy — NOT true
-    buyer-vs-seller order flow. Subclass and pass an instance to
-    LiveMarketDataFeed(tick_provider=...) to replace proxies with live broker ticks.
-    """
-
-    def get_tick_orderflow(self, symbol: str, lookback_secs: int = 180) -> Optional[Dict[str, Any]]:
-        """Expected keys when implemented: buy_vol, sell_vol, net_delta, delta_ratio, ts_epoch."""
-        return None
-
-    def get_live_oi_snapshot(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Expected format when implemented: NSE-equivalent {'records': {...}} snapshot."""
-        return None
-
-
 class LiveMarketDataFeed:
     """Institutional Market Data Feed Engine with Dual NSE & Thread-Safe yfinance."""
 
-    def __init__(self, tick_provider: Optional[TickOrderFlowProvider] = None):
-        self.tick_provider: Optional[TickOrderFlowProvider] = tick_provider
+    def __init__(self):
         self._intraday_cache: Dict[str, pd.DataFrame] = {}
         self._intraday_ts: Dict[str, float] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
@@ -1726,7 +1705,7 @@ class LiveMarketDataFeed:
                 df_today.attrs['pd_vah'] = pd_vah
                 df_today.attrs['pd_val'] = pd_val
                 adr_list = []
-                for p_dt in prior_dates[-3:]:
+                for p_dt in prior_dates[-5:]:
                     p_df = prior_days_df[prior_days_df.index.date == p_dt]
                     if len(p_df) >= 5:
                         p_op = float(p_df['open'].iloc[0])
@@ -1777,7 +1756,11 @@ class LiveMarketDataFeed:
                 df_today.attrs['open_15m_rvol'] = None
 
             if df_today.attrs.get('is_stale_lag', False):
-                print(f"[STALE BAR LAG]: {sym_clean} Yahoo 1m lagged by {df_today.attrs.get('stale_lag_secs', 0)}s (>240s threshold).")
+                _lag_v = float(df_today.attrs.get('stale_lag_secs', 0.0) or 0.0)
+                if _lag_v > 240.0:
+                    print(f"[STALE BAR LAG]: {sym_clean} Yahoo 1m lagged by {_lag_v:.1f}s (>240s threshold).")
+                else:
+                    print(f"[INCOMPLETE 3M BAR]: {sym_clean} missing closing 1m sub-bar (lag={_lag_v:.1f}s).")
             return df_today
         except Exception as _be:
             print(f"[BAR BUILD ERROR]: {sym_clean}: {_be}")
@@ -2163,20 +2146,12 @@ class LiveMarketDataFeed:
         strike_data = {}
         nse_spot_val = 0.0
 
-        # 1. Try broker WebSocket snapshot first (if wired), then Live NSE Option Chain API (max_age=180s)
+        # 1. Live NSE Option Chain API (max_age=180s)
         dir_u = direction.upper().strip()
         if dir_u not in ('CALL', 'PUT'):
             return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'INVALID_DIRECTION_{dir_u}'}
         oi_source_age_secs: Optional[float] = None
-        oc_data = None
-        if self.tick_provider is not None:
-            try:
-                oc_data = self.tick_provider.get_live_oi_snapshot(sym_clean)
-            except Exception as _tpe:
-                logger.warning(f"[TICK OI PROVIDER FALLBACK] {sym_clean}: {_tpe}")
-                oc_data = None
-        if oc_data is None:
-            oc_data = self.fetch_live_option_chain_data(sym_clean)
+        oc_data = self.fetch_live_option_chain_data(sym_clean)
         if oc_data and 'records' in oc_data:
             records = oc_data['records']
             expiry_dates = records.get('expiryDates', [])
