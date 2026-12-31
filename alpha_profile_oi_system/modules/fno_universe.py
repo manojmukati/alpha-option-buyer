@@ -141,7 +141,7 @@ def get_fno_universe(force_refresh=False):
                     datetime.timezone(datetime.timedelta(hours=5, minutes=30))
                 ).date()
                 cache_age_days = max(0, (_get_ist_now().date() - mtime_dt).days)
-                if (not force_refresh) and cache_age_days <= 7:
+                if (not force_refresh) and cache_age_days == 0 and mtime_dt == _get_ist_now().date():
                     return cached_data
         except Exception:
             pass
