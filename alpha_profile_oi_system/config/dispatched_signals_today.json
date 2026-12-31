@@ -1,6 +1,17 @@
 {
-  "date": "2026-12-30",
-  "dispatched": {},
-  "eod_journal_dispatched": true,
-  "eod_dispatched_time": "03:35:49 PM IST"
+  "date": "2026-12-31",
+  "dispatched": {
+    "dispatched_2026-12-31_morning_PATANJALI": 1798690378.8869333,
+    "dispatched_2026-12-31_morning_PATANJALI_contract": "PATANJALI25JAN235CE",
+    "PATANJALI": 1798690378.8869352,
+    "PATANJALI_contract": "PATANJALI25JAN235CE",
+    "slab_stocks_2026-12-31_morning": [
+      "PATANJALI",
+      "NATIONALUM"
+    ],
+    "dispatched_2026-12-31_morning_NATIONALUM": 1798690586.054642,
+    "dispatched_2026-12-31_morning_NATIONALUM_contract": "NATIONALUM25JAN290CE",
+    "NATIONALUM": 1798690586.054645,
+    "NATIONALUM_contract": "NATIONALUM25JAN290CE"
+  }
 }
