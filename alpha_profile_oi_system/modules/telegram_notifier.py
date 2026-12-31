@@ -323,7 +323,7 @@ class TelegramNotifier:
         spot_p = float(signal.get("Spot_Entry", signal.get("spot_price", 0)))
         alert_t = html.escape(str(signal.get("Alert_Time", "")))
         is_index = str(signal.get("Symbol", "")).upper() in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
-        spot_tgt_txt = "+100 to +150 Points" if is_index else "+30 to +60 Points"
+        spot_tgt_txt = "Dynamic 2R / 4R (per actual SL)"
         
         lines = [
             "🚨 <b>INSTITUTIONAL MOMENTUM PRE-ALERT (4-MIN BUFFER)</b>",
@@ -359,8 +359,9 @@ class TelegramNotifier:
         
         is_index = raw_sym.upper() in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
         risk_pts = round(buy_p - sl_p, 2)
+        risk_disp = f"-{risk_pts:.2f} pts" if risk_pts >= 0 else f"+{abs(risk_pts):.2f} pts (locked)"
         tgt_pts = round(tgt_p - buy_p, 2)
-        spot_tgt_txt = "+100 to +150 Points" if is_index else "+30 to +60 Points"
+        spot_tgt_txt = "Dynamic 2R / 4R (per actual SL)"
         
         lines = [
             "🟢 <b>CONFIRMED MOMENTUM OPTION BUY ORDER</b>",
@@ -371,9 +372,9 @@ class TelegramNotifier:
             f"🎯 <b>SPOT TARGET MANDATE:</b> <b>{spot_tgt_txt}</b>",
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
             f"💰 <b>OPTION BUY PRICE:</b> <b>Rs. {buy_p:,.2f}</b> (Real Traded LTP)",
-            f"🛑 <b>STOP LOSS PRICE:</b> <b>Rs. {sl_p:,.2f}</b> (-{risk_pts:.2f} pts | Strict Capital Defense)",
-            f"🚀 <b>OPTION TARGET:</b> <b>Rs. {tgt_p:,.2f}</b> (+{tgt_pts:.2f} pts | Asymmetric 1:3.8 Payoff)",
-            f"⏱️ <b>MOMENTUM HOLDING CAP:</b> <b>12 to 26 Mins MAX</b> (No 60+m Theta Stagnation)",
+            f"🛑 <b>STOP LOSS PRICE:</b> <b>Rs. {sl_p:,.2f}</b> ({risk_disp} | Strict Capital Defense)",
+            f"🚀 <b>OPTION TARGET:</b> <b>Rs. {tgt_p:,.2f}</b> (+{tgt_pts:.2f} pts | Asymmetric 1R:2R:4R Payoff)",
+            f"⏱️ <b>HOLDING RULE:</b> <b>45m Theta Timeout | 11:15 / 14:15 Slab Close</b>",
             f"📦 <b>LOT SIZING:</b> {lots} ({lot_sz} per lot)",
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
             "⚡ <i>Fast Momentum Rule: Exit on target or 9 EMA momentum stall. Never hold drifting options.</i>"

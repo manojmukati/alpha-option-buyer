@@ -52,7 +52,16 @@ def fetch_dynamic_fno_from_nse():
                     fut_df['SttlmPric'] = pd.to_numeric(fut_df['SttlmPric'], errors='coerce').fillna(0.0) if 'SttlmPric' in fut_df.columns else 0.0
                     fut_df['NewBrdLotQty'] = pd.to_numeric(fut_df['NewBrdLotQty'], errors='coerce').fillna(0.0)
                     if 'XpryDt' in fut_df.columns:
-                        fut_df['_exp_dt'] = pd.to_datetime(fut_df['XpryDt'], errors='coerce')
+                        _xraw = fut_df['XpryDt'].astype(str).str.strip()
+                        _xdt = pd.to_datetime(_xraw, format='%Y-%m-%d', errors='coerce')
+                        _xdt = _xdt.fillna(pd.to_datetime(_xraw, format='%d-%m-%Y', errors='coerce'))
+                        _xdt = _xdt.fillna(pd.to_datetime(_xraw, format='%d-%b-%Y', errors='coerce'))
+                        _xdt = _xdt.fillna(pd.to_datetime(_xraw, errors='coerce'))
+                        fut_df['_exp_dt'] = _xdt
+                        _today_d_u = pd.Timestamp(now.date())
+                        _act_fut = fut_df[fut_df['_exp_dt'].dt.normalize() >= _today_d_u]
+                        if not _act_fut.empty:
+                            fut_df = _act_fut
                         fut_df = fut_df.sort_values('_exp_dt', na_position='last')
                     unique_df = fut_df.drop_duplicates(subset=['TckrSymb'], keep='first')
                     universe = []
@@ -82,7 +91,10 @@ def fetch_dynamic_fno_from_nse():
                             continue
                         try:
                             raw_lot = int(row['NewBrdLotQty'])
-                            lot = raw_lot if raw_lot > 0 else 250
+                            if raw_lot <= 0:
+                                print(f"[FNO UNIVERSE WARNING]: Missing lot size for {sym}; skipping fallback.")
+                                continue
+                            lot = raw_lot
                             cls_p = float(row['ClsPric']) if float(row['ClsPric']) > 0 else (
                                 float(row['SttlmPric']) if float(row['SttlmPric']) > 0 else float(row['OpnPric'])
                             )
@@ -129,7 +141,7 @@ def get_fno_universe(force_refresh=False):
                     datetime.timezone(datetime.timedelta(hours=5, minutes=30))
                 ).date()
                 cache_age_days = max(0, (_get_ist_now().date() - mtime_dt).days)
-                if not force_refresh:
+                if (not force_refresh) and cache_age_days <= 7:
                     return cached_data
         except Exception:
             pass
@@ -154,4 +166,5 @@ def get_instrument_meta(symbol):
     idx_lots = {'NIFTY': 65, 'BANKNIFTY': 30, 'FINNIFTY': 60, 'MIDCPNIFTY': 120, 'NIFTYNXT50': 25}
     if sym_u in idx_lots:
         return {'symbol': sym_u, 'lot': idx_lots[sym_u], 'step': determine_step_size(0.0, is_index=True, symbol=sym_u), 'sector': 'INDEX', 'base_p': 0.0, 'type': 'INDEX'}
+    print(f"[FNO UNIVERSE WARNING]: Unknown symbol {sym_u}; returning fallback metadata (lot=250).")
     return {'symbol': sym_u, 'lot': 250, 'step': 10.0, 'sector': 'STOCK', 'base_p': 0.0, 'type': 'STOCK'}

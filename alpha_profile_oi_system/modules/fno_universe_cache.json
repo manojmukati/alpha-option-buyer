@@ -4,7 +4,7 @@
     "lot": 65,
     "step": 50.0,
     "sector": "INDEX",
-    "base_p": 23534.6,
+    "base_p": 25169.1,
     "type": "INDEX"
   },
   {
@@ -12,7 +12,7 @@
     "lot": 30,
     "step": 100.0,
     "sector": "INDEX",
-    "base_p": 55119.8,
+    "base_p": 62623.0,
     "type": "INDEX"
   },
   {
@@ -20,7 +20,7 @@
     "lot": 60,
     "step": 50.0,
     "sector": "INDEX",
-    "base_p": 25015.0,
+    "base_p": 28149.4,
     "type": "INDEX"
   },
   {
@@ -28,7 +28,7 @@
     "lot": 120,
     "step": 25.0,
     "sector": "INDEX",
-    "base_p": 13399.65,
+    "base_p": 14116.5,
     "type": "INDEX"
   },
   {
@@ -36,7 +36,7 @@
     "lot": 25,
     "step": 100.0,
     "sector": "INDEX",
-    "base_p": 69250.6,
+    "base_p": 71301.2,
     "type": "INDEX"
   },
   {
@@ -44,1255 +44,7 @@
     "lot": 1550,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 384.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ADANIENSOL",
-    "lot": 675,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1388.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GODFRYPHLP",
-    "lot": 275,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1695.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ICICILIFE",
-    "lot": 925,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 409.25,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INDHOTEL",
-    "lot": 1000,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 832.25,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INDIANB",
-    "lot": 1000,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 864.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INOXWIND",
-    "lot": 6400,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 60.18,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "JINDALSTEL",
-    "lot": 625,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1119.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MPHASIS",
-    "lot": 275,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2559.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NESTLEIND",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1193.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NTPC",
-    "lot": 1500,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 320.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PRESTIGE",
-    "lot": 450,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1467.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "RBLBANK",
-    "lot": 3175,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 354.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SHREECEM",
-    "lot": 25,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 23480.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SYRMA",
-    "lot": 325,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1505.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TATAELXSI",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3801.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TATASTEEL",
-    "lot": 2750,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 177.48,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TCS",
-    "lot": 250,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2521.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ADANIPOWER",
-    "lot": 3550,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 196.14,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "AMBUJACEM",
-    "lot": 1200,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 363.45,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "APLAPOLLO",
-    "lot": 350,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2164.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ATHERENERG",
-    "lot": 375,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1754.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "AUROPHARMA",
-    "lot": 550,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1679.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BSE",
-    "lot": 200,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3536.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CDSL",
-    "lot": 475,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1256.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CONCOR",
-    "lot": 1250,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 417.35,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "EICHERMOT",
-    "lot": 100,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 7242.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INDIGO",
-    "lot": 150,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4951.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "JIOFIN",
-    "lot": 2350,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 215.36,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KAYNES",
-    "lot": 150,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3196.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KEI",
-    "lot": 175,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3813.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MFSL",
-    "lot": 400,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1182.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NYKAA",
-    "lot": 3125,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 352.35,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PAGEIND",
-    "lot": 20,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 35580.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PERSISTENT",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 6045.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PNBHOUSING",
-    "lot": 650,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1095.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SBILIFE",
-    "lot": 375,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1672.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TIINDIA",
-    "lot": 200,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2185.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TITAN",
-    "lot": 175,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4532.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TRENT",
-    "lot": 225,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3050.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "UNIONBANK",
-    "lot": 4425,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 187.57,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "YESBANK",
-    "lot": 31100,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 15.58,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ABB",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 6665.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BDL",
-    "lot": 425,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1001.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BEL",
-    "lot": 1425,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 377.85,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BHEL",
-    "lot": 2625,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 398.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CGPOWER",
-    "lot": 850,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 829.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GMRAIRPORT",
-    "lot": 6975,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 90.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HAL",
-    "lot": 150,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4903.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HCLTECH",
-    "lot": 400,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1432.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "JUBLFOOD",
-    "lot": 1250,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 425.65,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "OBEROIRLTY",
-    "lot": 350,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1655.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ONGC",
-    "lot": 2250,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 236.01,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PNB",
-    "lot": 8000,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 124.18,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "POWERGRID",
-    "lot": 1900,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 266.05,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SAGILITY",
-    "lot": 12000,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 42.96,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SONACOMS",
-    "lot": 1225,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 902.55,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "AXISBANK",
-    "lot": 625,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1218.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "COCHINSHIP",
-    "lot": 400,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1166.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ETERNAL",
-    "lot": 2425,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 350.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GVT&D",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4190.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HINDPETRO",
-    "lot": 2025,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 351.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "IDFCFIRSTB",
-    "lot": 9275,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 74.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LODHA",
-    "lot": 625,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1006.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TVSMOTOR",
-    "lot": 175,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4265.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BAJAJ-AUTO",
-    "lot": 75,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 10408.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BOSCHLTD",
-    "lot": 25,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 48380.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CIPLA",
-    "lot": 425,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1390.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DATAPATTNS",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3898.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DLF",
-    "lot": 950,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 704.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DRREDDY",
-    "lot": 625,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1341.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GODREJPROP",
-    "lot": 325,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1646.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KOTAKBANK",
-    "lot": 2000,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 465.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "M&M",
-    "lot": 200,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2872.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NATIONALUM",
-    "lot": 1875,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 328.45,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NHPC",
-    "lot": 6950,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 78.72,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PAYTM",
-    "lot": 325,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1682.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PGEL",
-    "lot": 950,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 538.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TECHM",
-    "lot": 600,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1788.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ULTRACEMCO",
-    "lot": 50,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 11354.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BANKINDIA",
-    "lot": 5200,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 134.61,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BIOCON",
-    "lot": 2500,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 355.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "COALINDIA",
-    "lot": 1350,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 412.65,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "COLPAL",
-    "lot": 275,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1581.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "FEDERALBNK",
-    "lot": 2500,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 339.65,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "FORCEMOT",
-    "lot": 25,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 17771.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GODREJCP",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 810.75,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KPITTECH",
-    "lot": 975,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 538.95,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LT",
-    "lot": 175,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3982.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NMDC",
-    "lot": 6750,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 68.86,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "OIL",
-    "lot": 1400,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 461.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PHOENIXLTD",
-    "lot": 350,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2038.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PIIND",
-    "lot": 175,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2166.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TATACONSUM",
-    "lot": 550,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1023.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "WIPRO",
-    "lot": 3000,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 196.39,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BHARATFORG",
-    "lot": 500,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1796.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CROMPTON",
-    "lot": 2150,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 197.13,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INDUSTOWER",
-    "lot": 1700,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 389.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NAM-INDIA",
-    "lot": 625,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 930.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NAVINFLUOR",
-    "lot": 75,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 8412.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PATANJALI",
-    "lot": 1450,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 369.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "POWERINDIA",
-    "lot": 25,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 28445.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SOLARINDS",
-    "lot": 25,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 19773.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TATAPOWER",
-    "lot": 1450,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 357.45,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "VOLTAS",
-    "lot": 375,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1036.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "APOLLOHOSP",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 8416.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DELHIVERY",
-    "lot": 2075,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 411.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DIXON",
-    "lot": 50,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 12385.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "FORTIS",
-    "lot": 775,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 771.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GLENMARK",
-    "lot": 375,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2389.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HINDUNILVR",
-    "lot": 300,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1879.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "IDEA",
-    "lot": 36125,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 12.48,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NBCC",
-    "lot": 6500,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 77.19,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "POLYCAB",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 7916.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ALKEM",
-    "lot": 125,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 5170.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ASHOKLEY",
-    "lot": 5000,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 148.92,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ASTRAL",
-    "lot": 425,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1371.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BANKBARODA",
-    "lot": 2925,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 250.32,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BHARTIARTL",
-    "lot": 475,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1988.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BPCL",
-    "lot": 1975,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 295.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CHOLAFIN",
-    "lot": 625,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1632.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CUMMINSIND",
-    "lot": 100,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4539.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DIVISLAB",
-    "lot": 100,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 10061.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "IEX",
-    "lot": 4350,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 108.08,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "INDUSINDBK",
-    "lot": 700,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 845.55,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "JSWENERGY",
-    "lot": 1075,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 507.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KALYANKJIL",
-    "lot": 1350,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 508.05,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LAURUSLABS",
-    "lot": 425,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2386.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LTF",
-    "lot": 2250,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 250.98,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MANAPPURAM",
-    "lot": 3000,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 301.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MARICO",
-    "lot": 1200,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 806.05,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MOTHERSON",
-    "lot": 6150,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 160.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MOTILALOFS",
-    "lot": 775,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 968.6,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "RELIANCE",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1302.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SRF",
-    "lot": 200,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2410.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SWIGGY",
-    "lot": 1925,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 180.61,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "VMM",
-    "lot": 4850,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 88.23,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ZYDUSLIFE",
-    "lot": 450,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1255.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ADANIGREEN",
-    "lot": 600,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1345.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ADANIPORTS",
-    "lot": 475,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1852.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ANANDRATHI",
-    "lot": 250,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2304.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BAJAJFINSV",
-    "lot": 300,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1702.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BLUESTARCO",
-    "lot": 350,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1570.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "DABUR",
-    "lot": 1250,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 373.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HDFCAMC",
-    "lot": 300,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2357.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "IOC",
-    "lot": 4875,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 136.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ITC",
-    "lot": 1975,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 270.05,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KARURVYSYA",
-    "lot": 1550,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 343.25,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MAXHEALTH",
-    "lot": 525,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 895.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "OFSS",
-    "lot": 50,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 9823.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PIDILITIND",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1488.9,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SBIN",
-    "lot": 750,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1001.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "360ONE",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1015.15,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ADANIENT",
-    "lot": 309,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2618.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "JSWSTEEL",
-    "lot": 675,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1319.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LICI",
-    "lot": 1400,
-    "step": 10.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 390.15,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MAHABANK",
-    "lot": 6500,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 79.18,
+    "base_p": 402.95,
     "type": "STOCK"
   },
   {
@@ -1300,7 +52,223 @@
     "lot": 350,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 943.8,
+    "base_p": 1255.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LODHA",
+    "lot": 625,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1199.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MAHABANK",
+    "lot": 6500,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 85.61,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TVSMOTOR",
+    "lot": 175,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4283.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HINDPETRO",
+    "lot": 2025,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 392.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LICI",
+    "lot": 1400,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 400.45,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BAJAJ-AUTO",
+    "lot": 75,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 10396.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "JSWSTEEL",
+    "lot": 675,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1308.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ADANIENT",
+    "lot": 309,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2238.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BOSCHLTD",
+    "lot": 500,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2800.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CIPLA",
+    "lot": 425,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1510.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "360ONE",
+    "lot": 500,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1290.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ITC",
+    "lot": 1725,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 297.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "DATAPATTNS",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 5076.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SBIN",
+    "lot": 750,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1083.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "DLF",
+    "lot": 950,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 777.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PIDILITIND",
+    "lot": 500,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1586.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "DRREDDY",
+    "lot": 625,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1353.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GODREJPROP",
+    "lot": 325,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1736.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "OFSS",
+    "lot": 50,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 9021.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KOTAKBANK",
+    "lot": 2000,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 515.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MAXHEALTH",
+    "lot": 525,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1099.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "M&M",
+    "lot": 200,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3426.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NATIONALUM",
+    "lot": 1875,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 289.45,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KARURVYSYA",
+    "lot": 1550,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 309.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "IOC",
+    "lot": 4875,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 146.71,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NHPC",
+    "lot": 6950,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 76.33,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HDFCAMC",
+    "lot": 300,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2661.3,
     "type": "STOCK"
   },
   {
@@ -1308,7 +276,15 @@
     "lot": 650,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 884.9,
+    "base_p": 700.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "IDFCFIRSTB",
+    "lot": 9275,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 79.27,
     "type": "STOCK"
   },
   {
@@ -1316,127 +292,31 @@
     "lot": 4700,
     "step": 5.0,
     "sector": "EQUITY_FNO",
-    "base_p": 163.5,
+    "base_p": 150.31,
     "type": "STOCK"
   },
   {
-    "symbol": "SUZLON",
-    "lot": 12700,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 35.41,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "UJJIVANSFB",
-    "lot": 8000,
-    "step": 2.5,
-    "sector": "EQUITY_FNO",
-    "base_p": 56.57,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "UPL",
-    "lot": 1355,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 528.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "VEDL",
-    "lot": 1150,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 247.02,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ASIANPAINT",
-    "lot": 250,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2366.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "BRITANNIA",
+    "symbol": "GVT&D",
     "lot": 125,
     "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 4650.0,
+    "base_p": 4077.4,
     "type": "STOCK"
   },
   {
-    "symbol": "GRASIM",
-    "lot": 250,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3067.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HDFCLIFE",
-    "lot": 1100,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 522.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ICICIBANK",
-    "lot": 700,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1389.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "ICICIGI",
-    "lot": 350,
+    "symbol": "SUPREMEIND",
+    "lot": 175,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1565.0,
+    "base_p": 2886.2,
     "type": "STOCK"
   },
   {
-    "symbol": "INFY",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1174.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "KFINTECH",
-    "lot": 575,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 853.45,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MARUTI",
-    "lot": 50,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 11677.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MUTHOOTFIN",
-    "lot": 275,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2544.0,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PFC",
-    "lot": 1300,
+    "symbol": "BHEL",
+    "lot": 2625,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 317.5,
+    "base_p": 451.0,
     "type": "STOCK"
   },
   {
@@ -1444,15 +324,231 @@
     "lot": 350,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1784.0,
+    "base_p": 2153.8,
     "type": "STOCK"
   },
   {
-    "symbol": "SUPREMEIND",
-    "lot": 175,
+    "symbol": "CGPOWER",
+    "lot": 850,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 772.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GMRAIRPORT",
+    "lot": 6975,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 92.23,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PFC",
+    "lot": 1300,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 305.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HAL",
+    "lot": 150,
     "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 3186.6,
+    "base_p": 5454.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MUTHOOTFIN",
+    "lot": 275,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2476.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "JUBLFOOD",
+    "lot": 1250,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 406.25,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MARUTI",
+    "lot": 50,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 12900.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "OBEROIRLTY",
+    "lot": 350,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1701.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KFINTECH",
+    "lot": 575,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 987.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INFY",
+    "lot": 400,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1084.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ONGC",
+    "lot": 2250,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 214.37,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PAYTM",
+    "lot": 725,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1616.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PNB",
+    "lot": 8000,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 140.77,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SAGILITY",
+    "lot": 12000,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 40.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ICICIBANK",
+    "lot": 700,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1640.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BRITANNIA",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4680.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SONACOMS",
+    "lot": 1225,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1003.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HCLTECH",
+    "lot": 400,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1395.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ASIANPAINT",
+    "lot": 250,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2446.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "POWERGRID",
+    "lot": 1900,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 266.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "VEDL",
+    "lot": 1150,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 222.67,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "AXISBANK",
+    "lot": 625,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1392.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "UPL",
+    "lot": 1355,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 478.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "COCHINSHIP",
+    "lot": 400,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1049.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "UJJIVANSFB",
+    "lot": 8000,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 53.31,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SUZLON",
+    "lot": 12700,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 31.62,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ETERNAL",
+    "lot": 2425,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 410.65,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ICICIGI",
+    "lot": 325,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1689.8,
     "type": "STOCK"
   },
   {
@@ -1460,255 +556,599 @@
     "lot": 550,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1097.6,
+    "base_p": 1408.5,
     "type": "STOCK"
   },
   {
-    "symbol": "COFORGE",
-    "lot": 475,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2087.4,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "CUB",
-    "lot": 2325,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 209.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "GAIL",
-    "lot": 3550,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 177.42,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HAVELLS",
-    "lot": 500,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1033.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HDFCBANK",
-    "lot": 650,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 706.25,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "HEROMOTOCO",
-    "lot": 150,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 5177.5,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MANKIND",
-    "lot": 250,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 2481.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MAZDOCK",
-    "lot": 225,
-    "step": 50.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1743.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "MCX",
-    "lot": 225,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3272.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "PETRONET",
-    "lot": 1900,
+    "symbol": "DABUR",
+    "lot": 1250,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 302.15,
+    "base_p": 375.5,
     "type": "STOCK"
   },
   {
-    "symbol": "SIEMENS",
-    "lot": 175,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 3407.7,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "UNITDSPR",
-    "lot": 400,
+    "symbol": "TECHM",
+    "lot": 1200,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1359.0,
+    "base_p": 897.1,
     "type": "STOCK"
   },
   {
-    "symbol": "AMBER",
+    "symbol": "APARINDS",
+    "lot": 50,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 14735.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INDUSINDBK",
+    "lot": 700,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 988.45,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BHARATFORG",
+    "lot": 500,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1833.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CROMPTON",
+    "lot": 2150,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 218.16,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "DIVISLAB",
     "lot": 100,
     "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 6304.5,
+    "base_p": 13217.0,
     "type": "STOCK"
   },
   {
-    "symbol": "BAJFINANCE",
-    "lot": 750,
+    "symbol": "INDUSTOWER",
+    "lot": 1700,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 357.45,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CUMMINSIND",
+    "lot": 100,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4293.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NAM-INDIA",
+    "lot": 625,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 960.2,
+    "base_p": 970.85,
     "type": "STOCK"
   },
   {
-    "symbol": "CANBK",
-    "lot": 6750,
+    "symbol": "CHOLAFIN",
+    "lot": 625,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1736.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PATANJALI",
+    "lot": 1075,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 293.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BPCL",
+    "lot": 1975,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 291.15,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BHARTIARTL",
+    "lot": 475,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1940.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "POWERINDIA",
+    "lot": 25,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 30555.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BANKBARODA",
+    "lot": 2925,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 289.05,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SOLARINDS",
+    "lot": 25,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 19760.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TATAPOWER",
+    "lot": 1450,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 314.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ASTRAL",
+    "lot": 425,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1128.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "VOLTAS",
+    "lot": 375,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1139.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ASHOKLEY",
+    "lot": 5000,
     "step": 5.0,
     "sector": "EQUITY_FNO",
-    "base_p": 120.79,
+    "base_p": 134.49,
     "type": "STOCK"
   },
   {
-    "symbol": "COROMANDEL",
+    "symbol": "ALKEM",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 5266.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NAVINFLUOR",
+    "lot": 75,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 11676.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HINDUNILVR",
     "lot": 300,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1745.4,
+    "base_p": 2137.0,
     "type": "STOCK"
   },
   {
-    "symbol": "DMART",
-    "lot": 150,
+    "symbol": "APOLLOHOSP",
+    "lot": 125,
     "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 3229.7,
+    "base_p": 9445.0,
     "type": "STOCK"
   },
   {
-    "symbol": "HINDZINC",
-    "lot": 1225,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 523.15,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "IREDA",
-    "lot": 4525,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 102.45,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LICHSGFIN",
-    "lot": 1000,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 502.1,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "LTM",
-    "lot": 150,
+    "symbol": "GLENMARK",
+    "lot": 375,
     "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 4220.1,
+    "base_p": 3312.3,
     "type": "STOCK"
   },
   {
-    "symbol": "LUPIN",
+    "symbol": "DELHIVERY",
+    "lot": 2075,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 457.15,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "DIXON",
+    "lot": 50,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 12144.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "POLYCAB",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 7079.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "FORTIS",
+    "lot": 775,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 918.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NBCC",
+    "lot": 6500,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 70.42,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "JSWENERGY",
+    "lot": 1075,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 480.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LAURUSLABS",
     "lot": 425,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 2018.6,
+    "base_p": 2858.8,
     "type": "STOCK"
   },
   {
-    "symbol": "RADICO",
-    "lot": 150,
-    "step": 100.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 4149.3,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "RVNL",
-    "lot": 1925,
-    "step": 5.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 187.8,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "SHRIRAMFIN",
-    "lot": 825,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 864.65,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "TMPV",
-    "lot": 1600,
+    "symbol": "OIL",
+    "lot": 1400,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 272.7,
+    "base_p": 424.6,
     "type": "STOCK"
   },
   {
-    "symbol": "ANGELONE",
+    "symbol": "LTF",
+    "lot": 2250,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 270.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BLUESTARCO",
+    "lot": 325,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1632.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BAJAJFINSV",
+    "lot": 300,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1815.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ULTRACEMCO",
+    "lot": 50,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 11663.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ANANDRATHI",
+    "lot": 250,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2479.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BANKINDIA",
+    "lot": 5200,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 158.83,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ADANIPORTS",
+    "lot": 475,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1820.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BIOCON",
     "lot": 2500,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 291.1,
+    "base_p": 430.5,
     "type": "STOCK"
   },
   {
-    "symbol": "AUBANK",
+    "symbol": "COALINDIA",
+    "lot": 1350,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 380.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ADANIGREEN",
+    "lot": 600,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1060.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KALYANKJIL",
+    "lot": 1350,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 723.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "COLPAL",
+    "lot": 275,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1596.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "FEDERALBNK",
+    "lot": 2500,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 335.25,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ZYDUSLIFE",
+    "lot": 450,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1304.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "FORCEMOT",
+    "lot": 25,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 26940.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PGEL",
+    "lot": 950,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 544.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "VMM",
+    "lot": 4850,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 85.29,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SWIGGY",
+    "lot": 1825,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 207.09,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KPITTECH",
+    "lot": 775,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 540.75,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SRF",
+    "lot": 200,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2439.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "RELIANCE",
     "lot": 500,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 903.45,
+    "base_p": 1215.9,
     "type": "STOCK"
   },
   {
-    "symbol": "BANDHANBNK",
-    "lot": 3600,
-    "step": 5.0,
+    "symbol": "LT",
+    "lot": 175,
+    "step": 100.0,
     "sector": "EQUITY_FNO",
-    "base_p": 158.1,
+    "base_p": 4180.0,
     "type": "STOCK"
   },
   {
-    "symbol": "CAMS",
-    "lot": 825,
+    "symbol": "NMDC",
+    "lot": 6750,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 64.46,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MOTILALOFS",
+    "lot": 775,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 672.0,
+    "base_p": 1322.8,
     "type": "STOCK"
   },
   {
-    "symbol": "ENRIN",
-    "lot": 175,
+    "symbol": "MOTHERSON",
+    "lot": 6150,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 166.27,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PHOENIXLTD",
+    "lot": 350,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 2936.0,
+    "base_p": 2354.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PIIND",
+    "lot": 175,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1275.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MARICO",
+    "lot": 1200,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 944.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TATACONSUM",
+    "lot": 550,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1087.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MANAPPURAM",
+    "lot": 3000,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 252.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "WIPRO",
+    "lot": 3000,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 182.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GODREJCP",
+    "lot": 500,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 834.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BEL",
+    "lot": 1425,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 399.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "IDEA",
+    "lot": 71475,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 10.48,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "AUROPHARMA",
+    "lot": 550,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1937.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SYRMA",
+    "lot": 325,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1620.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CDSL",
+    "lot": 475,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1334.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CONCOR",
+    "lot": 1250,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 391.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SHREECEM",
+    "lot": 25,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 22380.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "EICHERMOT",
+    "lot": 100,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 8396.5,
     "type": "STOCK"
   },
   {
@@ -1716,7 +1156,39 @@
     "lot": 700,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 921.6,
+    "base_p": 902.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "RBLBANK",
+    "lot": 3175,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 411.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "COROMANDEL",
+    "lot": 300,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2055.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BAJFINANCE",
+    "lot": 750,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1084.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HINDZINC",
+    "lot": 1225,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 523.8,
     "type": "STOCK"
   },
   {
@@ -1724,7 +1196,23 @@
     "lot": 275,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1972.2,
+    "base_p": 1810.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "AMBER",
+    "lot": 100,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 6338.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "JIOFIN",
+    "lot": 2350,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 200.54,
     "type": "STOCK"
   },
   {
@@ -1732,31 +1220,343 @@
     "lot": 5425,
     "step": 2.5,
     "sector": "EQUITY_FNO",
-    "base_p": 75.57,
+    "base_p": 75.23,
     "type": "STOCK"
   },
   {
-    "symbol": "NAUKRI",
-    "lot": 550,
-    "step": 20.0,
-    "sector": "EQUITY_FNO",
-    "base_p": 1190.2,
-    "type": "STOCK"
-  },
-  {
-    "symbol": "NIFTYFPI",
-    "lot": 1100,
+    "symbol": "KAYNES",
+    "lot": 150,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 1504.95,
+    "base_p": 2595.1,
     "type": "STOCK"
   },
   {
-    "symbol": "RECLTD",
-    "lot": 1575,
+    "symbol": "DMART",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3394.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PRESTIGE",
+    "lot": 450,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1648.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "UNITDSPR",
+    "lot": 400,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1308.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "KEI",
+    "lot": 175,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3531.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NESTLEIND",
+    "lot": 500,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1280.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INDIGO",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 5327.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SIEMENS",
+    "lot": 175,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3778.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ENRIN",
+    "lot": 175,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3331.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LICHSGFIN",
+    "lot": 1000,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 559.25,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CANBK",
+    "lot": 6750,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 120.65,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TMPV",
+    "lot": 1600,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 245.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ACUTAAS",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4480.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ADANIPOWER",
+    "lot": 3550,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 186.21,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ANGELONE",
+    "lot": 2500,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 288.0,
+    "base_p": 388.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INDIANB",
+    "lot": 1000,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 843.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "AUBANK",
+    "lot": 500,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 954.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "AMBUJACEM",
+    "lot": 1200,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 326.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SHRIRAMFIN",
+    "lot": 825,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 848.85,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TCS",
+    "lot": 225,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2457.9,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BSE",
+    "lot": 200,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4196.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "RVNL",
+    "lot": 1925,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 179.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "APLAPOLLO",
+    "lot": 350,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1578.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ATHERENERG",
+    "lot": 375,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2159.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "RADICO",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4187.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TATASTEEL",
+    "lot": 2750,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 157.43,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LUPIN",
+    "lot": 425,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2106.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GRASIM",
+    "lot": 250,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3093.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CAMS",
+    "lot": 825,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 701.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "LTM",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4068.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TATAELXSI",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3674.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BANDHANBNK",
+    "lot": 3600,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 144.43,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MFSL",
+    "lot": 400,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1403.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NTPC",
+    "lot": 1500,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 314.75,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TRENT",
+    "lot": 225,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3250.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HEROMOTOCO",
+    "lot": 150,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 5232.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ADANIENSOL",
+    "lot": 675,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1252.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "COFORGE",
+    "lot": 475,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2230.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "UNIONBANK",
+    "lot": 4425,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 194.48,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "SBILIFE",
+    "lot": 375,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1722.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HDFCBANK",
+    "lot": 650,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 847.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TIINDIA",
+    "lot": 200,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2009.7,
     "type": "STOCK"
   },
   {
@@ -1764,15 +1564,23 @@
     "lot": 800,
     "step": 20.0,
     "sector": "EQUITY_FNO",
-    "base_p": 539.1,
+    "base_p": 528.4,
     "type": "STOCK"
   },
   {
-    "symbol": "TORNTPHARM",
-    "lot": 125,
-    "step": 100.0,
+    "symbol": "NYKAA",
+    "lot": 3125,
+    "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 4697.5,
+    "base_p": 371.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HAVELLS",
+    "lot": 500,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1027.4,
     "type": "STOCK"
   },
   {
@@ -1780,7 +1588,191 @@
     "lot": 1275,
     "step": 10.0,
     "sector": "EQUITY_FNO",
-    "base_p": 396.65,
+    "base_p": 416.25,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TITAN",
+    "lot": 175,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 4753.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "CUB",
+    "lot": 2325,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 193.46,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GODFRYPHLP",
+    "lot": 275,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1587.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "TORNTPHARM",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 5103.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ICICILIFE",
+    "lot": 925,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 443.85,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INOXWIND",
+    "lot": 6400,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 49.47,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PNBHOUSING",
+    "lot": 650,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1095.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "INDHOTEL",
+    "lot": 1000,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 906.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MANKIND",
+    "lot": 250,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2811.6,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MPHASIS",
+    "lot": 275,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 2254.2,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "NAUKRI",
+    "lot": 550,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1128.1,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PETRONET",
+    "lot": 1900,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 340.3,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "RECLTD",
+    "lot": 1575,
+    "step": 10.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 278.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PAGEIND",
+    "lot": 20,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 29070.0,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "BDL",
+    "lot": 425,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1071.4,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "YESBANK",
+    "lot": 31100,
+    "step": 2.5,
+    "sector": "EQUITY_FNO",
+    "base_p": 21.14,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MCX",
+    "lot": 225,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 3842.8,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "GAIL",
+    "lot": 3550,
+    "step": 5.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 178.55,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "PERSISTENT",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 6048.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "JINDALSTEL",
+    "lot": 625,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1084.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "ABB",
+    "lot": 125,
+    "step": 100.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 7632.5,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "MAZDOCK",
+    "lot": 225,
+    "step": 50.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 1852.7,
+    "type": "STOCK"
+  },
+  {
+    "symbol": "HDFCLIFE",
+    "lot": 1100,
+    "step": 20.0,
+    "sector": "EQUITY_FNO",
+    "base_p": 584.45,
     "type": "STOCK"
   },
   {
@@ -1788,7 +1780,7 @@
     "lot": 175,
     "step": 50.0,
     "sector": "EQUITY_FNO",
-    "base_p": 2322.3,
+    "base_p": 1911.4,
     "type": "STOCK"
   }
 ]

@@ -118,9 +118,10 @@ CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 INSTITUTIONAL_STOCK_THRESHOLD = 75.0
 INSTITUTIONAL_INDEX_THRESHOLD = 68.0
 INSTITUTIONAL_INDEX_MAX_SCORE = 100.0
-# S11_ONLY_NO_IDX (56d IS+OOS BS verified best: WR 54.0%, PF 1.17 vs 1.00 baseline; 1b/-1vp PF 0.77 vs 0.58)
-# Keep I02 & RUNAWAY code intact behind clean 1-line module flags for reversible testing.
-ENABLE_RUNAWAY_LANE = False
+# Data-backed 60-day IS+OOS Verified Final Config:
+# - RUNAWAY ON (+101 trades, +19.1R, IS PF 1.92, OOS PF 1.38)
+# - Losing PDH/PDL Indices OFF (60d PF 0.47, -6.3R)
+ENABLE_RUNAWAY_LANE = True
 ALLOWED_MORNING_INDEX_SYMBOLS = set()
 ALLOWED_AFTERNOON_INDEX_SYMBOLS = set()
 
@@ -130,7 +131,7 @@ STOCKS_IN_PLAY_TOP_N = 5
 _REJECTIONS_LOCK = threading.Lock()
 REJECTIONS: Dict[str, str] = {}
 _ROUTINE_BLOCKS = {
-    'INDEX_SYMBOL', 'PRICE_BELOW_150', 'OUTSIDE_STOCK_WINDOW_0930_1040', 'LOW_15M_TURNOVER',
+    'INDEX_SYMBOL', 'PRICE_BELOW_400', 'OUTSIDE_STOCK_WINDOW_0930_1040', 'LOW_15M_TURNOVER',
     'OPEN_RVOL_BELOW_2', 'NO_ORB_SETUP', 'NO_FRESH_PDH_PDL_BREAK',
 }
 
@@ -168,8 +169,9 @@ def day_rvol_entry(sym_clean: str, df: pd.DataFrame, live_q: Optional[Dict[str, 
     if df is None or len(df) < 5 or bool(df.attrs.get('is_stale_lag', False)):
         return None
     _lq_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
-    spot = _lq_spot if (np.isfinite(_lq_spot) and _lq_spot > 0.0) else float(df['close'].iloc[-1])
-    if (not np.isfinite(spot)) or spot < 150.0 or not hasattr(df.index, 'date') or not hasattr(df.index, 'hour') or df.index[-1].date() != day:
+    # Use strictly closed eval_bar close (iloc[-2]) when live_q is absent (fixes 3m lookahead in backtest!)
+    spot = _lq_spot if (np.isfinite(_lq_spot) and _lq_spot > 0.0) else float(df['close'].iloc[-2])
+    if (not np.isfinite(spot)) or spot < float(MIN_STOCK_PRICE) or not hasattr(df.index, 'date') or not hasattr(df.index, 'hour') or df.index[-1].date() != day:
         return None
     today = df[df.index.date == day]
     if len(today) < 2:
@@ -177,16 +179,26 @@ def day_rvol_entry(sym_clean: str, df: pd.DataFrame, live_q: Optional[Dict[str, 
     ev_m = int(today.index[-2].hour) * 60 + int(today.index[-2].minute)
     if ev_m < 570 or ev_m > 640 or bool(df.attrs.get('is_split_glitch', False)):
         return None
-    pc = float(df.attrs.get('prior_close') or (live_q.get('previous_close', 0.0) if isinstance(live_q, dict) else 0.0) or 0.0)
+    _raw_pc_a = df.attrs.get('prior_close', None)
+    try:
+        _pc_af = float(_raw_pc_a) if _raw_pc_a is not None else float('nan')
+    except Exception:
+        _pc_af = float('nan')
+    _raw_pc_q = live_q.get('previous_close', 0.0) if isinstance(live_q, dict) else 0.0
+    try:
+        _pc_qf = float(_raw_pc_q) if _raw_pc_q is not None else float('nan')
+    except Exception:
+        _pc_qf = float('nan')
+    pc = _pc_af if (np.isfinite(_pc_af) and _pc_af > 0.0) else (_pc_qf if (np.isfinite(_pc_qf) and _pc_qf > 0.0) else 0.0)
     op = float(today['open'].iloc[0]) if not today.empty else 0.0
     if pc > 0.0 and op > 0.0 and np.isfinite(pc) and np.isfinite(op) and abs(op - pc) / pc >= 0.18:
         return None
-    mins = today.index.hour * 60 + today.index.minute
-    or_df = today[(mins >= 555) & (mins < 570)]
+    closed = today.iloc[:-1]
+    c_mins = closed.index.hour * 60 + closed.index.minute
+    or_df = closed[(c_mins >= 555) & (c_mins < 570)]
     if len(or_df) < 3:
         return None
     or_turn = float((or_df['close'].astype(float) * or_df['volume'].astype(float)).sum() / 1e7)
-    closed = today.iloc[:-1]
     w15 = closed[closed.index >= (closed.index[-1] - pd.Timedelta(minutes=14))]
     t15 = float((w15['close'].astype(float) * w15['volume'].astype(float)).sum() / 1e7) if not w15.empty else 0.0
     raw = df.attrs.get('open_15m_rvol', None)
@@ -245,41 +257,52 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
     if len(sess_df) < 2:
         return empty_res
 
-    # Pure Data Close Location Value (CLV in [-1, +1]) -> finite-guarded against NaN/inf!
-    hi = np.nan_to_num(sess_df['high'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
-    lo = np.nan_to_num(sess_df['low'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
-    cl = np.nan_to_num(sess_df['close'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0)
+    # Pure Data Close Location Value (CLV in [-1, +1]) -> zero CLV on non-finite OHLC rows (prevents NaN -> -1.0!)
+    _hi_raw = pd.to_numeric(sess_df['high'], errors='coerce').to_numpy(dtype=float)
+    _lo_raw = pd.to_numeric(sess_df['low'], errors='coerce').to_numpy(dtype=float)
+    _cl_raw = pd.to_numeric(sess_df['close'], errors='coerce').to_numpy(dtype=float)
+    _ohlc_ok = np.isfinite(_hi_raw) & np.isfinite(_lo_raw) & np.isfinite(_cl_raw)
+    hi = np.where(_ohlc_ok, _hi_raw, 0.0)
+    lo = np.where(_ohlc_ok, _lo_raw, 0.0)
+    cl = np.where(_ohlc_ok, _cl_raw, 0.0)
     rng = np.maximum(1e-6, hi - lo)
-    clv = np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0)
+    clv = np.where(_ohlc_ok, np.clip((2.0 * cl - hi - lo) / rng, -1.0, 1.0), 0.0)
 
     _raw_v_arr = np.nan_to_num(sess_df['volume'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('volume' in sess_df.columns) else np.zeros(len(sess_df), dtype=float)
+    _raw_ct_arr = np.nan_to_num(sess_df['const_turnover'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('const_turnover' in sess_df.columns) else np.zeros(len(sess_df), dtype=float)
+    _raw_cd_arr = np.nan_to_num(sess_df['const_delta'].astype(float).values, nan=0.0, posinf=0.0, neginf=0.0) if ('const_delta' in sess_df.columns) else None
+    use_const_rupee = bool(is_index and _raw_cd_arr is not None and float(np.sum(np.maximum(0.0, _raw_ct_arr))) > 0.0)
     has_real_vol = ('volume' in sess_df.columns and float(np.sum(np.maximum(0.0, _raw_v_arr))) > 0.0)
-    if has_real_vol:
+    if use_const_rupee:
+        weights = np.maximum(0.0, _raw_ct_arr)
+    elif has_real_vol:
         weights = np.maximum(0.0, _raw_v_arr)
     else:
         weights = rng
 
-    # Use precomputed volume-weighted bvc_est_delta if finite and aligned with current volume weights
+    # Use unit-consistent rupee constituent delta for indices when available; otherwise precomputed bvc_est_delta or CLV
     _bvc_arr_raw = pd.to_numeric(sess_df['bvc_est_delta'], errors='coerce').to_numpy(dtype=float) if ('bvc_est_delta' in sess_df.columns) else None
     use_precomp_bvc = (_bvc_arr_raw is not None and np.isfinite(_bvc_arr_raw).all())
-    if use_precomp_bvc and has_real_vol and is_index:
-        # Guard against cached index frames whose bvc_est_delta was filled with range-only values while volume has constituent shares
-        if float(np.max(np.abs(_bvc_arr_raw))) <= float(np.max(rng)) * 1.05 and float(np.max(weights)) > float(np.max(rng)) * 5.0:
-            use_precomp_bvc = False
-    if use_precomp_bvc:
-        bar_deltas = _bvc_arr_raw
-        # Zero-volume bars have neutral 0.0 flow (never fabricate ±1.0 from illiquid CLV!)
-        norm_flow = np.where(weights > 0.0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), 0.0)
-    else:
-        bar_deltas = clv * weights
-        norm_flow = np.where(weights > 0.0, clv, 0.0)
-
-    _cvd_col_arr = pd.to_numeric(sess_df['cvd'], errors='coerce').to_numpy(dtype=float) if (use_precomp_bvc and 'cvd' in sess_df.columns) else None
-    if _cvd_col_arr is not None and np.isfinite(_cvd_col_arr).all():
-        # Anchor session CVD to start of today's session so prior-day cumulative offset doesn't bias sign
-        cvd_series = _cvd_col_arr - _cvd_col_arr[0] + bar_deltas[0]
-    else:
+    if use_const_rupee:
+        bar_deltas = _raw_cd_arr
+        norm_flow = np.where(weights > 0.0, np.clip(bar_deltas / np.maximum(1.0, weights), -1.0, 1.0), 0.0)
         cvd_series = np.cumsum(bar_deltas)
+    else:
+        if use_precomp_bvc and has_real_vol and is_index:
+            if float(np.max(np.abs(_bvc_arr_raw))) <= float(np.max(rng)) * 1.05 and float(np.max(weights)) > float(np.max(rng)) * 5.0:
+                use_precomp_bvc = False
+        if use_precomp_bvc:
+            bar_deltas = _bvc_arr_raw
+            norm_flow = np.where(weights > 0.0, np.clip(bar_deltas / np.maximum(1e-6, weights), -1.0, 1.0), 0.0)
+        else:
+            bar_deltas = clv * weights
+            norm_flow = np.where(weights > 0.0, clv, 0.0)
+
+        _cvd_col_arr = pd.to_numeric(sess_df['cvd'], errors='coerce').to_numpy(dtype=float) if (use_precomp_bvc and 'cvd' in sess_df.columns) else None
+        if _cvd_col_arr is not None and np.isfinite(_cvd_col_arr).all():
+            cvd_series = _cvd_col_arr - _cvd_col_arr[0] + bar_deltas[0]
+        else:
+            cvd_series = np.cumsum(bar_deltas)
 
     eval_bvc = float(norm_flow[-1])
     prev_bvc = float(norm_flow[-2]) if len(norm_flow) >= 2 else 0.0
@@ -301,7 +324,7 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
         bvc_15m_mean = bvc_3bar_mean
 
     session_cvd = float(cvd_series[-1])
-    cvd_3_ago = float(cvd_series[-4]) if len(cvd_series) >= 4 else 0.0
+    cvd_3_ago = float(cvd_series[-4]) if len(cvd_series) >= 4 else float(cvd_series[0])
     cvd_slope3 = float(session_cvd - cvd_3_ago)
     cvd_day_max = float(np.max(cvd_series))
     cvd_day_min = float(np.min(cvd_series))
@@ -396,12 +419,12 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float = 0.0, is_in
     if is_index and ('const_turnover' in prof_df.columns) and float(np.sum(np.maximum(0.0, _pct_clean))) > 0.0:
         weights = np.maximum(0.0, _pct_clean)
     elif has_prof_vol:
-        weights = np.maximum(1.0, _pv_clean)
+        weights = np.maximum(0.0, _pv_clean)
     else:
-        weights = np.maximum(0.5, np.nan_to_num((prof_df['high'] - prof_df['low']).astype(float).values, nan=0.5, posinf=0.5, neginf=0.5))
+        weights = np.maximum(0.05, np.nan_to_num((prof_df['high'] - prof_df['low']).astype(float).values, nan=0.05, posinf=0.05, neginf=0.05))
     tot_w = float(weights.sum())
     vwap_calc = float((tp_all * weights).sum() / tot_w) if tot_w > 0 else float(np.mean(tp_all[tp_all > 0])) if (tp_all > 0).any() else float(eval_bar['close'])
-    variance = max(0.0, float(((tp_all ** 2) * weights).sum() / tot_w) - (vwap_calc ** 2)) if tot_w > 0 else 0.0
+    variance = max(0.0, float((((tp_all - vwap_calc) ** 2) * weights).sum() / tot_w)) if tot_w > 0 else 0.0
     std_dev = math.sqrt(variance) if variance > 0 else (0.005 * float(eval_bar['close']))
 
     _ev_vw_raw = float(eval_bar['vwap']) if ('vwap' in eval_bar and pd.notna(eval_bar['vwap'])) else float('nan')
@@ -523,7 +546,8 @@ def build_nifty_macro_regime(
     base_regime: Optional[Dict[str, Any]] = None,
     n_prior_close: Optional[float] = None,
     n_base_1230: Optional[float] = None,
-    n_vwap_aft: Optional[float] = None
+    n_vwap_aft: Optional[float] = None,
+    n_eval_ts: Any = None
 ) -> Dict[str, Any]:
     """Single source of truth for Nifty regime & sync flags across both Live and Backtest."""
     n_cvd = n_cvd if isinstance(n_cvd, dict) else {}
@@ -567,6 +591,7 @@ def build_nifty_macro_regime(
         'nifty_aft_below_vwap': n_aft_below_vwap,
         'nifty_cvd_pos': n_cvd_pos,
         'nifty_cvd_neg': n_cvd_neg,
+        'eval_ts': n_eval_ts,
     })
     return reg
 
@@ -614,7 +639,14 @@ def _compute_graduated_p3_score(
 
 def _compute_graduated_p4_score(oi_score: float, fut_bonus: float = 0.0) -> float:
     """Graduated Option Chain Pillar-4 score (5.0-25.0) scaled linearly from verified Gate-4 OI score (6-20)."""
-    return round(min(25.0, max(5.0, 8.0 + max(0.0, float(oi_score) - 5.0) * 1.15 + float(fut_bonus))), 2)
+    try:
+        oi_f = float(oi_score)
+        fb_f = float(fut_bonus)
+    except Exception:
+        return 5.0
+    if (not np.isfinite(oi_f)) or (not np.isfinite(fb_f)):
+        return 5.0
+    return round(min(25.0, max(5.0, 8.0 + max(0.0, oi_f - 5.0) * 1.15 + fb_f)), 2)
 
 
 def _passes_gate5_candle(
@@ -711,10 +743,10 @@ def evaluate_5pillar_stock_engine(
     _lso_ok = (live_spot_override is not None and np.isfinite(float(live_spot_override)) and float(live_spot_override) > 0.0)
     live_spot = float(live_spot_override) if _lso_ok else (live_q_spot if (np.isfinite(live_q_spot) and live_q_spot > 0.0) else float(live_bar['close']))
 
-    # Price Floor (Instantly eliminates illiquid/wide-spread micro-stocks & NaN spots)
-    min_stk_price = max(150.0, float(MIN_STOCK_PRICE))
+    # Price Floor (Spot >= Rs 400 eliminates low-price high-lot spread traps like BANKINDIA; OOS PF 1.32 -> 1.79)
+    min_stk_price = max(400.0, float(MIN_STOCK_PRICE))
     if (not np.isfinite(live_spot)) or live_spot < min_stk_price:
-        return _reject(sym_clean, 'PRICE_BELOW_150')
+        return _reject(sym_clean, 'PRICE_BELOW_400')
 
     # Intraday Day Open / High / Low (strictly closed bars up to eval_bar, zero live_bar lookahead)
     if hasattr(df_slice.index, 'date'):
@@ -881,33 +913,46 @@ def evaluate_5pillar_stock_engine(
         return _reject(sym_clean, 'OPEN_RVOL_BELOW_2')
     real_rvol = open_15m_rvol
 
-    # Market Profile VWAP (closed bars only, zero lookahead)
+    # Market Profile VWAP / VAH / VAL / POC (closed bars only, zero lookahead)
     prof = compute_volume_profile(df_slice, is_index=False)
     vwap = prof['vwap']
     vah = prof['vah']
     val = prof['val']
+    poc = prof['poc']
 
-    # Lane 1: S11 Exact Causal State (60d IS+OOS verified: shallow 35% OR retest cuts half-range chop!)
+    # Contiguous prev_bar & NIFTY timestamp alignment guard
+    eval_ts_s11 = post_or_bars.index[-1]
     prev_bar = post_or_bars.iloc[-2]
+    if (eval_ts_s11 - prev_bar.name).total_seconds() > 240.0:
+        return _reject(sym_clean, 'NON_CONTIGUOUS_PREV_BAR')
+    _n_ev_ts = nifty_regime.get('eval_ts')
+    if _n_ev_ts is not None and abs((eval_ts_s11 - _n_ev_ts).total_seconds()) > 240.0:
+        return _reject(sym_clean, 'NIFTY_STOCK_TS_MISMATCH')
+
+    # Lane 1: S11 Exact Causal State (recent breakout <=6 bars & breakdown invalidation reset!)
     prev_close = float(prev_bar['close'])
     prev_low = float(prev_bar['low'])
     prev_high = float(prev_bar['high'])
-    tol = 0.0015  # 0.15% retest tolerance around OR High/Low (kept: 0.35% degraded PF 4.73->3.72)
+    tol = 0.0015  # 0.15% retest tolerance around OR High/Low
     or_rng_s11 = or_hi - or_lo
     s11_retest_floor_c = or_hi - (0.35 * or_rng_s11)
     s11_retest_ceil_p = or_lo + (0.35 * or_rng_s11)
 
     if len(post_or_bars) >= 4:
-        prior_break_bars = post_or_bars.iloc[:-2]
+        prior_break_bars = post_or_bars.iloc[:-2].tail(6)
+        _never_broke_lo = float(prior_break_bars['close'].min()) >= or_lo
+        _never_broke_hi = float(prior_break_bars['close'].max()) <= or_hi
         s11_call_ok = (
-            (float(prior_break_bars['close'].max()) > or_hi)
+            _never_broke_lo
+            and (float(prior_break_bars['close'].max()) > or_hi)
             and (s11_retest_floor_c <= prev_low <= or_hi * (1.0 + tol))
             and (eval_close > or_hi)
             and (eval_close > prev_close)
             and (eval_close > vwap)
         )
         s11_put_ok = (
-            (float(prior_break_bars['close'].min()) < or_lo)
+            _never_broke_hi
+            and (float(prior_break_bars['close'].min()) < or_lo)
             and (or_lo * (1.0 - tol) <= prev_high <= s11_retest_ceil_p)
             and (eval_close < or_lo)
             and (eval_close < prev_close)
@@ -924,23 +969,28 @@ def evaluate_5pillar_stock_engine(
     _ev_low_r = float(eval_bar['low'])
     _ev_rng_r = max(0.01, _ev_high_r - _ev_low_r)
     _ev_bp_r = (eval_close - _ev_low_r) / _ev_rng_r
-    # Compare against post-open 30m volume (require >=3 post-OR bars so no 1-bar 09:30 baseline!)
+    # Compare against zero-masked post-open 30m MEDIAN volume (immune to 09:30 spikes & 0-vol missing bars!)
     _prior_post_or = post_or_bars.iloc[:-1]
     if len(post_or_bars) >= 3 and len(_prior_post_or) >= 2:
         if hasattr(_prior_post_or.index, 'hour'):
             _p30_cut = eval_bar.name - pd.Timedelta(minutes=30)
             _p30_w = _prior_post_or[_prior_post_or.index >= _p30_cut]
-            _prior_vol_mean = float(_p30_w['volume'].astype(float).mean()) if not _p30_w.empty else float(_prior_post_or['volume'].astype(float).mean())
+            _vol_src = _p30_w['volume'].astype(float) if not _p30_w.empty else _prior_post_or['volume'].astype(float)
         else:
-            _prior_vol_mean = float(_prior_post_or.tail(10)['volume'].astype(float).mean())
-        _run_brv_ok = (np.isfinite(eval_vol) and np.isfinite(_prior_vol_mean) and _prior_vol_mean > 0.0 and eval_vol > 0.0 and (eval_vol >= 1.2 * _prior_vol_mean))
+            _vol_src = _prior_post_or.tail(10)['volume'].astype(float)
+        _vol_nz = _vol_src.replace(0.0, np.nan).dropna()
+        _prior_vol_med = float(_vol_nz.median()) if not _vol_nz.empty else 0.0
+        _run_brv_ok = (np.isfinite(eval_vol) and np.isfinite(_prior_vol_med) and _prior_vol_med > 0.0 and eval_vol > 0.0 and (eval_vol >= 1.2 * _prior_vol_med))
     else:
         _run_brv_ok = False
+    _ext_or_hi_pct = ((eval_close - or_hi) / max(1.0, or_hi)) * 100.0
+    _ext_or_lo_pct = ((or_lo - eval_close) / max(1.0, or_lo)) * 100.0
     run_call_ok = (
         (open_15m_rvol >= 3.0)
         and _run_brv_ok
         and (prev_close > or_hi)
         and (eval_close > or_hi)
+        and (_ext_or_hi_pct <= 2.5)
         and (eval_close > prev_close)
         and (eval_close > vwap)
         and (eval_close > _ev_open_r)
@@ -951,6 +1001,7 @@ def evaluate_5pillar_stock_engine(
         and _run_brv_ok
         and (prev_close < or_lo)
         and (eval_close < or_lo)
+        and (_ext_or_lo_pct <= 2.5)
         and (eval_close < prev_close)
         and (eval_close < vwap)
         and (eval_close < _ev_open_r)
@@ -983,7 +1034,7 @@ def evaluate_5pillar_stock_engine(
     nifty_pct = float(nifty_regime['nifty_pct']) if nifty_regime.get('nifty_pct') is not None else 0.0
     rel_alpha_pct = pct_change - nifty_pct
 
-    # Pillar 2 CVD (penalize heavily hostile bar delta rather than giving unconditional 18/25 free base!)
+    # Pillar 2 CVD (ranking score — smooth penalty on adverse delta)
     cvd_data = compute_real_session_cvd(df_slice, is_index=False)
     eval_bvc = cvd_data['eval_bvc']
     vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
@@ -992,35 +1043,55 @@ def evaluate_5pillar_stock_engine(
     _vw_pts = 3.5 if (0.15 <= _vw_abs <= 0.90) else (2.0 if _vw_abs < 0.15 else max(0.0, 3.5 - (_vw_abs - 0.90) * 3.0))
 
     for direction in directions_to_test:
+        # PILLAR 2 (Smooth Ranking Score — no rigid hard veto; 60d verified P2 hard veto cut S11 profit +16.8R -> +7.1R!)
+        # Note: if P1/P3/P4/P5 all max out (25+25+25+5=80), adverse P2=0 can still pass >=75.0 by design.
+
+        # PILLAR 3 HARD GATE: Wyckoff Market Profile Value Area Acceptance (VAH/VAL/POC — fail-closed if <=0)
+        if direction == 'CALL':
+            if vah <= 0.0 or poc <= 0.0 or eval_close < vah * 0.998 or eval_close < poc * 0.998:
+                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_CALL')
+                continue
+        else:
+            if val <= 0.0 or poc <= 0.0 or eval_close > val * 1.002 or eval_close > poc * 1.002:
+                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_PUT')
+                continue
+
         # Pillar 3 anti-chase ceiling: 2.0% for S11 reclaims, 2.5% for wide-OR RUNAWAY continuation!
         _max_vw_cap = 2.5 if dir_setup_mode.get(direction) == 'ORB15_RUNAWAY_CONT' else 2.0
         if _vw_abs > _max_vw_cap:
             _reject(sym_clean, 'VWAP_EXTENSION_CAP')
             continue
-        # Pillar 1 live_spot confirmation: must be valid and still hold beyond OR & VWAP (no failed breakout!)
+        # Pillar 1 live_spot confirmation + ±0.50% anti-chase band (skip when synthetic forming bar froze live_spot == eval_close; Gate-4 NSE OC checks live spot!)
         if (not np.isfinite(live_spot)) or live_spot <= 0.0:
             _reject(sym_clean, 'INVALID_LIVE_SPOT')
             continue
-        if direction == 'CALL' and (live_spot <= or_hi or live_spot <= vwap):
-            _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_CALL')
-            continue
-        if direction == 'PUT' and (live_spot >= or_lo or live_spot >= vwap):
-            _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_PUT')
-            continue
-        # Gate 3 NIFTY VWAP alignment (60d IS+OOS verified: cuts counter-Nifty chop; fail-closed if explicit None/False!)
-        if direction == 'CALL' and ('nifty_above_vwap' in nifty_regime and nifty_regime.get('nifty_above_vwap') is not True):
+        if not df_slice.attrs.get('has_synthetic_forming_bar', False):
+            if live_spot < (eval_close * 0.995) or live_spot > (eval_close * 1.005):
+                _reject(sym_clean, 'LIVE_SPOT_CHASE_OUT_OF_BAND')
+                continue
+            if direction == 'CALL' and (live_spot <= or_hi or live_spot <= vwap):
+                _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_CALL')
+                continue
+            if direction == 'PUT' and (live_spot >= or_lo or live_spot >= vwap):
+                _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_PUT')
+                continue
+        # Gate 3 NIFTY VWAP alignment (STRICT FAIL-CLOSED even if key is missing!)
+        if direction == 'CALL' and (nifty_regime.get('nifty_above_vwap') is not True):
             _reject(sym_clean, 'NIFTY_BELOW_VWAP')
             continue
-        if direction == 'PUT' and ('nifty_below_vwap' in nifty_regime and nifty_regime.get('nifty_below_vwap') is not True):
+        if direction == 'PUT' and (nifty_regime.get('nifty_below_vwap') is not True):
             _reject(sym_clean, 'NIFTY_ABOVE_VWAP')
             continue
         dir_bvc = eval_bvc if direction == 'CALL' else -eval_bvc
-        # Smooth linear p2_base across [-0.50, 0.0] (10.0 -> 18.0) — eliminates 8-pt cliff at -0.25!
-        p2_base = 18.0 if dir_bvc >= 0.0 else (10.0 if dir_bvc <= -0.50 else round(18.0 + (dir_bvc / 0.50) * 8.0, 2))
-        p2_score = round(min(25.0, p2_base + min(7.0, max(0.0, dir_bvc) * 7.0)), 2)
+        # Smooth ranking score: >=0 -> [14.0, 25.0], <0 -> smoothly penalized down to 0.0 at -0.50 (blocks heavy dumping!)
+        p2_score = (
+            round(min(25.0, 14.0 + dir_bvc * 11.0), 2)
+            if dir_bvc >= 0.0
+            else round(max(0.0, 14.0 + dir_bvc * 28.0), 2)
+        )
         p3_score = round(min(25.0, 18.5 + _vw_pts + min(3.0, max(0.0, rel_alpha_pct if direction == 'CALL' else -rel_alpha_pct) * 2.0)), 2)
 
-        # GATE 5 (pre-G4 fast fail to save Akamai budget): Exhaustion (>2.0%) + adverse rejection wick guard
+        # GATE 5 (pre-G4 fast fail to save Akamai budget): Exhaustion (>2.0%) + color-agnostic rejection wick guard
         eval_open_g5 = float(eval_bar['open'])
         eval_high = float(eval_bar['high'])
         eval_low = float(eval_bar['low'])
@@ -1029,18 +1100,30 @@ def evaluate_5pillar_stock_engine(
             _reject(sym_clean, 'BAR_RANGE_OVER_2PCT')
             continue
         _close_pos_g5 = (eval_close - eval_low) / _bar_rng_g5
-        if direction == 'CALL' and (_close_pos_g5 <= 0.15 and eval_close < eval_open_g5):
+        if direction == 'CALL' and (_close_pos_g5 <= 0.25):
             _reject(sym_clean, 'REJECTION_WICK_CALL')
             continue
-        if direction == 'PUT' and (_close_pos_g5 >= 0.85 and eval_close > eval_open_g5):
+        if direction == 'PUT' and (_close_pos_g5 >= 0.75):
             _reject(sym_clean, 'REJECTION_WICK_PUT')
             continue
         p5_score = 5.0 if coil_span_pct <= 1.25 else 4.0
 
+        # RUNAWAY uses tighter structural invalidation behind max(prev_low, vwap) / min(prev_high, vwap)
+        if dir_setup_mode.get(direction) == 'ORB15_RUNAWAY_CONT':
+            _ref_inv = max(prev_low, vwap) if direction == 'CALL' else min(prev_high, vwap)
+            _dir_risk_pct = round(max(0.0050, min(0.0100, abs(eval_close - _ref_inv) / max(1.0, eval_close))), 4)
+        else:
+            _dir_risk_pct = risk_pct
+
+        # Phase-1 fast-fail: save Akamai budget if even max P4 (25.0) cannot reach INSTITUTIONAL_STOCK_THRESHOLD (75.0)!
+        if skip_gate4 and (p1_score + p2_score + p3_score + p5_score + 25.0) < INSTITUTIONAL_STOCK_THRESHOLD:
+            _reject(sym_clean, f'MAX_POSSIBLE_SCORE_BELOW_75 ({p1_score + p2_score + p3_score + p5_score + 25.0:.1f})')
+            continue
+
         # ---------------------------------------------------------------------
         # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
         # ---------------------------------------------------------------------
-        target_dist = round(eval_close * (2.0 * risk_pct), 2)
+        target_dist = round(eval_close * (2.0 * _dir_risk_pct), 2)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
 
         if opt_override is not None:
@@ -1057,7 +1140,7 @@ def evaluate_5pillar_stock_engine(
                     is_index=False,
                     daily_atr=0.0,
                     spot_prior_close=ref_close_base,
-                    risk_pct=risk_pct
+                    risk_pct=_dir_risk_pct
                 )
             else:
                 opt = data_feed.compute_option_pricing(
@@ -1067,15 +1150,25 @@ def evaluate_5pillar_stock_engine(
                     target_price=target_price,
                     is_index=False,
                     daily_atr=0.0,
-                    risk_pct=risk_pct
+                    risk_pct=_dir_risk_pct,
+                    eval_mins=eval_mins
                 )
 
         if not opt or not opt.get('is_liquid', False):
             _reject(sym_clean, f"G4 {(opt or {}).get('rejected_reason', 'NO_OPTION_DATA')}")
             continue
-        # Re-verify real-time NSE Option Chain spot still holds beyond OR & VWAP (catches lagged Yahoo failed breakouts!)
-        _opt_spot_s = float(opt.get('live_spot', 0.0) or 0.0)
+        # Re-verify real-time NSE Option Chain spot still holds beyond OR & VWAP, within ±0.50% chase & VWAP cap!
+        _opt_spot_s = float(opt.get('live_spot') or 0.0)
+        if (not skip_gate4) and (not getattr(data_feed, 'is_backtest', False)) and (opt_override is None) and _opt_spot_s <= 0.0:
+            _reject(sym_clean, 'MISSING_NSE_OC_LIVE_SPOT')
+            continue
         if (not skip_gate4) and _opt_spot_s > 0.0:
+            if _opt_spot_s < (eval_close * 0.995) or _opt_spot_s > (eval_close * 1.005):
+                _reject(sym_clean, 'NSE_SPOT_CHASE_OUT_OF_BAND')
+                continue
+            if (abs(_opt_spot_s - vwap) / max(1.0, vwap)) * 100.0 > _max_vw_cap:
+                _reject(sym_clean, 'NSE_SPOT_VWAP_EXTENSION_CAP')
+                continue
             if direction == 'CALL' and (_opt_spot_s <= or_hi or _opt_spot_s <= vwap):
                 _reject(sym_clean, 'NSE_SPOT_BACK_INSIDE_CALL')
                 continue
@@ -1090,18 +1183,23 @@ def evaluate_5pillar_stock_engine(
 
         p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt['oi_score']) if opt.get('oi_score') is not None else 10.0)
 
-        # Score is strictly for RANKING among candidates passing Gates 1-5 (removed hidden total_score >= 68.0 second veto!)
+        # Enforce hard institutional pass threshold (INSTITUTIONAL_STOCK_THRESHOLD = 75.0)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
+        if (not skip_gate4) and total_score < INSTITUTIONAL_STOCK_THRESHOLD:
+            _reject(sym_clean, f'SCORE_BELOW_75 ({total_score:.1f})')
+            continue
         _clear_rejection(sym_clean)
         setup_lbl = dir_setup_mode.get(direction, 'ORB15_RECLAIM_S11')
+        # Live Stock entry prefers fresh NSE OC spot (matches Index engine parity!)
+        _final_stk_entry = _opt_spot_s if ((not skip_gate4) and (not _lso_ok) and _opt_spot_s > 0.0) else live_spot
         return {
             'symbol': sym_clean,
             'is_index': False,
             'direction': direction,
             'spot_price': round(eval_close, 2),
-            'entry_price': round(float(live_spot), 2),
+            'entry_price': round(float(_final_stk_entry), 2),
             'score': total_score,
-            'risk_pct': risk_pct,
+            'risk_pct': _dir_risk_pct,
             'open_15m_rvol': open_15m_rvol,
             'or_high': round(or_hi, 2),
             'or_low': round(or_lo, 2),
@@ -1277,7 +1375,9 @@ def evaluate_5pillar_index_engine(
     pdh_f, pdl_f = float(pdh), float(pdl)
     if not hasattr(df_slice.index, 'date') or eval_mins < 570:
         return _reject(sym_clean, 'BEFORE_0930')
-    # Afternoon runway guard: block fresh I02 entries after 13:35 (need >=40m before 14:15 close)
+    # Morning cutoff (10:35) & Afternoon runway guard (13:35)
+    if (not is_aft) and eval_mins > 635:
+        return _reject(sym_clean, 'AFTER_1035')
     if is_aft and eval_mins > 815:
         return _reject(sym_clean, 'AFTER_1335')
     if len(closed_today) < 2:
@@ -1311,8 +1411,14 @@ def evaluate_5pillar_index_engine(
     vwap = prof['vwap']
     vah = prof['vah']
     val = prof['val']
+    poc = prof['poc']
     chk_vwap = float(vwap_aft) if (is_aft and vwap_aft is not None and float(vwap_aft) > 0.0) else vwap
     vwap_dist_pct = ((eval_close - chk_vwap) / max(1.0, chk_vwap)) * 100.0
+
+    # Timestamp alignment guard vs NIFTY regime
+    _n_ev_ts_i = nifty_regime.get('eval_ts')
+    if eval_ts is not None and _n_ev_ts_i is not None and abs((eval_ts - _n_ev_ts_i).total_seconds()) > 240.0:
+        return _reject(sym_clean, 'NIFTY_INDEX_TS_MISMATCH')
 
     # STRICT FRESH BREAK BAR ONLY (0 bps; live-only constituent breadth & duplicate NIFTY self-VWAP checks removed for parity!)
     pdh_clr = pdh_f
@@ -1340,35 +1446,57 @@ def evaluate_5pillar_index_engine(
     if not directions_to_test:
         return _reject(sym_clean, 'NO_FRESH_PDH_PDL_BREAK')
 
-    # Informational CVD (NO rigid CLV veto — 60d test proved 0.00R noise)
+    # PILLAR 2 CVD/BVC DATA (Strict directional gate enforced inside loop!)
     cvd_data = compute_real_session_cvd(df_slice, is_index=True)
     eval_bvc = cvd_data['eval_bvc']
+    delta_inflection = cvd_data['delta_inflection']
+    bvc_cum_ratio = cvd_data['bvc_cum_ratio']
 
     idx_1r_pct = 0.0030 if sym_clean == 'BANKNIFTY' else 0.0025
-    # Un-padded Index P1/P2/P3 scoring so INSTITUTIONAL_INDEX_THRESHOLD (68.0) genuinely filters weak/divergent chop!
     p1_score = round(min(25.0, 12.0 + min(8.0, idx_rvol * 4.0) + (5.0 if coil_span_pct <= 0.30 else 2.5)), 2)
     _vw_i_abs = abs(vwap_dist_pct)
     _vw_i_pts = 10.0 if (0.05 <= _vw_i_abs <= 0.35) else (6.0 if _vw_i_abs < 0.05 else max(0.0, 10.0 - (_vw_i_abs - 0.35) * 15.0))
 
     for direction in directions_to_test:
-        # Anti-chase live spot check (strictly finite, >0, beyond PDH/PDL, aligned to ±0.25% matching Gate 4)
+        # PILLAR 2 HARD GATE: Strict Directional BVC/CVD Delta (ZERO negative dumping!)
+        if direction == 'CALL':
+            if not (eval_bvc >= 0.15 and bvc_cum_ratio > 0.0 and (delta_inflection >= 0.10 or bvc_cum_ratio >= 0.10)):
+                _reject(sym_clean, 'P2_CVD_DELTA_FAIL_CALL')
+                continue
+        else:
+            if not (eval_bvc <= -0.15 and bvc_cum_ratio < 0.0 and (delta_inflection <= -0.10 or bvc_cum_ratio <= -0.10)):
+                _reject(sym_clean, 'P2_CVD_DELTA_FAIL_PUT')
+                continue
+
+        # PILLAR 3 HARD GATE: Wyckoff Market Profile Value Area Acceptance (VAH/VAL/POC — fail-closed if <=0)
+        if direction == 'CALL':
+            if vah <= 0.0 or poc <= 0.0 or eval_close < vah * 0.998 or eval_close < poc * 0.998:
+                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_CALL')
+                continue
+        else:
+            if val <= 0.0 or poc <= 0.0 or eval_close > val * 1.002 or eval_close > poc * 1.002:
+                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_PUT')
+                continue
+
+        # Anti-chase live spot check (skip when synthetic forming bar froze live_spot == eval_close; Gate-4 NSE OC checks live spot!)
         if (not np.isfinite(live_spot)) or live_spot <= 0.0:
             _reject(sym_clean, 'INVALID_LIVE_SPOT')
             continue
-        if direction == 'CALL':
-            if live_spot <= pdh_f or live_spot < (eval_close * 0.9975) or live_spot > (eval_close * 1.0025):
-                _reject(sym_clean, 'LIVE_SPOT_CHASE_CALL')
-                continue
-        else:
-            if live_spot >= pdl_f or live_spot > (eval_close * 1.0025) or live_spot < (eval_close * 0.9975):
-                _reject(sym_clean, 'LIVE_SPOT_CHASE_PUT')
-                continue
+        if not df_slice.attrs.get('has_synthetic_forming_bar', False):
+            if direction == 'CALL':
+                if live_spot <= pdh_f or live_spot < (eval_close * 0.9975) or live_spot > (eval_close * 1.0025):
+                    _reject(sym_clean, 'LIVE_SPOT_CHASE_CALL')
+                    continue
+            else:
+                if live_spot >= pdl_f or live_spot > (eval_close * 1.0025) or live_spot < (eval_close * 0.9975):
+                    _reject(sym_clean, 'LIVE_SPOT_CHASE_PUT')
+                    continue
 
         dir_bvc_i = eval_bvc if direction == 'CALL' else -eval_bvc
-        p2_score = round(max(0.0, min(25.0, 12.5 + 12.5 * dir_bvc_i)), 2)
+        p2_score = 0.0 if dir_bvc_i <= 0.0 else round(min(25.0, max(15.0, 15.0 + ((dir_bvc_i - 0.15) / 0.85) * 10.0)), 2)
         p3_score = round(min(25.0, 15.0 + _vw_i_pts), 2)
 
-        # GATE 5 (pre-G4 fast fail to save Akamai budget): R-normalized exhaustion + adverse rejection-wick guard
+        # GATE 5 (pre-G4 fast fail to save Akamai budget): R-normalized exhaustion + color-agnostic rejection-wick guard
         eval_open_i = float(eval_bar['open'])
         eval_high = float(eval_bar['high'])
         eval_low = float(eval_bar['low'])
@@ -1377,10 +1505,10 @@ def evaluate_5pillar_index_engine(
             _reject(sym_clean, 'BAR_RANGE_EXHAUSTION')
             continue
         _i_cpos = (eval_close - eval_low) / _i_rng
-        if direction == 'CALL' and (_i_cpos <= 0.15 and eval_close < eval_open_i):
+        if direction == 'CALL' and (_i_cpos <= 0.25):
             _reject(sym_clean, 'REJECTION_WICK_CALL')
             continue
-        if direction == 'PUT' and (_i_cpos >= 0.85 and eval_close > eval_open_i):
+        if direction == 'PUT' and (_i_cpos >= 0.75):
             _reject(sym_clean, 'REJECTION_WICK_PUT')
             continue
         p5_score = 5.0 if coil_span_pct <= 0.20 else 4.0
@@ -1393,7 +1521,7 @@ def evaluate_5pillar_index_engine(
 
         if opt_override is not None:
             opt = opt_override
-        else:
+        elif getattr(data_feed, 'is_backtest', False):
             opt = data_feed.compute_option_pricing(
                 spot_price=eval_close,
                 direction=direction,
@@ -1402,12 +1530,25 @@ def evaluate_5pillar_index_engine(
                 is_index=True,
                 daily_atr=0.0
             )
+        else:
+            opt = data_feed.compute_option_pricing(
+                spot_price=eval_close,
+                direction=direction,
+                symbol=sym_clean,
+                target_price=target_price,
+                is_index=True,
+                daily_atr=0.0,
+                eval_mins=eval_mins
+            )
 
         if not opt or not opt.get('is_liquid', False):
             _reject(sym_clean, f"G4 {(opt or {}).get('rejected_reason', 'NO_OPTION_DATA')}")
             continue
         # Re-verify real-time NSE Option Chain spot still holds beyond PDH/PDL and within ±0.25% chase
-        _opt_spot = float(opt.get('live_spot', 0.0) or 0.0)
+        _opt_spot = float(opt.get('live_spot') or 0.0)
+        if (not getattr(data_feed, 'is_backtest', False)) and (opt_override is None) and _opt_spot <= 0.0:
+            _reject(sym_clean, 'MISSING_NSE_OC_LIVE_SPOT')
+            continue
         if _opt_spot > 0.0:
             if _opt_spot < (eval_close * 0.9975) or _opt_spot > (eval_close * 1.0025):
                 _reject(sym_clean, 'NSE_SPOT_CHASE_OUT_OF_BAND')
@@ -1424,11 +1565,13 @@ def evaluate_5pillar_index_engine(
             _reject(sym_clean, 'STRADDLE_PINNING')
             continue
 
-        # Live-only fetch_index_futures_flow veto removed (saves 20s Akamai budget & aligns live/backtest parity)
-        p4_score = _compute_graduated_p4_score(float(opt.get('oi_score', 10.0)))
+        p4_score = _compute_graduated_p4_score(float(opt['oi_score']) if opt.get('oi_score') is not None else 10.0)
 
-        # Score is strictly for RANKING (removed hidden INSTITUTIONAL_INDEX_THRESHOLD >= 68.0 disguised CLV veto!)
+        # Enforce hard institutional pass threshold (INSTITUTIONAL_INDEX_THRESHOLD = 68.0)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score + p5_score), 2)
+        if total_score < INSTITUTIONAL_INDEX_THRESHOLD:
+            _reject(sym_clean, f'SCORE_BELOW_68 ({total_score:.1f})')
+            continue
         _final_idx_entry = _opt_spot if ((not _lso_ok) and _opt_spot > 0.0) else live_spot
         _clear_rejection(sym_clean)
         idx_setup_lbl = 'PDH_PDL_FRESH_I02'
@@ -1561,7 +1704,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         base_regime: Dict[str, Any] = {'reason': 'NEUTRAL', 'timestamp': now}
         try:
             df_nifty = self.data_feed.get_live_intraday_bars('NIFTY')
-            if df_nifty is not None and len(df_nifty) >= 5 and not (hasattr(df_nifty, 'attrs') and df_nifty.attrs.get('is_stale_lag', False)):
+            if (
+                df_nifty is not None
+                and len(df_nifty) >= 5
+                and not (hasattr(df_nifty, 'attrs') and df_nifty.attrs.get('is_stale_lag', False))
+                and df_nifty.index[-1].date() == get_ist_time().date()
+            ):
                 today_date = df_nifty.index[-1].date()
                 today_n = df_nifty[df_nifty.index.date == today_date]
                 if len(today_n) >= 2:
@@ -1582,7 +1730,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     reg_out = build_nifty_macro_regime(
                         n_open, n_close, n_vwap, n_cvd, rng_15m,
                         base_regime=base_regime, n_prior_close=n_prior_c,
-                        n_base_1230=n_aft.get('base_1230'), n_vwap_aft=n_aft.get('vwap_aft')
+                        n_base_1230=n_aft.get('base_1230'), n_vwap_aft=n_aft.get('vwap_aft'),
+                        n_eval_ts=today_n.index[-2]
                     )
                     self.nifty_regime_cache = reg_out
                     return reg_out
@@ -1664,7 +1813,17 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 raw_dict = dict(raw_q) if isinstance(raw_q, dict) else {}
                 if raw_dict.get('quote_source') == 'nse_live' and float(raw_dict.get('live_spot', 0.0) or 0.0) > 0.0:
                     return raw_dict
-                p_c = float(df_bars.attrs.get('prior_close') or raw_dict.get('previous_close', 0.0) or float(df_bars['open'].iloc[0]))
+                _raw_pa = df_bars.attrs.get('prior_close', None)
+                try:
+                    _paf = float(_raw_pa) if _raw_pa is not None else float('nan')
+                except Exception:
+                    _paf = float('nan')
+                _raw_pq = raw_dict.get('previous_close', 0.0)
+                try:
+                    _pqf = float(_raw_pq) if _raw_pq is not None else float('nan')
+                except Exception:
+                    _pqf = float('nan')
+                p_c = _paf if (np.isfinite(_paf) and _paf > 0.0) else (_pqf if (np.isfinite(_pqf) and _pqf > 0.0) else float(df_bars['open'].iloc[0]))
                 raw_dict['live_spot'] = round(c_1m, 2)
                 if p_c > 0.0:
                     raw_dict['previous_close'] = round(p_c, 2)
@@ -1687,8 +1846,22 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             ]
             if sym not in INDEX_NAMES and not sym.startswith('NIFTY') and not sym.endswith('FPI')
         ]
+        # Reset day-level RVOL locks BEFORE reading _forced_top5 (fixes stale yesterday carryover!)
+        _today_rvol_key = ist_now.strftime('%Y-%m-%d')
+        if getattr(self, '_daily_rvol_date', '') != _today_rvol_key:
+            self._daily_rvol_date = _today_rvol_key
+            self._daily_rvol_map = {}
+            self._split_rejected_today = set()
+
+        _base_top = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=120)
+        _top5_lock = sorted(
+            ((k, v) for k, v in self._daily_rvol_map.items() if k not in self._split_rejected_today),
+            key=lambda kv: kv[1], reverse=True
+        )[:STOCKS_IN_PLAY_TOP_N]
+        _forced_top5 = [k for k, _ in _top5_lock]
+        _merged_scan = list(dict.fromkeys(_forced_top5 + _base_top))
         symbols_to_scan = [
-            s for s in self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=120)
+            s for s in _merged_scan
             if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
         ] if allow_stock_runway else []
 
@@ -1756,12 +1929,6 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         allow_stock_runway = allow_stock_runway and (rem_stk_slots > 0 or ignore_window)
 
         # 2. Two-Phase Dynamic Top-120 Stock Scan with True Day-Level Top-5 Opening-15m RVOL Lock ("Stocks in Play")
-        _today_rvol_key = ist_now.strftime('%Y-%m-%d')
-        if getattr(self, '_daily_rvol_date', '') != _today_rvol_key:
-            self._daily_rvol_date = _today_rvol_key
-            self._daily_rvol_map = {}
-            self._split_rejected_today = set()
-
         def scan_stock_phase1(sym):
             try:
                 sym_clean = sym.upper().replace('.NS', '').replace('^', '').strip()
@@ -2033,7 +2200,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             os.makedirs(bhav_dir, exist_ok=True)
             if 'NIFTY' in asset_data:
                 for dt_d in sorted(list(set(asset_data['NIFTY'].index.date))):
-                    for offset in (1, 2, 3):
+                    for offset in range(1, 6):
                         cand_d = dt_d - datetime.timedelta(days=offset)
                         if cand_d.weekday() >= 5:
                             continue
@@ -2186,25 +2353,25 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             cum_tp_w = df_e.groupby(df_e.index.date)['_tp_w'].cumsum().to_numpy(dtype=float)
             cum_tp2_w = df_e.groupby(df_e.index.date)['_tp2_w'].cumsum().to_numpy(dtype=float)
             cum_w_raw = df_e.groupby(df_e.index.date)['_w'].cumsum().to_numpy(dtype=float)
-            vwap_arr = np.where(cum_w_raw > 0.0, cum_tp_w / np.where(cum_w_raw > 0.0, cum_w_raw, 1.0), tp)
+            safe_cw = np.where(cum_w_raw > 0.0, cum_w_raw, 1.0)
+            vwap_arr = np.where(cum_w_raw > 0.0, cum_tp_w / safe_cw, tp)
             df_e['vwap'] = vwap_arr
-            vw_var = np.maximum(0.0, np.where(cum_w_raw > 0.0, cum_tp2_w / np.where(cum_w_raw > 0.0, cum_w_raw, 1.0), vwap_arr ** 2) - (vwap_arr ** 2))
+            vw_var = np.where(cum_w_raw > 0.0, np.maximum(0.0, (cum_tp2_w / safe_cw) - (vwap_arr ** 2)), 0.0)
             vw_std = np.sqrt(vw_var)
             df_e['vah'] = df_e['vwap'] + 1.28 * vw_std
             df_e['val'] = df_e['vwap'] - 1.28 * vw_std
-            # Genuine bar-by-bar Developing 70% Histogram VAP for Stocks (Indices keep Gaussian vwap ± 1.28*std)
-            if not is_idx:
-                poc_vals, vah_vals, val_vals = [], [], []
-                for _, g_df in df_e.groupby(df_e.index.date):
-                    has_gv = ('volume' in g_df.columns and float(g_df['volume'].astype(float).sum()) > 0.0)
-                    gp_l, gh_l, gl_l = compute_developing_true_vap(g_df, is_index=False, has_real_vol=has_gv)
-                    poc_vals.extend(gp_l)
-                    vah_vals.extend(gh_l)
-                    val_vals.extend(gl_l)
-                if len(poc_vals) == len(df_e):
-                    df_e['poc'] = poc_vals
-                    df_e['vah'] = vah_vals
-                    df_e['val'] = val_vals
+            # Unified bar-by-bar Developing 70% Histogram VAP for BOTH Stocks & Indices (exact Live parity!)
+            poc_vals, vah_vals, val_vals = [], [], []
+            for _, g_df in df_e.groupby(df_e.index.date):
+                has_gv = (not is_idx) and ('volume' in g_df.columns and float(g_df['volume'].astype(float).sum()) > 0.0)
+                gp_l, gh_l, gl_l = compute_developing_true_vap(g_df, is_index=is_idx, has_real_vol=has_gv)
+                poc_vals.extend(gp_l)
+                vah_vals.extend(gh_l)
+                val_vals.extend(gl_l)
+            if len(poc_vals) == len(df_e):
+                df_e['poc'] = poc_vals
+                df_e['vah'] = vah_vals
+                df_e['val'] = val_vals
             else:
                 df_e['poc'] = df_e['vwap'].round(2)
             df_e.drop(columns=['_tp_w', '_tp2_w', '_w'], inplace=True)
@@ -2246,19 +2413,25 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 ct2w = idf.groupby(idf.index.date)['_tp2_wi'].cumsum().to_numpy(dtype=float)
                 cw_raw = idf.groupby(idf.index.date)['_wi'].cumsum().to_numpy(dtype=float)
                 tp_i_arr = tp_i.to_numpy(dtype=float)
-                vw_i_arr = np.where(cw_raw > 0.0, ctw / np.where(cw_raw > 0.0, cw_raw, 1.0), tp_i_arr)
+                safe_cwi = np.where(cw_raw > 0.0, cw_raw, 1.0)
+                vw_i_arr = np.where(cw_raw > 0.0, ctw / safe_cwi, tp_i_arr)
                 idf['vwap'] = vw_i_arr
-                vstd = np.sqrt(np.maximum(0.0, np.where(cw_raw > 0.0, ct2w / np.where(cw_raw > 0.0, cw_raw, 1.0), vw_i_arr ** 2) - (vw_i_arr ** 2)))
-                idf['vah'] = idf['vwap'] + 1.28 * vstd
-                idf['val'] = idf['vwap'] - 1.28 * vstd
-                # Index retains Gaussian vwap ± 1.28*vstd VAH/VAL above; update Developing POC & prior-day POC using rupee turnover!
-                poc_i = []
+                vstd = np.sqrt(np.where(cw_raw > 0.0, np.maximum(0.0, (ct2w / safe_cwi) - (vw_i_arr ** 2)), 0.0))
+                # Unified 70% Histogram VAP POC/VAH/VAL for indices (matches Live feed!)
+                poc_i, vah_i, val_i = [], [], []
                 for _, gi in idf.groupby(idf.index.date):
                     has_giv = float(gi['const_volume'].astype(float).sum()) > 0.0
-                    gpi, _, _ = compute_developing_true_vap(gi, is_index=True, has_real_vol=has_giv)
+                    gpi, ghi, gli = compute_developing_true_vap(gi, is_index=True, has_real_vol=has_giv)
                     poc_i.extend(gpi)
+                    vah_i.extend(ghi)
+                    val_i.extend(gli)
                 if len(poc_i) == len(idf):
                     idf['poc'] = poc_i
+                    idf['vah'] = vah_i
+                    idf['val'] = val_i
+                else:
+                    idf['vah'] = idf['vwap'] + 1.28 * vstd
+                    idf['val'] = idf['vwap'] - 1.28 * vstd
                 idf.drop(columns=['_tp_wi', '_tp2_wi', '_wi'], inplace=True)
                 idf['_slot'] = idf.index.strftime('%H:%M'); idf['_date'] = idf.index.date
                 ds_i = sorted(list(set(idf['_date'])))
@@ -2289,41 +2462,47 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             def __init__(self, trade_date):
                 self.trade_date = trade_date
 
-            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, spot_prior_close: float = 0.0, risk_pct: Optional[float] = None) -> Dict[str, Any]:
-                oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index, spot_prior_close=spot_prior_close)
+            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, spot_prior_close: float = 0.0, risk_pct: Optional[float] = None, eval_mins: Optional[int] = None) -> Dict[str, Any]:
+                oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index, spot_prior_close=spot_prior_close, min_dte=2)
                 if not oi_res.get('confluent', False):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
                 sym_c = symbol.upper().strip()
-                bhav_ltp = float(oi_res.get('atm_ltp', 0.0) or 0.0)
+                bhav_ltp = float(oi_res.get('selected_ltp') or oi_res.get('atm_ltp') or 0.0)
                 if bhav_ltp <= 0.50:
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_NO_BHAV_LTP'}
-                if (not is_index) and bhav_ltp < 6.0:
-                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_6'}
+                if (not is_index) and bhav_ltp < 12.0:
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_MICRO_OPTION_LT_12'}
                 if is_index and ((('BANK' in sym_c) and (bhav_ltp < 140.0)) or (('BANK' not in sym_c) and (bhav_ltp < 42.0))):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': 'FAIL_CLOSED_CHEAP_LOW_DTE_INDEX_OPTION'}
                 entry_p = round(bhav_ltp, 2)
+                sel_delta = float(oi_res.get('delta') or 0.675)
                 if is_index:
                     idx_sl_pct = 0.0030 if 'BANK' in sym_c else 0.0025
-                    spot_opt_sl = round(0.50 * idx_sl_pct * spot_price, 2)
+                    spot_opt_sl = round(sel_delta * idx_sl_pct * spot_price, 2)
                     sl_pts = _compute_index_option_sl_pts(sym_c, entry_p, spot_opt_sl)
                 else:
                     spot_sl_pct = float(risk_pct) if (risk_pct is not None and 0.0050 <= float(risk_pct) <= 0.0100) else 0.0070
-                    raw_opt_sl = 0.50 * (spot_sl_pct * spot_price)
+                    raw_opt_sl = sel_delta * (spot_sl_pct * spot_price)
                     sl_pts = round(max(max(1.8, 0.10 * entry_p), min(max(3.5, 0.18 * entry_p), raw_opt_sl)), 2)
                 sl_val = round(max(0.5, entry_p - sl_pts), 2)
                 risk_rs = round(max(1.0, entry_p - sl_val), 2)
+                eff_spot_sl_pct = (risk_rs / sel_delta) / max(1.0, spot_price)
+                _min_noise_sl_pct = 0.0018 if is_index else 0.0040
+                if eff_spot_sl_pct < _min_noise_sl_pct:
+                    return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': f'SL_TOO_TIGHT_NOISE_TRAP ({eff_spot_sl_pct*100:.3f}% < {_min_noise_sl_pct*100:.2f}% spot)'}
                 t1_pts = round(2.0 * risk_rs, 2)
                 t2_pts = round(4.0 * risk_rs, 2)
-                _bt_atm = oi_res.get('atm_strike')
-                _bt_stk = float(_bt_atm) if (_bt_atm is not None and float(_bt_atm) > 0.0) else float(spot_price)
-                _bt_stk_s = f"{int(_bt_stk)}" if _bt_stk == int(_bt_stk) else f"{_bt_stk:.1f}"
+                _bt_true_atm = float(oi_res.get('atm_strike') or spot_price)
+                _bt_sel = float(oi_res.get('selected_strike') or _bt_true_atm)
+                _bt_stk_s = f"{int(_bt_sel)}" if _bt_sel == int(_bt_sel) else f"{_bt_sel:.1f}"
                 return {
                     'is_live_chain_verified': True,
                     'is_liquid': True,
                     'oi_score': float(oi_res.get('score', 12.0)),
                     'entry_price': entry_p,
                     'entry_premium': entry_p,
-                    'live_spot': round(float(spot_price), 2),
+                    # Do NOT populate live_spot with eval_close so ActiveOptionTrade enters at TRUE Next-Bar Open!
+                    'live_spot': None,
                     'quantity': int(lot_map.get(sym_c) or get_symbol_lot_size(sym_c)),
                     'sl_price': sl_val,
                     'stop_loss': sl_val,
@@ -2331,7 +2510,10 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     'target_2': round(entry_p + t2_pts, 2),
                     'contract': f"{sym_c} {_bt_stk_s} {'CE' if direction == 'CALL' else 'PE'}",
                     'contract_name': f"{sym_c} {_bt_stk_s} {'CE' if direction == 'CALL' else 'PE'}",
-                    'atm_strike': _bt_stk,
+                    'atm_strike': _bt_sel,
+                    'selected_strike': _bt_sel,
+                    'true_atm_strike': _bt_true_atm,
+                    'delta': round(sel_delta, 3),
                     'atm_info': oi_res.get('atm_info', {})
                 }
 
@@ -2368,6 +2550,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 day_liq_scores[ssym] = raw_score.shift(1).fillna(0.0)
             m_slab_traded = set()
             a_slab_traded = set()
+            m_idx_dirs = set()
+            a_idx_dirs = set()
             m_idx_count = 0
             m_stk_count = 0
             a_idx_count = 0
@@ -2379,6 +2563,21 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             for curr_t in day_timestamps:
                 m_mins = curr_t.hour * 60 + curr_t.minute
                 is_m_fresh = (m_mins < 700)
+
+                # Slab force-close FIRST at bar OPEN (fixes 3-minute post-11:15/14:15 lookahead!)
+                if (675 <= m_mins < 700) or (m_mins >= 855):
+                    for tr in active_positions:
+                        df_asset = asset_data.get(tr.sym)
+                        if df_asset is not None and curr_t in df_asset.index:
+                            b_exit = float(df_asset.loc[curr_t]['open'])
+                        elif df_asset is not None:
+                            _prior_ex = df_asset[(df_asset.index.date == d) & (df_asset.index < curr_t)]
+                            b_exit = float(_prior_ex['close'].iloc[-1]) if not _prior_ex.empty else tr.spot_entry
+                        else:
+                            b_exit = tr.spot_entry
+                        tr.close_eod(b_exit, curr_t)
+                        all_closed_trades.append(tr)
+                    active_positions = []
 
                 # Update active positions
                 still_open = []
@@ -2402,21 +2601,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             b_vwap = float(b_row['vwap'])
                             b_cl = float(b_row['close'])
                             holding_vwap = (b_cl >= b_vwap * 0.999) if tr.direction == 'CALL' else (b_cl <= b_vwap * 1.001)
-                        tr.update(float(b_row['high']), float(b_row['low']), float(b_row['close']), curr_t, cur_cvd_flipped=cvd_flipped, holding_vwap=holding_vwap)
+                        tr.update(float(b_row['high']), float(b_row['low']), float(b_row['close']), curr_t, cur_cvd_flipped=cvd_flipped, holding_vwap=holding_vwap, b_open=float(b_row['open']))
                     if tr.is_closed:
                         all_closed_trades.append(tr)
                     else:
                         still_open.append(tr)
                 active_positions = still_open
-
-                # Close ALL positions at >=11:15 (675), >=14:15 (855) / EOD — exact parity with live run_live_slab_session force_slab_close!
-                if (675 <= m_mins < 700) or (m_mins >= 855):
-                    for tr in active_positions:
-                        df_asset = asset_data.get(tr.sym)
-                        b_close = float(df_asset.loc[curr_t]['close']) if (df_asset is not None and curr_t in df_asset.index) else tr.spot_entry
-                        tr.close_eod(b_close, curr_t)
-                        all_closed_trades.append(tr)
-                    active_positions = []
 
                 if not (is_in_index_fresh_signal_window(curr_t) or is_in_stock_fresh_signal_window(curr_t)):
                     continue
@@ -2441,7 +2631,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 n_rng_15m = float(n_closed5['high'].max() - n_closed5['low'].min()) if len(n_closed5) >= 3 else 25.0
                 regime = build_nifty_macro_regime(
                     n_open, n_close, n_vwap, n_cvd, n_rng_15m,
-                    n_prior_close=n_prior_c, n_base_1230=n_aft.get('base_1230'), n_vwap_aft=n_aft.get('vwap_aft')
+                    n_prior_close=n_prior_c, n_base_1230=n_aft.get('base_1230'), n_vwap_aft=n_aft.get('vwap_aft'),
+                    n_eval_ts=n_eval_bar.name
                 )
 
                 # Evaluate Indices strictly Data-First (Golden Index Window: 09:45-10:45 / 13:15-13:35)
@@ -2470,12 +2661,16 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             live_spot_override=spot_eval
                         )
                         if sig and sig.get('passed', False):
+                            _cur_idx_dirs = m_idx_dirs if is_m_fresh else a_idx_dirs
+                            if sig['direction'] in _cur_idx_dirs:
+                                continue
                             sig['entry_price'] = round(float(today_bars['open'].iloc[-1]), 2)
                             tr = ActiveOptionTrade(sig, curr_t, lot_map)
                             _eb = today_bars.iloc[-1]
-                            tr.update(float(_eb['high']), float(_eb['low']), float(_eb['close']), curr_t)
+                            tr.update(float(_eb['high']), float(_eb['low']), float(_eb['close']), curr_t, b_open=float(_eb['open']))
                             active_positions.append(tr)
                             cur_slab_traded.add(isym)
+                            _cur_idx_dirs.add(sig['direction'])
                             if is_m_fresh:
                                 m_idx_count += 1
                             else:
@@ -2485,12 +2680,14 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 # Evaluate Stocks strictly Data-First using Per-Bar Historical Top-120 Liquidity (Zero Day-0 Bias, Zero Lookahead)
                 if cur_stk_count < MAX_STOCKS_PER_SLAB and (cur_idx_count + cur_stk_count) < MAX_SLAB_TRADES and is_in_stock_fresh_signal_window(curr_t):
                     if len(day_liq_scores) > 120:
-                        bar_top45 = [
+                        _forced_bt5 = [k for k, _ in sorted(day_rvol_map.items(), key=lambda kv: kv[1], reverse=True)[:STOCKS_IN_PLAY_TOP_N]]
+                        _ranked_bt = [
                             k for k, _ in sorted(
                                 ((k, float(ser.get(curr_t, 0.0) or 0.0)) for k, ser in day_liq_scores.items()),
                                 key=lambda x: x[1], reverse=True
                             )[:120]
                         ]
+                        bar_top45 = list(dict.fromkeys(_forced_bt5 + _ranked_bt))
                     else:
                         bar_top45 = stock_syms
                     bar_stk_candidates = []
@@ -2527,7 +2724,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                             break
                         tr = ActiveOptionTrade(sig, curr_t, lot_map)
                         _eb = asset_data[ssym].loc[curr_t]
-                        tr.update(float(_eb['high']), float(_eb['low']), float(_eb['close']), curr_t)
+                        tr.update(float(_eb['high']), float(_eb['low']), float(_eb['close']), curr_t, b_open=float(_eb['open']))
                         active_positions.append(tr)
                         cur_slab_traded.add(ssym)
                         if is_m_fresh:
@@ -2541,7 +2738,13 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 last_t = day_timestamps[-1]
                 for tr in active_positions:
                     df_asset = asset_data.get(tr.sym)
-                    b_close = float(df_asset.loc[last_t]['close']) if (df_asset is not None and last_t in df_asset.index) else tr.spot_entry
+                    if df_asset is not None and last_t in df_asset.index:
+                        b_close = float(df_asset.loc[last_t]['close'])
+                    elif df_asset is not None:
+                        _day_fb = df_asset[df_asset.index.date == d]
+                        b_close = float(_day_fb['close'].iloc[-1]) if not _day_fb.empty else tr.spot_entry
+                    else:
+                        b_close = tr.spot_entry
                     tr.close_eod(b_close, last_t)
                     all_closed_trades.append(tr)
                 active_positions = []
@@ -2583,6 +2786,8 @@ if __name__ == '__main__':
         ist_now = get_ist_time()
         tot_m = ist_now.hour * 60 + ist_now.minute
         if is_in_active_trading_slab(ist_now) or (565 <= tot_m < 570) or (790 <= tot_m < 795):
+            if not check_github_actions_concurrency_guard():
+                sys.exit(0)
             engine.run_live_slab_session(interval_seconds=180)
         else:
             ignore_win = ('--ignore-window' in sys.argv)

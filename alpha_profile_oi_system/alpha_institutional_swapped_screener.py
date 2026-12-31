@@ -53,13 +53,13 @@ from modules.live_data_feed import (
     get_ist_time,
     clean_num
 )
-from modules.fno_universe import get_instrument_meta, determine_step_size
+from modules.fno_universe import get_fno_universe, get_instrument_meta, determine_step_size
 from modules.telegram_notifier import TelegramNotifier
 
 CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 
 INDEX_NAMES = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']
-MIN_STOCK_PRICE = 150.0
+MIN_STOCK_PRICE = 400.0
 INDEX_SCORE_THRESHOLD = 60.0
 STOCK_SCORE_THRESHOLD = 80.0
 
@@ -86,18 +86,22 @@ def calc_fno_option_taxes(buy_p: float, exit_p: float, qty: int) -> float:
 
 
 def get_symbol_lot_size(sym_clean: str) -> float:
-    """Retrieves official lot size for F&O symbol from metadata cache or default."""
+    """Retrieves official lot size for F&O symbol from metadata cache or default (normalized symbol, warns on fallback)."""
+    sym_u = str(sym_clean or '').upper().replace('.NS', '').replace('^', '').strip()
     try:
-        meta = get_instrument_meta(sym_clean)
+        meta = get_instrument_meta(sym_u)
         if meta and meta.get('lot'):
             return float(meta['lot'])
     except Exception:
         pass
     bulk = fetch_bulk_nse_snapshot()
-    if bulk and sym_clean in bulk and bulk[sym_clean].get('lot_size'):
-        return float(bulk[sym_clean]['lot_size'])
+    if bulk and sym_u in bulk and bulk[sym_u].get('lot_size'):
+        return float(bulk[sym_u]['lot_size'])
     _idx_def_lots = {'NIFTY': 65.0, 'BANKNIFTY': 30.0, 'FINNIFTY': 60.0, 'MIDCPNIFTY': 120.0}
-    return _idx_def_lots.get(sym_clean, 65.0) if sym_clean in INDEX_NAMES else 250.0
+    if sym_u in INDEX_NAMES:
+        return _idx_def_lots.get(sym_u, 65.0)
+    print(f"[LOT SIZE WARNING]: Missing official lot for {sym_u}; using fallback 250.0.")
+    return 250.0
 
 
 def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
@@ -178,6 +182,18 @@ def load_resampled_3m_data_native() -> Tuple[Dict[str, pd.DataFrame], List[str]]
 _BHAV_CACHE: Dict[str, pd.DataFrame] = {}
 
 
+def _atomic_write_csv(df: pd.DataFrame, path: str) -> None:
+    tmp_p = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    df.to_csv(tmp_p, index=False)
+    os.replace(tmp_p, path)
+
+
+def _atomic_write_excel(df: pd.DataFrame, path: str) -> None:
+    tmp_p = f"{path}.{os.getpid()}.{time.time_ns()}.tmp.xlsx"
+    df.to_excel(tmp_p, index=False)
+    os.replace(tmp_p, path)
+
+
 def verify_authoritative_bhavcopy_oi(
     sym: str,
     date_obj: Any,
@@ -185,7 +201,8 @@ def verify_authoritative_bhavcopy_oi(
     direction: str,
     target_price: Optional[float] = None,
     is_index: bool = False,
-    spot_prior_close: float = 0.0
+    spot_prior_close: float = 0.0,
+    min_dte: int = 2
 ) -> Dict[str, Any]:
     bhav_files = glob.glob(os.path.join(CURRENT_DIR, 'bhavcopy_cache', '*.parquet'))
     if not bhav_files:
@@ -204,6 +221,9 @@ def verify_authoritative_bhavcopy_oi(
     bhav_match = max(candidates, key=_parse_bhav_d) if candidates else None
     if not bhav_match:
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_PRIOR_BHAVCOPY_ZERO_LOOKAHEAD'}
+    _bhav_d_sel = _parse_bhav_d(bhav_match)
+    if _bhav_d_sel is None or (d - _bhav_d_sel).days > 5:
+        return {'confluent': False, 'score': 0.0, 'reason': f'FAIL_CLOSED_STALE_BHAVCOPY ({_bhav_d_sel} vs {d})'}
 
     sym = str(sym or '').upper().replace('.NS', '').replace('^', '').strip()
     if bhav_match not in _BHAV_CACHE:
@@ -220,10 +240,10 @@ def verify_authoritative_bhavcopy_oi(
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_OPTIONS_ROW'}
     sub['_exp_dt'] = pd.to_datetime(sub['XpryDt'], errors='coerce')
     if sub['_exp_dt'].notna().any():
-        # Strict >= 1 DTE (matches live _select_non_zero_dte_expiry; never select expired/0-DTE contracts!)
-        _future_exp = sub[sub['_exp_dt'].dt.date > d]
+        # Strict >= min_dte (default 2 DTE to match live _select_non_zero_dte_expiry; avoid 0/1-DTE theta & gamma crush!)
+        _future_exp = sub[(sub['_exp_dt'].dt.normalize() - pd.Timestamp(d)).dt.days >= int(min_dte)]
         if _future_exp.empty:
-            return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_NON_ZERO_DTE_BHAV_EXPIRY'}
+            return {'confluent': False, 'score': 0.0, 'reason': f'FAIL_CLOSED_NO_DTE_GE_{int(min_dte)}_BHAV_EXPIRY'}
         cur_exp_dt = _future_exp['_exp_dt'].min()
         exp_df = _future_exp[_future_exp['_exp_dt'] == cur_exp_dt]
         cur_exp = str(exp_df['XpryDt'].iloc[0])
@@ -247,22 +267,28 @@ def verify_authoritative_bhavcopy_oi(
         vol = clean_num(row.get('TtlTradgVol', 0.0))
         _raw_cp = row.get('ClsPric')
         cls_p = clean_num(_raw_cp)
-        if cls_p <= 0.0:
+        has_real_cls = (cls_p > 0.0)
+        if not has_real_cls:
             cls_p = clean_num(row.get('SttlmPric', 0.0))
         if stk not in strike_data:
-            strike_data[stk] = {'ce_oi': 0.0, 'ce_chg_oi': 0.0, 'ce_vol': 0.0, 'ce_ltp': 0.0, 'pe_oi': 0.0, 'pe_chg_oi': 0.0, 'pe_vol': 0.0, 'pe_ltp': 0.0}
+            strike_data[stk] = {
+                'ce_oi': 0.0, 'ce_chg_oi': 0.0, 'ce_vol': 0.0, 'ce_ltp': 0.0, 'ce_real_cls': False,
+                'pe_oi': 0.0, 'pe_chg_oi': 0.0, 'pe_vol': 0.0, 'pe_ltp': 0.0, 'pe_real_cls': False,
+            }
         if opt_tp == 'CE':
             strike_data[stk]['ce_oi'] += oi
             strike_data[stk]['ce_chg_oi'] += chg_oi
             strike_data[stk]['ce_vol'] += vol
             if cls_p > 0.0:
                 strike_data[stk]['ce_ltp'] = cls_p
+                strike_data[stk]['ce_real_cls'] = bool(strike_data[stk]['ce_real_cls'] or has_real_cls)
         elif opt_tp == 'PE':
             strike_data[stk]['pe_oi'] += oi
             strike_data[stk]['pe_chg_oi'] += chg_oi
             strike_data[stk]['pe_vol'] += vol
             if cls_p > 0.0:
                 strike_data[stk]['pe_ltp'] = cls_p
+                strike_data[stk]['pe_real_cls'] = bool(strike_data[stk]['pe_real_cls'] or has_real_cls)
 
     sorted_strikes = sorted([s for s in strike_data.keys() if pd.notna(s) and s > 0])
     if len(sorted_strikes) < 9:
@@ -274,6 +300,8 @@ def verify_authoritative_bhavcopy_oi(
     atm_idx = sorted_strikes.index(atm_strike)
     lower_4 = sorted_strikes[max(0, atm_idx - 4):atm_idx]
     upper_4 = sorted_strikes[atm_idx + 1:min(len(sorted_strikes), atm_idx + 5)]
+    if len(lower_4) < 2 or len(upper_4) < 2:
+        return {'confluent': False, 'score': 0.0, 'atm_strike': atm_strike, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_ATM_AT_CHAIN_BOUNDARY'}
 
     atm_info = strike_data[atm_strike]
     min_unwind = 5000.0 if is_index else 300.0
@@ -289,7 +317,6 @@ def verify_authoritative_bhavcopy_oi(
 
     if direction == 'CALL':
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4) if lower_4 else 0.0
-        tot_upper_pe_chg_near = sum(strike_data[s]['pe_chg_oi'] for s in upper_4[:2]) if upper_4 else 0.0
         tot_lower_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in lower_4) if lower_4 else 0.0
         tot_upper_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in upper_4) if upper_4 else 0.0
         tot_upper_ce_vol = sum(strike_data[s].get('ce_vol', 0.0) for s in upper_4) if upper_4 else 0.0
@@ -298,48 +325,48 @@ def verify_authoritative_bhavcopy_oi(
         atm_ce_vol_chk = float(atm_info.get('ce_vol', 0.0) or 0.0)
         atm_ce_oi_chk = float(atm_info.get('ce_oi', 0.0) or 0.0)
         atm_ce_chg_chk = float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
-        eff_pe_sup = tot_lower_pe_chg if is_index else max(
-            tot_lower_pe_chg,
-            tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_upper_pe_chg_near
-        )
-        overnight_gap_pct = ((spot - spot_prior_close) / max(1.0, spot_prior_close) * 100.0) if (spot_prior_close and spot_prior_close > 0.0) else 0.0
+        # Only count Put support AT or BELOW spot (no ITM upper_4 pollution!)
+        eff_pe_sup = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
+        net_ce_flow_chk = tot_upper_ce_chg + atm_ce_chg_chk
+        _oi_bull_ok = (net_ce_flow_chk < 0.0) or (eff_pe_sup >= max(min_write, 1.50 * max(0.0, net_ce_flow_chk)))
         is_stock_buy_surge = (
             (not is_index)
+            and _oi_bull_ok
             and (
                 (atm_ce_vol_chk >= 1.50 * max(1.0, atm_ce_oi_chk) and atm_ce_vol_chk >= 250.0)
-                or (tot_upper_ce_vol >= 1.35 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 250.0)
+                or (tot_upper_ce_vol >= 1.35 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 400.0)
             )
         )
-        net_ce_flow_chk = tot_upper_ce_chg + atm_ce_chg_chk
         has_lower_call_unwind = (not is_index) and (tot_lower_ce_chg <= -100.0 or atm_ce_chg_chk < 0.0)
         is_stock_buying_squeeze_call = is_stock_buy_surge or (
             (not is_index)
             and (
-                (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk))
+                (atm_ce_vol_chk >= 2.0 * max(1.0, atm_ce_oi_chk) and atm_ce_vol_chk >= 250.0)
                 or (tot_upper_ce_vol >= 1.5 * max(1.0, upper_ce_oi) and tot_upper_ce_vol >= 250.0)
             )
             and (
-                (eff_pe_sup > max(50.0, tot_upper_ce_chg))
+                (eff_pe_sup >= max(min_write, 1.50 * max(0.0, net_ce_flow_chk)))
                 or (has_lower_call_unwind and atm_ce_chg_chk <= 0.0 and net_ce_flow_chk < 0.0)
             )
         )
 
-        # Check 1 (Pre-Breakout OI Gate): Block active wall build (parity with live — no overnight-gap wall bypass!)
-        if not is_stock_buy_surge:
-            immediate_upper = [s for s in upper_4 if (s - spot) <= immediate_target_dist]
-            for s in immediate_upper:
-                s_ce = strike_data[s]['ce_oi']
-                s_ce_chg = strike_data[s]['ce_chg_oi']
-                s_pe = strike_data[s]['pe_oi']
-                s_pe_chg = strike_data[s]['pe_chg_oi']
-                s_ce_vol = strike_data[s].get('ce_vol', 0.0)
-                is_active_wall = (
-                    s_ce_chg > 0 and s_ce >= max(min_wall_oi, 1.8 * avg_ce_oi)
-                    and s_ce > 1.50 * max(50.0, s_pe) and s_ce_chg > 1.40 * max(10.0, s_pe_chg)
-                    and s_ce_vol < 1.8 * s_ce
-                )
-                if is_active_wall:
-                    return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_CALL_RESISTANCE_WALL_AT_{int(s)}'}
+        # Check 1 (Pre-Breakout OI Gate): include ATM when >= spot; NEVER let volume surge or uniform OI disable a wall!
+        _upp_wall_pool = ([atm_strike] if atm_strike >= spot else []) + upper_4
+        immediate_upper = [s for s in _upp_wall_pool if abs(s - spot) <= immediate_target_dist]
+        for s in immediate_upper:
+            s_ce = strike_data[s]['ce_oi']
+            s_ce_chg = strike_data[s]['ce_chg_oi']
+            s_pe = strike_data[s]['pe_oi']
+            s_pe_chg = strike_data[s]['pe_chg_oi']
+            is_active_wall = (
+                s_ce_chg > 0 and s_ce >= max(min_wall_oi, min(static_wall_oi, 1.8 * avg_ce_oi))
+                and s_ce > 1.50 * max(50.0, s_pe) and s_ce_chg > 1.40 * max(10.0, s_pe_chg)
+            )
+            is_static_wall = (
+                s_ce >= static_wall_oi and s_ce > 2.00 * max(50.0, s_pe) and s_ce_chg >= 0.0
+            )
+            if is_active_wall or is_static_wall:
+                return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_CALL_RESISTANCE_WALL_AT_{int(s)}'}
 
         # Check 2 & 3 (3-Check Institutional OI Gate): Active Option Liquidity + Hostile Wall-Build Filter + Positioning Score
         tot_call_vol = atm_ce_vol_chk + sum(strike_data[s].get('ce_vol', 0.0) for s in upper_4[:2])
@@ -359,11 +386,11 @@ def verify_authoritative_bhavcopy_oi(
                     is_gamma_squeeze = True
                     break
 
-        net_pe_flow = eff_pe_sup if (not is_index) else (tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0)))
+        net_pe_flow = eff_pe_sup
         net_ce_flow = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0))
-        if (
-            (tot_upper_ce_chg > 2.0 * max(150.0 if not is_index else 1500.0, net_pe_flow) and net_ce_flow > 0.0)
-            or ((not is_stock_buy_surge) and tot_upper_ce_chg > 1.75 * max(200.0 if not is_index else 2000.0, net_pe_flow) and net_ce_flow > 0.0)
+        if (net_ce_flow > 0.0) and (
+            (net_pe_flow < 0.0 and net_ce_flow > (150.0 if not is_index else 1000.0))
+            or (net_ce_flow > 1.75 * max(200.0 if not is_index else 2000.0, net_pe_flow))
         ):
             return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_CALL_WRITING_WALL_BUILD'}
 
@@ -382,12 +409,32 @@ def verify_authoritative_bhavcopy_oi(
             score += 3.5
         if atm_info.get('pe_chg_oi', 0.0) > 0.0:
             score += 2.0
+        # ITM 1-strike selection (require real ClsPric > 0.50, vol > 0, oi > 0 on the SELECTED strike!)
+        itm_cands = [
+            s for s in reversed(lower_4)
+            if s < spot
+            and float(strike_data[s].get('ce_ltp', 0.0) or 0.0) > 0.50
+            and bool(strike_data[s].get('ce_real_cls', False))
+            and float(strike_data[s].get('ce_vol', 0.0) or 0.0) > 0.0
+            and float(strike_data[s].get('ce_oi', 0.0) or 0.0) > 0.0
+        ]
+        if not itm_cands:
+            return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_LIQUID_ITM_CE_STRIKE'}
+        sel_strike = itm_cands[0]
+        sel_ltp = float(strike_data[sel_strike].get('ce_ltp', 0.0) or 0.0)
+        atm_ce_ltp_v = float(atm_info.get('ce_ltp', 0.0) or 0.0)
+        # No-Arbitrage Monotonicity Check: ITM CE must not be cheaper than ATM CE
+        if atm_ce_ltp_v > 0.0 and sel_ltp < (atm_ce_ltp_v * 0.98):
+            return {'confluent': False, 'score': 0.0, 'reason': f'STALE_NON_MONOTONIC_OPTION_CHAIN (ITM Rs {sel_ltp:.2f} < ATM Rs {atm_ce_ltp_v:.2f})'}
         return {
             'confluent': True,
             'score': round(min(20.0, max(6.0, score)), 2),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_gamma_squeeze': is_gamma_squeeze,
             'atm_strike': atm_strike,
+            'selected_strike': sel_strike,
+            'selected_ltp': sel_ltp,
+            'delta': 0.675,
             'atm_info': atm_info,
             'atm_ltp': float(atm_info.get('ce_ltp', 0.0) or 0.0),
             'expiry_date': cur_exp
@@ -398,54 +445,53 @@ def verify_authoritative_bhavcopy_oi(
         tot_upper_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in upper_4) if upper_4 else 0.0
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4) if lower_4 else 0.0
         tot_lower_pe_vol = sum(strike_data[s].get('pe_vol', 0.0) for s in lower_4) if lower_4 else 0.0
-        tot_lower_ce_chg_near = sum(strike_data[s]['ce_chg_oi'] for s in lower_4[-2:]) if lower_4 else 0.0
 
         lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4) if lower_4 else 0.0
         atm_pe_vol_chk = float(atm_info.get('pe_vol', 0.0) or 0.0)
         atm_pe_oi_chk = float(atm_info.get('pe_oi', 0.0) or 0.0)
         atm_pe_chg_chk = float(atm_info.get('pe_chg_oi', 0.0) or 0.0)
-        eff_ce_res = tot_upper_ce_chg if is_index else max(
-            tot_upper_ce_chg,
-            tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0) + tot_lower_ce_chg_near
-        )
-        overnight_gap_pct = ((spot - spot_prior_close) / max(1.0, spot_prior_close) * 100.0) if (spot_prior_close and spot_prior_close > 0.0) else 0.0
+        # Only count Call resistance AT or ABOVE spot (no ITM lower_4 pollution!)
+        eff_ce_res = tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0) or 0.0)
+        net_pe_flow_chk = tot_lower_pe_chg + atm_pe_chg_chk
+        _oi_bear_ok = (net_pe_flow_chk < 0.0) or (eff_ce_res >= max(min_write, 1.50 * max(0.0, net_pe_flow_chk)))
         is_stock_buy_surge_put = (
             (not is_index)
+            and _oi_bear_ok
             and (
                 (atm_pe_vol_chk >= 1.50 * max(1.0, atm_pe_oi_chk) and atm_pe_vol_chk >= 250.0)
-                or (tot_lower_pe_vol >= 1.35 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 250.0)
+                or (tot_lower_pe_vol >= 1.35 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 400.0)
             )
         )
-        net_pe_flow_chk = tot_lower_pe_chg + atm_pe_chg_chk
         has_upper_put_unwind = (not is_index) and (tot_upper_pe_chg <= -100.0 or atm_pe_chg_chk < 0.0)
         is_stock_buying_squeeze_put = is_stock_buy_surge_put or (
             (not is_index)
             and (
-                (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk))
+                (atm_pe_vol_chk >= 2.0 * max(1.0, atm_pe_oi_chk) and atm_pe_vol_chk >= 250.0)
                 or (tot_lower_pe_vol >= 1.5 * max(1.0, lower_pe_oi) and tot_lower_pe_vol >= 250.0)
             )
             and (
-                (eff_ce_res > max(50.0, tot_lower_pe_chg))
+                (eff_ce_res >= max(min_write, 1.50 * max(0.0, net_pe_flow_chk)))
                 or (has_upper_put_unwind and atm_pe_chg_chk <= 0.0 and net_pe_flow_chk < 0.0)
             )
         )
 
-        # Check 1 (Pre-Breakout OI Gate): Block active support build (parity with live — no overnight-gap wall bypass!)
-        if not is_stock_buy_surge_put:
-            immediate_lower = [s for s in lower_4 if (spot - s) <= immediate_target_dist]
-            for s in immediate_lower:
-                s_pe = strike_data[s]['pe_oi']
-                s_pe_chg = strike_data[s]['pe_chg_oi']
-                s_ce = strike_data[s]['ce_oi']
-                s_ce_chg = strike_data[s]['ce_chg_oi']
-                s_pe_vol = strike_data[s].get('pe_vol', 0.0)
-                is_active_wall = (
-                    s_pe_chg > 0 and s_pe >= max(min_wall_oi, 1.8 * avg_pe_oi)
-                    and s_pe > 1.50 * max(50.0, s_ce) and s_pe_chg > 1.40 * max(10.0, s_ce_chg)
-                    and s_pe_vol < 1.8 * s_pe
-                )
-                if is_active_wall:
-                    return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_PUT_SUPPORT_WALL_AT_{int(s)}'}
+        # Check 1 (Pre-Breakout OI Gate): include ATM when <= spot; NEVER let volume surge or uniform OI disable a wall!
+        _low_wall_pool = lower_4 + ([atm_strike] if atm_strike <= spot else [])
+        immediate_lower = [s for s in _low_wall_pool if abs(spot - s) <= immediate_target_dist]
+        for s in immediate_lower:
+            s_pe = strike_data[s]['pe_oi']
+            s_pe_chg = strike_data[s]['pe_chg_oi']
+            s_ce = strike_data[s]['ce_oi']
+            s_ce_chg = strike_data[s]['ce_chg_oi']
+            is_active_wall = (
+                s_pe_chg > 0 and s_pe >= max(min_wall_oi, min(static_wall_oi, 1.8 * avg_pe_oi))
+                and s_pe > 1.50 * max(50.0, s_ce) and s_pe_chg > 1.40 * max(10.0, s_ce_chg)
+            )
+            is_static_wall = (
+                s_pe >= static_wall_oi and s_pe > 2.00 * max(50.0, s_ce) and s_pe_chg >= 0.0
+            )
+            if is_active_wall or is_static_wall:
+                return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_PUT_SUPPORT_WALL_AT_{int(s)}'}
 
         # Check 2 & 3 (3-Check Institutional OI Gate): Active Option Liquidity + Hostile Wall-Build Filter + Positioning Score
         tot_put_vol = atm_pe_vol_chk + sum(strike_data[s].get('pe_vol', 0.0) for s in lower_4[-2:])
@@ -466,10 +512,10 @@ def verify_authoritative_bhavcopy_oi(
                     break
 
         net_pe_flow = tot_lower_pe_chg + float(atm_info.get('pe_chg_oi', 0.0))
-        net_ce_flow = eff_ce_res if (not is_index) else (tot_upper_ce_chg + float(atm_info.get('ce_chg_oi', 0.0)))
-        if (
-            (tot_lower_pe_chg > 2.0 * max(150.0 if not is_index else 1500.0, net_ce_flow) and net_pe_flow > 0.0)
-            or ((not is_stock_buy_surge_put) and tot_lower_pe_chg > 1.75 * max(200.0 if not is_index else 2000.0, net_ce_flow) and net_pe_flow > 0.0)
+        net_ce_flow = eff_ce_res
+        if (net_pe_flow > 0.0) and (
+            (net_ce_flow < 0.0 and net_pe_flow > (150.0 if not is_index else 1000.0))
+            or (net_pe_flow > 1.75 * max(200.0 if not is_index else 2000.0, net_ce_flow))
         ):
             return {'confluent': False, 'score': 0.0, 'reason': 'HOSTILE_PUT_WRITING_WALL_BUILD'}
 
@@ -488,12 +534,32 @@ def verify_authoritative_bhavcopy_oi(
             score += 3.5
         if atm_info.get('ce_chg_oi', 0.0) > 0.0:
             score += 2.0
+        # ITM 1-strike selection (require real ClsPric > 0.50, vol > 0, oi > 0 on the SELECTED strike!)
+        itm_cands = [
+            s for s in upper_4
+            if s > spot
+            and float(strike_data[s].get('pe_ltp', 0.0) or 0.0) > 0.50
+            and bool(strike_data[s].get('pe_real_cls', False))
+            and float(strike_data[s].get('pe_vol', 0.0) or 0.0) > 0.0
+            and float(strike_data[s].get('pe_oi', 0.0) or 0.0) > 0.0
+        ]
+        if not itm_cands:
+            return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_LIQUID_ITM_PE_STRIKE'}
+        sel_strike = itm_cands[0]
+        sel_ltp = float(strike_data[sel_strike].get('pe_ltp', 0.0) or 0.0)
+        atm_pe_ltp_v = float(atm_info.get('pe_ltp', 0.0) or 0.0)
+        # No-Arbitrage Monotonicity Check: ITM PE must not be cheaper than ATM PE
+        if atm_pe_ltp_v > 0.0 and sel_ltp < (atm_pe_ltp_v * 0.98):
+            return {'confluent': False, 'score': 0.0, 'reason': f'STALE_NON_MONOTONIC_OPTION_CHAIN (ITM Rs {sel_ltp:.2f} < ATM Rs {atm_pe_ltp_v:.2f})'}
         return {
             'confluent': True,
             'score': round(min(20.0, max(6.0, score)), 2),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_panic_squeeze': is_panic_squeeze,
             'atm_strike': atm_strike,
+            'selected_strike': sel_strike,
+            'selected_ltp': sel_ltp,
+            'delta': 0.675,
             'atm_info': atm_info,
             'atm_ltp': float(atm_info.get('pe_ltp', 0.0) or 0.0),
             'expiry_date': cur_exp
@@ -515,7 +581,10 @@ class ActiveOptionTrade:
         self.sym = cand['symbol']
         self.direction = cand['direction']
         v_opt_pre = cand.get('verified_opt', {}) or {}
-        self.spot_entry = float(v_opt_pre.get('live_spot') or cand['entry_price'])
+        # Always honor explicit Next-Bar Open entry_price first (prevents 1-bar lookahead/close shift in backtest!)
+        self.spot_entry = float(cand.get('entry_price') or v_opt_pre.get('live_spot') or 0.0)
+        if (not math.isfinite(self.spot_entry)) or self.spot_entry <= 0.0:
+            raise ValueError(f"ActiveOptionTrade invalid spot_entry={self.spot_entry} for {self.sym}")
         self.is_idx = cand.get('is_index', False)
         self.atr = 0.0
         self.step = 0
@@ -526,12 +595,16 @@ class ActiveOptionTrade:
         self.t1_hit = False
         self.breakeven_armed = False
         self.profit_locked = False
+        self.eod_lock_armed = False
         self.max_fav_pts = 0.0
         self.max_adv_pts = 0.0
 
         v_opt = self.cand.get('verified_opt', {}) or {}
+        _raw_d = float(v_opt.get('delta') or 0.675)
+        self.eff_delta = round(_raw_d, 3) if (math.isfinite(_raw_d) and 0.50 <= _raw_d <= 0.85) else 0.675
+
         if self.is_idx:
-            # High R:R 1R:2R:4R (NO premature 1R BE choke — 60d verified)
+            # High R:R 1R:2R:4R (NO premature 1R BE choke)
             idx_sl_pct = 0.0030 if self.sym == 'BANKNIFTY' else 0.0025
             self.spot_sl = round(self.spot_entry * idx_sl_pct, 2)
         else:
@@ -539,19 +612,23 @@ class ActiveOptionTrade:
             _raw_dp = float(self.cand.get('risk_pct', 0.0070) or 0.0070)
             dyn_sl_pct = max(0.0050, min(0.0100, _raw_dp)) if math.isfinite(_raw_dp) else 0.0070
             self.spot_sl = round(self.spot_entry * dyn_sl_pct, 2)
-        self.spot_be = round(self.spot_sl * 2.00, 2)
-        self.spot_be_lock = round(self.spot_sl * 1.00, 2)
-        self.spot_lock_trig = round(self.spot_sl * 2.00, 2)
-        self.spot_lock_floor = round(self.spot_sl * 1.00, 2)
-        self.spot_t1 = round(self.spot_sl * 2.00, 2)
-        self.spot_t2 = round(self.spot_sl * 4.00, 2)
 
         v_ep = float(v_opt.get('entry_price', 0.0) or 0.0)
         v_sl = float(v_opt.get('sl_price', 0.0) or 0.0)
         if v_ep > 0.0 and v_sl > 0.0 and v_ep > v_sl:
             self.opt_sl_pts = round(v_ep - v_sl, 2)
         else:
-            self.opt_sl_pts = round(max(1.5, self.spot_sl * 0.50), 2)
+            self.opt_sl_pts = round(max(1.5, self.spot_sl * self.eff_delta), 2)
+
+        # Symmetric 1R:2R:4R geometry from TRUE effective stop distance (fixes clamped SL vs unclamped target!)
+        self.eff_spot_sl = round(min(self.spot_sl, self.opt_sl_pts / self.eff_delta), 2)
+        self.spot_be = round(self.eff_spot_sl * 2.00, 2)
+        self.spot_be_lock = round(self.eff_spot_sl * 1.15, 2)
+        self.spot_lock_trig = round(self.eff_spot_sl * 2.00, 2)
+        self.spot_lock_floor = round(self.eff_spot_sl * 1.15, 2)
+        self.spot_eod_lock = round(self.eff_spot_sl * 0.50, 2)
+        self.spot_t1 = round(self.eff_spot_sl * 2.00, 2)
+        self.spot_t2 = round(self.eff_spot_sl * 4.00, 2)
         self.opt_t1_pts = round(2.0 * self.opt_sl_pts, 2)
         self.opt_t2_pts = round(4.0 * self.opt_sl_pts, 2)
 
@@ -567,7 +644,7 @@ class ActiveOptionTrade:
         self.lot_size = int(v_opt.get('quantity') or lot_map.get(self.sym) or get_symbol_lot_size(self.sym))
         self.opt_entry_premium = float(v_opt.get('entry_price') or max(8.0, round(self.opt_sl_pts * 2.5, 2)))
 
-    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False, holding_vwap: bool = True):
+    def update(self, b_high: float, b_low: float, b_close: float, ts: datetime.datetime, cur_cvd_flipped: bool = False, holding_vwap: bool = True, b_open: Optional[float] = None):
         if self.is_closed:
             return
         self.step += 1
@@ -576,23 +653,24 @@ class ActiveOptionTrade:
         adv_move = (self.spot_entry - b_low) if self.direction == 'CALL' else (b_high - self.spot_entry)
         worst_gain = (b_low - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - b_high)
         cur_gain = (b_close - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - b_close)
+        open_gain = ((float(b_open) - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - float(b_open))) if (b_open is not None and math.isfinite(float(b_open)) and float(b_open) > 0.0) else None
 
         prev_max_fav = self.max_fav_pts
-        was_be_armed = self.breakeven_armed
-        was_profit_locked = self.profit_locked
+        was_eod_locked = self.eod_lock_armed
         if adv_move > self.max_adv_pts:
             self.max_adv_pts = adv_move
 
         tot_m = ts.hour * 60 + ts.minute
 
-        # Strict Zero-Lookahead Order 1: Prior Trailing Shields checked against worst_gain (intrabar low/high) FIRST
+        # Strict Zero-Lookahead Order 1: Prior Trailing Shields checked against worst_gain (realistic gap-aware fill!)
         if self.t1_hit:
-            if prev_max_fav >= (self.spot_sl * 3.00):
-                lock_pts = round(max(self.spot_sl * 2.00, prev_max_fav * 0.65), 2)
+            if prev_max_fav >= (self.eff_spot_sl * 3.00):
+                lock_pts = round(max(self.eff_spot_sl * 2.00, prev_max_fav * 0.65), 2)
             else:
-                lock_pts = round(self.spot_sl * 1.15, 2)
+                lock_pts = round(self.eff_spot_sl * 1.15, 2)
             if worst_gain <= lock_pts:
-                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
+                fill_pts = min(lock_pts, open_gain) if open_gain is not None else lock_pts
+                self.spot_exit = (self.spot_entry + fill_pts) if self.direction == 'CALL' else (self.spot_entry - fill_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
                 self.exit_time = ts
                 self.is_closed = True
@@ -613,24 +691,19 @@ class ActiveOptionTrade:
                 self.max_fav_pts = fav_move
             return
 
-        if was_profit_locked and worst_gain <= self.spot_lock_floor:
-            self.spot_exit = (self.spot_entry + self.spot_lock_floor) if self.direction == 'CALL' else (self.spot_entry - self.spot_lock_floor)
-            self.exit_reason = "PROFIT_LOCKED_SHIELD_EXIT"
+        if was_eod_locked and worst_gain <= self.spot_eod_lock:
+            fill_pts = min(self.spot_eod_lock, open_gain) if open_gain is not None else self.spot_eod_lock
+            self.spot_exit = (self.spot_entry + fill_pts) if self.direction == 'CALL' else (self.spot_entry - fill_pts)
+            self.exit_reason = "EOD_PROFIT_LOCK_EXIT"
             self.exit_time = ts
             self.is_closed = True
             return
 
-        if was_be_armed and worst_gain <= self.spot_be_lock:
-            self.spot_exit = (self.spot_entry + self.spot_be_lock) if self.direction == 'CALL' else (self.spot_entry - self.spot_be_lock)
-            self.exit_reason = "BREAKEVEN_SHIELD_EXIT"
-            self.exit_time = ts
-            self.is_closed = True
-            return
-
-        # Live exits on whichever stop fires first: spot stop, or premium stop (option delta ~0.5)
-        stop_dist = min(self.spot_sl, self.opt_sl_pts / 0.50)
+        # Live exits on whichever stop fires first (gap-aware when b_open supplied)
+        stop_dist = self.eff_spot_sl
         if adv_move >= stop_dist:
-            self.spot_exit = (self.spot_entry - stop_dist) if self.direction == 'CALL' else (self.spot_entry + stop_dist)
+            fill_sl_pts = max(stop_dist, -open_gain) if (open_gain is not None and open_gain < -stop_dist) else stop_dist
+            self.spot_exit = (self.spot_entry - fill_sl_pts) if self.direction == 'CALL' else (self.spot_entry + fill_sl_pts)
             self.exit_reason = "SL_HIT"
             self.exit_time = ts
             self.is_closed = True
@@ -640,11 +713,11 @@ class ActiveOptionTrade:
             self.close_eod(b_close, ts)
             return
 
-        # Strict Order 2: Favorable Milestones + Pessimistic Same-Bar Wick Reversal Guard
+        # Strict Order 2: Favorable Milestones + Pessimistic Same-Bar Wick Reversal Guard (fills at real cur_gain if gapped below floor!)
         if fav_move >= self.spot_t1:
-            t1_floor = round(self.spot_sl * 1.00, 2)
+            t1_floor = round(self.eff_spot_sl * 1.15, 2)
             if cur_gain <= t1_floor:
-                self.spot_exit = (self.spot_entry + t1_floor) if self.direction == 'CALL' else (self.spot_entry - t1_floor)
+                self.spot_exit = (self.spot_entry + cur_gain) if self.direction == 'CALL' else (self.spot_entry - cur_gain)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
                 self.exit_time = ts
                 self.is_closed = True
@@ -664,16 +737,17 @@ class ActiveOptionTrade:
                 self.max_fav_pts = fav_move
             return
 
-        if tot_m >= 910 and cur_gain >= (self.spot_sl * 1.50):
-            self.breakeven_armed = True
+        # EOD early profit lock parity with live (+0.50R slab_guard, NOT +1.00R!)
+        if tot_m >= 910 and cur_gain >= (self.eff_spot_sl * 1.50):
+            self.eod_lock_armed = True
 
-        # Option-Buyer Theta Defense: cut stagnant underwater stock trades (<+0.50R & <=0.0) after 45 mins (60d IS+OOS verified!)
-        if (not self.is_idx) and (not self.t1_hit) and (not self.profit_locked) and (not self.breakeven_armed):
+        # Option-Buyer Theta Defense: cut stagnant underwater stock trades (<+0.50R & <=0.0) after 45 mins
+        if (not self.is_idx) and (not self.t1_hit) and (not self.profit_locked) and (not self.breakeven_armed) and (not self.eod_lock_armed):
             if hasattr(ts, '__sub__') and hasattr(self.entry_time, '__sub__'):
                 held_secs = (ts - self.entry_time).total_seconds()
             else:
                 held_secs = float(max(0, self.step - 1) * 180)
-            if held_secs >= 2700.0 and cur_gain <= 0.0 and max(self.max_fav_pts, fav_move) < (self.spot_sl * 0.50):
+            if held_secs >= 2700.0 and cur_gain <= 0.0 and max(self.max_fav_pts, fav_move) < (self.eff_spot_sl * 0.50):
                 self.spot_exit = b_close
                 self.exit_reason = "TIMEOUT_NO_MOM_45M"
                 self.exit_time = ts
@@ -685,30 +759,20 @@ class ActiveOptionTrade:
 
     def close_eod(self, final_close: float, ts: datetime.datetime):
         if not self.is_closed:
-            final_gain = (final_close - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - final_close)
+            # Realistic market fill at final_close (NEVER magically fabricate max(trail_floor, final_gain) on a gap!)
+            self.spot_exit = final_close
             if self.t1_hit:
-                trail_floor = max(self.spot_sl * 2.00, self.max_fav_pts * 0.65) if (self.max_fav_pts >= self.spot_sl * 3.00) else (self.spot_sl * 1.15)
-                lock_pts = round(max(trail_floor, final_gain), 2)
-                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
                 self.exit_reason = "T1_PROFIT_LOCKED_EXIT"
-            elif self.profit_locked:
-                lock_pts = round(max(self.spot_lock_floor, final_gain), 2)
-                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
-                self.exit_reason = "PROFIT_LOCKED_SHIELD_EXIT"
-            elif self.breakeven_armed:
-                lock_pts = round(max(self.spot_be_lock, final_gain), 2)
-                self.spot_exit = (self.spot_entry + lock_pts) if self.direction == 'CALL' else (self.spot_entry - lock_pts)
-                self.exit_reason = "BREAKEVEN_SHIELD_EXIT"
+            elif self.eod_lock_armed:
+                self.exit_reason = "EOD_PROFIT_LOCK_EXIT"
             else:
-                self.spot_exit = final_close
                 self.exit_reason = "SLOT_END_CLOSE"
             self.exit_time = ts
             self.is_closed = True
 
     def get_summary(self, d_str: str) -> Dict[str, Any]:
         spot_pts = round((self.spot_exit - self.spot_entry) if self.direction == 'CALL' else (self.spot_entry - self.spot_exit), 2)
-        # Honest constant ATM delta (0.50), live spread cap (Rs 12 idx / Rs 15 stk), and full SL theta + spread slip
-        eff_delta = 0.50
+        eff_delta = self.eff_delta
         gross_opt_pts = round(spot_pts * eff_delta, 2)
         if hasattr(self.exit_time, '__sub__') and hasattr(self.entry_time, '__sub__'):
             holding_mins = max(1, int((self.exit_time - self.entry_time).total_seconds() / 60.0))
@@ -724,7 +788,7 @@ class ActiveOptionTrade:
         iv_crush_pts = round(min(2.0, self.opt_entry_premium * 0.015), 2) if "TIMEOUT" in (self.exit_reason or "") else 0.0
 
         if "SL_HIT" in (self.exit_reason or ""):
-            raw_opt_pts = round(-(min(self.opt_sl_pts, self.spot_sl * 0.50) + theta_decay_pts + spread_slip_pts), 2)
+            raw_opt_pts = round(-(min(self.opt_sl_pts, self.eff_spot_sl * eff_delta) + theta_decay_pts + spread_slip_pts), 2)
         else:
             raw_opt_pts = round(gross_opt_pts - theta_decay_pts - spread_slip_pts - iv_crush_pts, 2)
 
@@ -825,12 +889,16 @@ class AlphaInstitutionalSwappedScreener:
         except Exception as e:
             print(f"[DYNAMIC LIQUIDITY SELECTION WARNING]: {e}. Using fallback.")
 
-        top_stocks = all_raw_symbols[:top_n]
-        self._dynamic_top_stocks = top_stocks
-        self._dynamic_top_stocks_ts = now
-        return top_stocks
+        return all_raw_symbols[:top_n]
 
     def _load_fno_universe(self) -> List[Dict[str, Any]]:
+        try:
+            u = get_fno_universe()
+            if isinstance(u, list) and len(u) > 10:
+                return u
+        except Exception as e:
+            self.logger.warning(f"Error refreshing F&O universe via get_fno_universe(): {e}")
+
         possible_paths = [
             os.path.join(CURRENT_DIR, 'modules', 'fno_universe_cache.json'),
             os.path.join(CURRENT_DIR, 'config', 'fno_universe.json')
@@ -1102,6 +1170,11 @@ class AlphaInstitutionalSwappedScreener:
         res_rep = self.notifier.send_broadcast_message(report_text, is_trade_signal=False) or {}
 
         res_d = {'ok': False}
+        if (not os.path.exists(daily_xl)) and os.path.exists(csv_path):
+            try:
+                _atomic_write_excel(df, daily_xl)
+            except Exception as _rxe:
+                print(f"[DAILY XLSX RECREATE WARNING]: {_rxe}")
         if os.path.exists(daily_xl):
             caption_daily = (
                 f"📊 <b>DAILY OFFICIAL LIVE PAPER TRADING JOURNAL (SWAPPED)</b>\n"
@@ -1114,6 +1187,7 @@ class AlphaInstitutionalSwappedScreener:
             )
             res_d = self.notifier.send_document_to_owner_with_approval_prompt(daily_xl, caption=caption_daily) or {}
             print(f"[EOD AUDIT & DISPATCH]: Delivered daily analysis & journal to Owner DM. Result: {res_d.get('ok')}")
+        daily_ok = (not os.path.exists(daily_xl)) or bool(res_d.get('ok'))
 
         monthly_xl = os.path.join(CURRENT_DIR, 'Alpha_Monthly_Paper_Trading_Journal.xlsx')
         monthly_ok = (not os.path.exists(monthly_xl))
@@ -1130,7 +1204,7 @@ class AlphaInstitutionalSwappedScreener:
             res_m = self.notifier.send_document_to_owner_with_approval_prompt(monthly_xl, caption=caption_monthly) or {}
             monthly_ok = bool(res_m.get('ok'))
             print(f"[EOD AUDIT & DISPATCH]: Delivered monthly master journal to Owner DM. Result: {monthly_ok}")
-        if bool(res_rep.get('ok', True)) and bool(res_d.get('ok')) and monthly_ok:
+        if bool(res_rep.get('ok', False)) and daily_ok and monthly_ok:
             self.mark_eod_journal_dispatched()
         return res_d
 
@@ -1217,8 +1291,11 @@ class AlphaInstitutionalSwappedScreener:
         opt_sl = float(opt['sl_price'])
         opt_tgt1 = float(opt['target_1'])
         opt_tgt2 = float(opt['target_2'])
-        if not (math.isfinite(opt_entry) and math.isfinite(opt_sl) and opt_entry > 0.0 and 0.0 < opt_sl < opt_entry):
-            print(f"[DISPATCH SANITY GUARD]: Refusing malformed pricing for {sym} {contract} (entry={opt_entry}, sl={opt_sl}).")
+        if not (
+            math.isfinite(opt_entry) and math.isfinite(opt_sl) and math.isfinite(opt_tgt1) and math.isfinite(opt_tgt2)
+            and opt_entry > 0.0 and 0.0 < opt_sl < opt_entry and opt_tgt1 > opt_entry and opt_tgt2 > opt_tgt1
+        ):
+            print(f"[DISPATCH SANITY GUARD]: Refusing malformed pricing for {sym} {contract} (entry={opt_entry}, sl={opt_sl}, t1={opt_tgt1}, t2={opt_tgt2}).")
             return
         opt_sl_pts = round(max(0.0, opt_entry - opt_sl), 2)
         setup_lbl = html.escape(str(cand.get('setup_mode', 'PREBREAKOUT_COIL')))
@@ -1228,7 +1305,8 @@ class AlphaInstitutionalSwappedScreener:
             idx_sl_str = "-0.30% Spot" if sym == 'BANKNIFTY' else "-0.25% Spot"
             fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / {idx_sl_str}"
         else:
-            stk_sl_pct = float(cand.get('risk_pct', 0.0070) or 0.0070) * 100.0
+            _raw_crp = float(cand.get('risk_pct', 0.0070) or 0.0070)
+            stk_sl_pct = max(0.0050, min(0.0100, _raw_crp if math.isfinite(_raw_crp) else 0.0070)) * 100.0
             fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / -{stk_sl_pct:.2f}% Spot"
 
         exit_rule_txt = "11:15 Slab Close (Entries stop 10:35 idx / 10:42 stk)" if ist_now.hour < 12 else "14:15 Slab Close (Entries stop 13:35)"
@@ -1311,8 +1389,9 @@ class AlphaInstitutionalSwappedScreener:
             'Trade_Outcome': 'SIGNAL_GENERATED_OPEN',
             'Status': 'SIGNAL_GENERATED_OPEN',
             'Failure_Reason_And_Needed_Correction': 'TRADE_OPEN_ACTIVE',
-            'Risk_Pct': round(float(cand.get('risk_pct', 0.0070) or 0.0070), 4),
-            'Peak_Option_INR': opt_entry
+            'Risk_Pct': round(max(0.0050, min(0.0100, float(cand.get('risk_pct', 0.0070) or 0.0070) if math.isfinite(float(cand.get('risk_pct', 0.0070) or 0.0070)) else 0.0070)), 4),
+            'Peak_Option_INR': opt_entry,
+            'Delta': round(float(opt.get('delta', 0.675) or 0.675), 3)
         }
 
         _ok_cnt = 0
@@ -1324,9 +1403,7 @@ class AlphaInstitutionalSwappedScreener:
                         _ok_cnt += 1
                         continue
                     df_new = pd.concat([df_old, pd.DataFrame([row_dict])], ignore_index=True)
-                    tmp_c = f"{fpath}.tmp"
-                    df_new.to_csv(tmp_c, index=False)
-                    os.replace(tmp_c, fpath)
+                    _atomic_write_csv(df_new, fpath)
                     _ok_cnt += 1
                 elif fpath.endswith('.xlsx'):
                     df_old = pd.read_excel(fpath) if os.path.exists(fpath) else pd.DataFrame()
@@ -1334,9 +1411,7 @@ class AlphaInstitutionalSwappedScreener:
                         _ok_cnt += 1
                         continue
                     df_new = pd.concat([df_old, pd.DataFrame([row_dict])], ignore_index=True)
-                    tmp_x = f"{fpath}.tmp.xlsx"
-                    df_new.to_excel(tmp_x, index=False)
-                    os.replace(tmp_x, fpath)
+                    _atomic_write_excel(df_new, fpath)
                     _ok_cnt += 1
             except Exception as _fe:
                 print(f"[EXCEL JOURNAL ERROR] ({os.path.basename(fpath)}): {_fe}")
@@ -1346,21 +1421,18 @@ class AlphaInstitutionalSwappedScreener:
     def _sync_monthly_journal(df: pd.DataFrame, path: str) -> None:
         """Atomically updates today's rows in the monthly ledger by Trade_ID and keeps all older history without duplicating NaN/blank rows."""
         if not os.path.exists(path):
-            tmp_new = f"{path}.tmp.xlsx"
-            df.to_excel(tmp_new, index=False)
-            os.replace(tmp_new, path)
+            _atomic_write_excel(df, path)
             return
         old = pd.read_excel(path)
         if 'Trade_ID' in old.columns and 'Trade_ID' in df.columns:
             new_ids = {s for s in df['Trade_ID'].dropna().astype(str).str.strip() if s and s.lower() != 'nan'}
             old_ids = old['Trade_ID'].astype(str).str.strip()
-            keep_mask = old['Trade_ID'].isna() | (old_ids == '') | (~old_ids.isin(new_ids))
-            df_valid_ids = df['Trade_ID'].notna() & (df['Trade_ID'].astype(str).str.strip() != '')
+            keep_mask = old['Trade_ID'].isna() | (old_ids == '') | (old_ids.str.lower() == 'nan') | (~old_ids.isin(new_ids))
+            _df_ids = df['Trade_ID'].astype(str).str.strip()
+            df_valid_ids = df['Trade_ID'].notna() & (_df_ids != '') & (_df_ids.str.lower() != 'nan')
             df_to_append = df[df_valid_ids].drop_duplicates(subset=['Trade_ID'], keep='last')
             merged = pd.concat([old[keep_mask], df_to_append], ignore_index=True)
-            tmp_p = f"{path}.tmp.xlsx"
-            merged.to_excel(tmp_p, index=False)
-            os.replace(tmp_p, path)
+            _atomic_write_excel(merged, path)
         else:
             print("[MONTHLY EXCEL GUARD]: No Trade_ID column; monthly ledger left unchanged.")
 
@@ -1402,10 +1474,25 @@ class AlphaInstitutionalSwappedScreener:
                 sl_p = float(_sl_num) if (pd.notna(_sl_num) and math.isfinite(float(_sl_num))) else 0.0
                 _t1_num = pd.to_numeric(row.get('Target_1_INR', None), errors='coerce')
                 _t2_num = pd.to_numeric(row.get('Target_Price_INR', None), errors='coerce')
-                t1_p = float(_t1_num) if (pd.notna(_t1_num) and math.isfinite(float(_t1_num)) and float(_t1_num) > buy_p) else (buy_p * 1.5)
-                t2_p = float(_t2_num) if (pd.notna(_t2_num) and math.isfinite(float(_t2_num)) and float(_t2_num) > t1_p) else (buy_p * 2.0)
-                _ep_num = pd.to_numeric(row.get('Signal_Timestamp_Epoch', now_epoch), errors='coerce')
-                sig_epoch = float(_ep_num) if (pd.notna(_ep_num) and math.isfinite(float(_ep_num)) and float(_ep_num) > 0.0) else now_epoch
+                t1_p = float(_t1_num) if (pd.notna(_t1_num) and math.isfinite(float(_t1_num)) and float(_t1_num) > buy_p) else round(buy_p * 1.5, 2)
+                t2_p = float(_t2_num) if (pd.notna(_t2_num) and math.isfinite(float(_t2_num)) and float(_t2_num) > t1_p) else max(round(buy_p * 2.0, 2), round(t1_p + (t1_p - buy_p), 2))
+                _ep_num = pd.to_numeric(row.get('Signal_Timestamp_Epoch', None), errors='coerce')
+                if pd.notna(_ep_num) and math.isfinite(float(_ep_num)) and float(_ep_num) > 0.0:
+                    sig_epoch = float(_ep_num)
+                else:
+                    # Parse Date + Signal_Time_IST fallback before defaulting to now_epoch!
+                    sig_epoch = now_epoch
+                    _ds_ep = str(row.get('Date', '') or '').strip()
+                    _ts_ep = str(row.get('Signal_Time_IST', '') or '').replace(' IST', '').strip()
+                    if _ds_ep and _ts_ep:
+                        for _df_ep in ('%d-%b-%Y', '%Y-%m-%d', '%d-%m-%Y'):
+                            try:
+                                _dt_ep = datetime.datetime.strptime(f"{_ds_ep} {_ts_ep}", f"{_df_ep} %I:%M:%S %p")
+                                _dt_ep = _dt_ep.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+                                sig_epoch = _dt_ep.timestamp()
+                                break
+                            except ValueError:
+                                continue
                 elapsed_mins = max(1, int((now_epoch - sig_epoch) / 60.0))
                 entry_elapsed_mins = elapsed_mins
                 # Fail-safe overnight leak guard: any open row from a prior calendar date is force-closed immediately!
@@ -1428,9 +1515,21 @@ class AlphaInstitutionalSwappedScreener:
                 asset_q = self.data_feed.get_live_asset_quote(sym)
                 _aq_stale = bool(asset_q.get('is_stale_quote', False)) if isinstance(asset_q, dict) else False
                 cur_spot = float(asset_q.get('live_spot', 0.0)) if (asset_q and not _aq_stale) else 0.0
-                spot_entry = float(row.get('Spot_Entry', 0.0))
-                opt_action = str(row.get('Option_Action', 'CALL')).upper()
-                is_call = ('CALL' in opt_action) or ('CE' in opt_action)
+                _se_num = pd.to_numeric(row.get('Spot_Entry', 0.0), errors='coerce')
+                spot_entry = float(_se_num) if (pd.notna(_se_num) and math.isfinite(float(_se_num)) and float(_se_num) > 0.0) else 0.0
+                _oa_raw = row.get('Option_Action', None)
+                opt_action = '' if (pd.isna(_oa_raw) or str(_oa_raw).strip().lower() in ('', 'nan', 'none')) else str(_oa_raw).upper()
+                if ('CALL' in opt_action) or ('CE' in opt_action):
+                    is_call = True
+                elif ('PUT' in opt_action) or ('PE' in opt_action):
+                    is_call = False
+                elif contract.upper().endswith('CE'):
+                    is_call = True
+                elif contract.upper().endswith('PE'):
+                    is_call = False
+                else:
+                    print(f"[OPEN TRADE SKIP]: Ambiguous Option_Action/Contract for {sym} {contract}; skipping row.")
+                    continue
 
                 spot_pts_gain = 0.0
                 spot_pct_gain = 0.0
@@ -1438,15 +1537,18 @@ class AlphaInstitutionalSwappedScreener:
                     spot_pts_gain = (cur_spot - spot_entry) if is_call else (spot_entry - cur_spot)
                     spot_pct_gain = spot_pts_gain / spot_entry
 
+                _row_delta_num = pd.to_numeric(row.get('Delta', None), errors='coerce')
+                row_delta = float(_row_delta_num) if (pd.notna(_row_delta_num) and 0.50 <= float(_row_delta_num) <= 0.85) else 0.675
+                # Prefer fresh live_bid -> fresh spot_delta -> stale_ltp -> entry (never let frozen morning LTP mask live spot!)
                 if quote_valid:
                     cur_bid = raw_bid
                     cur_bid_src = 'live_bid'
+                elif spot_entry > 0.0 and cur_spot > 0.0:
+                    cur_bid = max(0.5, round(buy_p + (spot_pts_gain * row_delta), 2))
+                    cur_bid_src = 'spot_delta'
                 elif quote and float(quote.get('ltp', 0.0) or 0.0) > 0.0:
                     cur_bid = float(quote.get('ltp'))
                     cur_bid_src = 'stale_ltp'
-                elif spot_entry > 0.0 and cur_spot > 0.0:
-                    cur_bid = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                    cur_bid_src = 'spot_delta'
                 else:
                     cur_bid = buy_p
                     cur_bid_src = 'missing_both'
@@ -1455,134 +1557,178 @@ class AlphaInstitutionalSwappedScreener:
                 opt_pct_gain = opt_pts_gain / max(1.0, buy_p)
 
                 is_index_trade = sym in INDEX_NAMES
-                _raw_isl = row.get('Stop_Loss_INR', None)
-                if pd.notna(_raw_isl) and float(_raw_isl) > 0.0:
-                    init_sl_p = float(_raw_isl)
-                    risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                _raw_isl_num = pd.to_numeric(row.get('Stop_Loss_INR', None), errors='coerce')
+                if pd.notna(_raw_isl_num) and math.isfinite(float(_raw_isl_num)) and 0.0 < float(_raw_isl_num) < buy_p:
+                    init_sl_p = float(_raw_isl_num)
+                    risk_1r_opt = max(0.5, round(buy_p - init_sl_p, 2))
                 elif sl_p > 0.0 and sl_p < buy_p:
                     init_sl_p = sl_p
-                    risk_1r_opt = max(1.0, round(buy_p - init_sl_p, 2))
+                    risk_1r_opt = max(0.5, round(buy_p - init_sl_p, 2))
                 else:
-                    init_sl_p = max(0.5, round(buy_p - max(1.0, (t1_p - buy_p) / 2.0), 2))
-                    risk_1r_opt = max(1.0, round((t1_p - buy_p) / 2.0, 2))
+                    init_sl_p = max(0.5, round(buy_p - max(0.5, (t1_p - buy_p) / 2.0), 2))
+                    risk_1r_opt = max(0.5, round((t1_p - buy_p) / 2.0, 2))
+                if sl_p <= 0.0:
+                    sl_p = init_sl_p
                 idx_sl_pct = 0.0030 if sym == 'BANKNIFTY' else 0.0025
                 _raw_rp = pd.to_numeric(row.get('Risk_Pct', None), errors='coerce')
-                stk_sl_pct = float(_raw_rp) if (pd.notna(_raw_rp) and 0.0050 <= float(_raw_rp) <= 0.0100) else 0.0070
-                spot_1r_pct = idx_sl_pct if is_index_trade else stk_sl_pct
+                stk_sl_pct = max(0.0050, min(0.0100, float(_raw_rp))) if (pd.notna(_raw_rp) and math.isfinite(float(_raw_rp))) else 0.0070
+                _raw_spot_1r_pct = idx_sl_pct if is_index_trade else stk_sl_pct
+                _eff_opt_spot_pct = ((risk_1r_opt / row_delta) / spot_entry) if (spot_entry > 0.0 and row_delta > 0.0) else _raw_spot_1r_pct
+                spot_1r_pct = min(_raw_spot_1r_pct, _eff_opt_spot_pct)
 
                 was_be_armed_prior = (sl_p >= buy_p)
                 was_profit_locked_prior = (sl_p >= round(buy_p + 0.50 * risk_1r_opt, 2))
 
-                # Persist Peak_Option_INR high-water mark safely (coerce malformed CSV strings without aborting loop!)
-                _prev_peak_num = pd.to_numeric(row.get('Peak_Option_INR', buy_p), errors='coerce')
-                _prev_peak = float(_prev_peak_num) if (pd.notna(_prev_peak_num) and float(_prev_peak_num) > 0.0) else buy_p
-                peak_bid = max(_prev_peak, cur_bid) if quote_valid else _prev_peak
-                if peak_bid > _prev_peak:
-                    df.at[idx, 'Peak_Option_INR'] = round(peak_bid, 2)
-                    dirty_journal = True
-
-                # Unified High R:R 1R:2R:4R Milestones (unified +1.15R lock; single atomic write below)
-                t1_mult = 2.00
-                t1_lock_mult = 1.15
-                m2_hit = (spot_pct_gain >= t1_mult * spot_1r_pct) or ((peak_bid - buy_p) >= t1_mult * risk_1r_opt)
-
-                if m2_hit and quote_valid and (peak_bid < t1_p):
-                    profit_sl = round(buy_p + t1_lock_mult * risk_1r_opt, 2)
-                    if sl_p < profit_sl and cur_bid > round(profit_sl + 0.15 * risk_1r_opt, 2):
-                        df.at[idx, 'Trailing_SL_INR'] = profit_sl
-                        sl_p = profit_sl
-                        dirty_journal = True
-                        tmp_c = f"{csv_path}.tmp"
-                        df.to_csv(tmp_c, index=False)
-                        os.replace(tmp_c, csv_path)
-                        print(f"[MILESTONE - {t1_mult:.2f}R T1 HIT (+{t1_lock_mult:.2f}R LOCK)]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {profit_sl:.2f}!")
-
-                # End-of-Day Early Profit Lock: only lock at 15:10+ true EOD when >= +1.50R (never choke morning trend runners)
-                now_m = now_ist.hour * 60 + now_ist.minute
-                if now_m >= 910:
-                    if quote_valid and (spot_pct_gain >= 1.50 * spot_1r_pct or opt_pts_gain >= 1.50 * risk_1r_opt):
-                        slab_guard = round(buy_p + 0.50 * risk_1r_opt, 2)
-                        if sl_p < slab_guard and cur_bid > round(buy_p + 0.75 * risk_1r_opt, 2):
-                            df.at[idx, 'Trailing_SL_INR'] = slab_guard
-                            sl_p = slab_guard
-                            dirty_journal = True
-                            df.to_csv(csv_path, index=False)
-                            print(f"[EOD EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
-
                 exit_reason = None
                 exit_price = cur_bid
+                now_m = now_ist.hour * 60 + now_ist.minute
 
-                is_spot_sl_hit = (
-                    (spot_entry > 0 and cur_spot > 0) and
-                    (spot_pct_gain <= -spot_1r_pct)
-                )
-                shield_ready_for_exit = was_be_armed_prior or was_profit_locked_prior or (cur_bid < buy_p) or (sl_p < buy_p)
-
-                # 1. Target 2 Hit (4R Jackpot) — record actual executable bid price!
-                if quote_valid and cur_bid >= t2_p:
-                    exit_reason = 'TARGET_2_JACKPOT_HIT'
-                    exit_price = cur_bid
-                # 2. Target 1 (2R) Hit -> Lock +1.15R until >=3R option peak cleared, then trail max(+2R, 65% peak gain) toward 4R
-                elif quote_valid and peak_bid >= t1_p:
-                    prior_sl_p = sl_p
-                    base_t1_sl = round(buy_p + 1.15 * risk_1r_opt, 2)
-                    is_3r_cleared = (peak_bid >= round(buy_p + 3.00 * risk_1r_opt, 2))
-                    prog_sl = max(round(buy_p + 2.00 * risk_1r_opt, 2), round(buy_p + 0.65 * (peak_bid - buy_p), 2)) if is_3r_cleared else base_t1_sl
-                    new_sl = max(base_t1_sl, prog_sl)
-                    if new_sl > sl_p and cur_bid > round(new_sl + 0.10 * risk_1r_opt, 2):
-                        df.at[idx, 'Trailing_SL_INR'] = new_sl
-                        sl_p = new_sl
-                        dirty_journal = True
-                        df.to_csv(csv_path, index=False)
-                        print(f"[TRAILING SL]: {contract} 2R T1 reached (peak Rs {peak_bid:.2f}). SL trailed to Rs {new_sl:.2f}")
-                    # Protect FULL trailed floor (max(prior_sl_p, new_sl) — fixes 3R +2R/65% floor-drop bug!)
-                    if cur_bid <= max(prior_sl_p, new_sl):
-                        exit_reason = 'T1_PROFIT_LOCKED_EXIT'
-                        exit_price = cur_bid
-                # 3. Direct Real Option SL / Trailing Shield Hit (removed -10% spot_adverse_confirm suppression!)
-                elif quote_valid and cur_bid <= sl_p and shield_ready_for_exit:
-                    if sl_p >= round(buy_p + 0.90 * risk_1r_opt, 2):
-                        exit_reason = 'T1_PROFIT_LOCKED_EXIT'
-                    elif sl_p >= round(buy_p + 0.50 * risk_1r_opt, 2):
-                        exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'
-                    elif sl_p >= buy_p:
-                        exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
-                    else:
-                        exit_reason = 'STOP_LOSS_HIT'
-                    exit_price = min(sl_p, cur_bid) if cur_bid > 0.0 else sl_p
-                elif is_spot_sl_hit:
-                    exit_reason = 'STOP_LOSS_HIT'
+                # Short-circuit stale prior-day trades BEFORE mutating Peak/SL or checking Day-2 T2/T1/SL/timeout!
+                if _is_stale_prior_day:
+                    exit_reason = 'STALE_PRIOR_DAY_FORCE_CLOSE'
                     if quote_valid and cur_bid > 0.0:
                         exit_price = cur_bid
+                    elif cur_bid_src == 'spot_delta':
+                        exit_price = cur_bid
+                        exit_reason = 'STALE_PRIOR_DAY_FORCE_CLOSE (EST_DELTA_NO_BID_QUOTE)'
+                    elif cur_bid_src == 'stale_ltp':
+                        exit_price = cur_bid
+                        exit_reason = 'STALE_PRIOR_DAY_FORCE_CLOSE (STALE_LTP_NO_BID_QUOTE)'
                     else:
-                        # Delta-based loss mark when option quote bid is unavailable (tagged explicitly)
-                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                        exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
-                # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<+0.50R peak & <=0%, live_bid/spot_delta only!)
-                elif (not is_index_trade) and entry_elapsed_mins >= 45 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
-                    _peak_under_half_r = ((peak_bid - buy_p) < (0.50 * risk_1r_opt))
-                    if (cur_bid_src in ('live_bid', 'spot_delta')) and _peak_under_half_r and (opt_pts_gain <= 0.0) and ((spot_entry <= 0 or cur_spot <= 0) or (spot_pct_gain <= 0.0)):
-                        exit_reason = 'TIMEOUT_NO_MOM_45M'
+                        exit_price = buy_p
+                        exit_reason = 'STALE_PRIOR_DAY_FORCE_CLOSE (NO_QUOTE_NO_SPOT_EST_ENTRY)'
+                else:
+                    # Persist Peak_Option_INR high-water mark safely (coerce malformed CSV strings without aborting loop!)
+                    _prev_peak_num = pd.to_numeric(row.get('Peak_Option_INR', buy_p), errors='coerce')
+                    _prev_peak = float(_prev_peak_num) if (pd.notna(_prev_peak_num) and float(_prev_peak_num) > 0.0) else buy_p
+                    peak_bid = max(_prev_peak, cur_bid) if quote_valid else _prev_peak
+                    if peak_bid > _prev_peak:
+                        df.at[idx, 'Peak_Option_INR'] = round(peak_bid, 2)
+                        dirty_journal = True
+
+                    # Unified High R:R 1R:2R:4R Milestones (unified +1.15R lock; wrap intermediate writes!)
+                    t1_mult = 2.00
+                    t1_lock_mult = 1.15
+                    m2_hit = (spot_pct_gain >= t1_mult * spot_1r_pct) or ((peak_bid - buy_p) >= t1_mult * risk_1r_opt)
+
+                    if m2_hit and quote_valid and (peak_bid < t1_p):
+                        profit_sl = round(buy_p + t1_lock_mult * risk_1r_opt, 2)
+                        if sl_p < profit_sl and cur_bid > round(profit_sl + 0.15 * risk_1r_opt, 2):
+                            df.at[idx, 'Trailing_SL_INR'] = profit_sl
+                            sl_p = profit_sl
+                            dirty_journal = True
+                            try:
+                                _atomic_write_csv(df, csv_path)
+                            except Exception as _twe:
+                                print(f"[INTERMEDIATE CSV WRITE WARNING]: {_twe}")
+                            print(f"[MILESTONE - {t1_mult:.2f}R T1 HIT (+{t1_lock_mult:.2f}R LOCK)]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {profit_sl:.2f}!")
+
+                    # End-of-Day Early Profit Lock: only lock at 15:10+ true EOD when >= +1.50R (never choke morning trend runners)
+                    if now_m >= 910:
+                        if quote_valid and (spot_pct_gain >= 1.50 * spot_1r_pct or opt_pts_gain >= 1.50 * risk_1r_opt):
+                            slab_guard = round(buy_p + 0.50 * risk_1r_opt, 2)
+                            if sl_p < slab_guard and cur_bid > round(buy_p + 0.75 * risk_1r_opt, 2):
+                                df.at[idx, 'Trailing_SL_INR'] = slab_guard
+                                sl_p = slab_guard
+                                dirty_journal = True
+                                try:
+                                    _atomic_write_csv(df, csv_path)
+                                except Exception as _twe:
+                                    print(f"[INTERMEDIATE CSV WRITE WARNING]: {_twe}")
+                                print(f"[EOD EARLY PROFIT LOCK]: {contract} +{spot_pct_gain*100:.2f}% spot. SL locked at Rs {slab_guard:.2f}!")
+
+                    # Auto slab-expiry guard: morning >= 11:15 IST (675), afternoon >= 14:15 IST (855), hard EOD >= 15:15 IST (915)
+                    sig_ist_dt = datetime.datetime.fromtimestamp(sig_epoch, tz=datetime.timezone.utc).astimezone(
+                        datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+                    )
+                    sig_m = sig_ist_dt.hour * 60 + sig_ist_dt.minute
+                    _is_slab_expired = (
+                        ((570 <= sig_m <= 675) and (now_m >= 675))
+                        or ((795 <= sig_m <= 855) and (now_m >= 855))
+                        or (now_m >= 915)
+                    )
+
+                    is_spot_sl_hit = (
+                        (spot_entry > 0 and cur_spot > 0) and
+                        (spot_pct_gain <= -spot_1r_pct)
+                    )
+                    _is_trailed_outage_hit = (
+                        (not quote_valid)
+                        and (cur_bid_src == 'spot_delta')
+                        and (sl_p >= buy_p)
+                        and (cur_bid <= sl_p)
+                    )
+
+                    # 1. Target 2 Hit (4R Jackpot) — record actual executable bid price!
+                    if quote_valid and cur_bid >= t2_p:
+                        exit_reason = 'TARGET_2_JACKPOT_HIT'
+                        exit_price = cur_bid
+                    # 2. Target 1 (2R) Hit -> Lock +1.15R until >=3R option peak cleared, then trail max(+2R, 65% peak gain) toward 4R
+                    elif quote_valid and peak_bid >= t1_p:
+                        prior_sl_p = sl_p
+                        base_t1_sl = round(buy_p + 1.15 * risk_1r_opt, 2)
+                        is_3r_cleared = (peak_bid >= round(buy_p + 3.00 * risk_1r_opt, 2))
+                        prog_sl = max(round(buy_p + 2.00 * risk_1r_opt, 2), round(buy_p + 0.65 * (peak_bid - buy_p), 2)) if is_3r_cleared else base_t1_sl
+                        new_sl = max(base_t1_sl, prog_sl)
+                        if new_sl > sl_p and cur_bid > round(new_sl + 0.10 * risk_1r_opt, 2):
+                            df.at[idx, 'Trailing_SL_INR'] = new_sl
+                            sl_p = new_sl
+                            dirty_journal = True
+                            try:
+                                _atomic_write_csv(df, csv_path)
+                            except Exception as _twe:
+                                print(f"[INTERMEDIATE CSV WRITE WARNING]: {_twe}")
+                            print(f"[TRAILING SL]: {contract} 2R T1 reached (peak Rs {peak_bid:.2f}). SL trailed to Rs {new_sl:.2f}")
+                        if cur_bid <= max(prior_sl_p, new_sl):
+                            exit_reason = 'T1_PROFIT_LOCKED_EXIT'
+                            exit_price = cur_bid
+                    # 3. Direct Real Option SL / Trailing Shield Hit (also defended via spot_delta during OC outages!)
+                    elif (quote_valid and cur_bid <= sl_p) or _is_trailed_outage_hit:
+                        if sl_p >= round(buy_p + 0.90 * risk_1r_opt, 2):
+                            exit_reason = 'T1_PROFIT_LOCKED_EXIT'
+                        elif sl_p >= round(buy_p + 0.50 * risk_1r_opt, 2):
+                            exit_reason = 'PROFIT_LOCKED_SHIELD_EXIT'
+                        elif sl_p >= buy_p:
+                            exit_reason = 'BREAKEVEN_PROFIT_SHIELD_EXIT'
+                        else:
+                            exit_reason = 'STOP_LOSS_HIT'
+                        if _is_trailed_outage_hit:
+                            exit_reason = f'{exit_reason} (EST_DELTA_NO_BID_QUOTE)'
+                            exit_price = cur_bid
+                        else:
+                            exit_price = min(sl_p, cur_bid) if cur_bid > 0.0 else sl_p
+                    elif is_spot_sl_hit:
+                        exit_reason = 'STOP_LOSS_HIT'
                         if quote_valid and cur_bid > 0.0:
                             exit_price = cur_bid
                         else:
-                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                            exit_reason = 'TIMEOUT_NO_MOM_45M (EST_DELTA_NO_BID_QUOTE)'
-                # 4. End-of-Slab / Stale Prior-Day Clean Exit (explicitly tags stale LTP & missing-both fallbacks!)
-                if (not exit_reason) and (force_slab_close or _is_stale_prior_day):
-                    _base_close_lbl = 'STALE_PRIOR_DAY_FORCE_CLOSE' if _is_stale_prior_day else 'EOD_MARKET_CLOSE_SQUAREOFF'
-                    exit_reason = _base_close_lbl
-                    if quote_valid and cur_bid > 0.0:
-                        exit_price = cur_bid
-                    elif cur_bid_src == 'stale_ltp':
-                        exit_price = cur_bid
-                        exit_reason = f'{_base_close_lbl} (STALE_LTP_NO_BID_QUOTE)'
-                    elif cur_bid_src == 'spot_delta':
-                        exit_price = max(0.5, round(buy_p + (spot_pts_gain * 0.50), 2))
-                        exit_reason = f'{_base_close_lbl} (EST_DELTA_NO_BID_QUOTE)'
-                    else:
-                        exit_price = cur_bid
-                        exit_reason = f'{_base_close_lbl} (NO_QUOTE_NO_SPOT_EST_ENTRY)'
+                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * row_delta), 2))
+                            exit_reason = 'STOP_LOSS_HIT (EST_DELTA_NO_BID_QUOTE)'
+                    # 3B. Option-Buyer Theta Defense: cut stagnant underwater stocks after 45+ mins (<+0.50R peak & opt_pts <= 0)
+                    elif (not is_index_trade) and entry_elapsed_mins >= 45 and (not was_be_armed_prior) and (not was_profit_locked_prior) and (sl_p < buy_p):
+                        _peak_under_half_r = ((peak_bid - buy_p) < (0.50 * risk_1r_opt))
+                        if (cur_bid_src in ('live_bid', 'spot_delta')) and _peak_under_half_r and (opt_pts_gain <= 0.0):
+                            exit_reason = 'TIMEOUT_NO_MOM_45M'
+                            if quote_valid and cur_bid > 0.0:
+                                exit_price = cur_bid
+                            else:
+                                exit_price = max(0.5, round(buy_p + (spot_pts_gain * row_delta), 2))
+                                exit_reason = 'TIMEOUT_NO_MOM_45M (EST_DELTA_NO_BID_QUOTE)'
+                    # 4. End-of-Slab / Morning Auto-Close / Hard EOD Clean Exit
+                    if (not exit_reason) and (force_slab_close or _is_slab_expired):
+                        _base_close_lbl = 'MORNING_SLAB_AUTO_CLOSE' if (_is_slab_expired and now_m < 855) else 'EOD_MARKET_CLOSE_SQUAREOFF'
+                        exit_reason = _base_close_lbl
+                        if quote_valid and cur_bid > 0.0:
+                            exit_price = cur_bid
+                        elif cur_bid_src == 'spot_delta':
+                            exit_price = max(0.5, round(buy_p + (spot_pts_gain * row_delta), 2))
+                            exit_reason = f'{_base_close_lbl} (EST_DELTA_NO_BID_QUOTE)'
+                        elif cur_bid_src == 'stale_ltp':
+                            exit_price = cur_bid
+                            exit_reason = f'{_base_close_lbl} (STALE_LTP_NO_BID_QUOTE)'
+                        else:
+                            exit_price = cur_bid
+                            exit_reason = f'{_base_close_lbl} (NO_QUOTE_NO_SPOT_EST_ENTRY)'
 
                 if exit_reason:
                     _raw_qty = pd.to_numeric(row.get('Quantity', None), errors='coerce')
@@ -1605,20 +1751,16 @@ class AlphaInstitutionalSwappedScreener:
                     if 'Failure_Reason_And_Needed_Correction' in df.columns:
                         df.at[idx, 'Failure_Reason_And_Needed_Correction'] = exit_reason
 
-                    # Persist CSV/Excel atomically BEFORE sending Telegram exit alert; keep dirty_journal=True if any xlsx write fails!
-                    _tmp_c = f"{csv_path}.tmp"
-                    df.to_csv(_tmp_c, index=False)
-                    os.replace(_tmp_c, csv_path)
+                    # Persist CSV/Excel atomically BEFORE sending Telegram exit alert; recreate missing daily_xl!
+                    _atomic_write_csv(df, csv_path)
                     _xl_all_ok = True
                     for xl in [daily_xl, monthly_xl]:
-                        if os.path.exists(xl):
+                        if xl == daily_xl or os.path.exists(xl):
                             try:
                                 if xl == monthly_xl:
                                     self._sync_monthly_journal(df, xl)
                                 else:
-                                    _tmp_x = f"{xl}.tmp.xlsx"
-                                    df.to_excel(_tmp_x, index=False)
-                                    os.replace(_tmp_x, xl)
+                                    _atomic_write_excel(df, xl)
                             except Exception as _xle:
                                 _xl_all_ok = False
                                 print(f"[EXCEL UPDATE WARNING] ({os.path.basename(xl)}): {_xle}")
@@ -1644,14 +1786,14 @@ class AlphaInstitutionalSwappedScreener:
                 continue
 
             if dirty_journal:
-                df.to_csv(csv_path, index=False)
+                _atomic_write_csv(df, csv_path)
                 for xl in [daily_xl, monthly_xl]:
                     if os.path.exists(xl):
                         try:
                             if xl == monthly_xl:
                                 self._sync_monthly_journal(df, xl)
                             else:
-                                df.to_excel(xl, index=False)
+                                _atomic_write_excel(df, xl)
                         except Exception as _xle:
                             print(f"[EXCEL UPDATE WARNING] ({os.path.basename(xl)}): {_xle}")
 
