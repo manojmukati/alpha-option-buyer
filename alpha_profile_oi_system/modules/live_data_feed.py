@@ -13,12 +13,12 @@ Production Features:
      - Intraday Market Profile (vwap, developing histogram POC, 70% VAH/VAL) & BVC Delta.
      - Resilient fetch_bulk_nse_snapshot() with cookie priming & exponential backoff.
   2. Expiry-Filtered Symmetric -4 to +4 OI Engine:
-     - Strict filtering by active_expiry = records['expiryDates'][0].
-     - Mandatory verification of 4 strikes below and 4 strikes above ATM.
-     - Symmetrical hard vetoes on Call Resistance Walls, Put Support Walls, and OTM Ambush.
+     - Strict filtering by _select_non_zero_dte_expiry(expiry_dates) (DTE >= 2).
+     - Mandatory verification of 4 strikes below and 4 strikes above ATM (plus near-ATM 1-strike ITM flow).
+     - Symmetrical ratio-based vetoes on Call Resistance Walls, Put Support Walls, and stale OC (>180s).
   3. Fail-Closed Real Option Pricing:
      - Zero synthetic fallbacks.
-     - Strict liquidity checks: LTP >= 12.0 (stk) / 42-140 (idx), bid > 0, ask >= bid, vol > 0, spread <= min(12, 2.5% mid) idx / min(15, 4.5% mid) stk.
+     - Pure ratio liquidity checks (premium/spot, bid > 0, ask >= bid, vol min, spread % mid, IV > 0, Theta/1R <= 12%/hr).
      - Executable ask price for entry and bid price for exit monitoring.
 """
 
@@ -66,6 +66,9 @@ NSE_MARKET_STATUS_URL = "https://www.nseindia.com/api/marketStatus"
 NSE_OC_INFO_URL = "https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol}"
 NSE_OC_DATA_URL = "https://www.nseindia.com/api/option-chain-v3?type={type}&symbol={symbol}&expiry={expiry}"
 NSE_FUT_DATA_URL = "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolDerivativesData&symbol={symbol}"
+NSE_OI_SPURTS_PAGE_URL = "https://www.nseindia.com/market-data/oi-spurts"
+NSE_OI_SPURTS_UNDERLYINGS_URL = "https://www.nseindia.com/api/live-analysis-oi-spurts-underlyings"
+NSE_OI_SPURTS_CONTRACTS_URL = "https://www.nseindia.com/api/live-analysis-oi-spurts-contracts"
 
 _INDEX_CONSTITUENTS: Dict[str, List[str]] = {
     'NIFTY': ['HDFCBANK', 'ICICIBANK', 'RELIANCE', 'INFY', 'TCS', 'BHARTIARTL', 'SBIN', 'LT', 'AXISBANK', 'KOTAKBANK', 'ITC', 'BAJFINANCE'],
@@ -1030,23 +1033,16 @@ def fetch_batch_intraday_15m_metrics(all_raw_symbols: List[str]) -> Tuple[Dict[s
                     hi_v = float(sub['High'].reindex(c_s.index).max())
                     lo_v = float(sub['Low'].reindex(c_s.index).min())
                     rng_map[clean_sym] = round(((hi_v - lo_v) / op0) * 100.0, 2)
-                # Zero-safe median-to-median surge ratio EXCLUDING 09:15-09:29 opening spike once session >09:45!
+                # Zero-safe median-to-median surge ratio strictly post-open (>=09:30, excludes 09:15-09:29 spike!)
                 _v_nz = v_s.replace(0.0, np.nan)
                 _post_open_cut = _v_nz.index[0].normalize() + pd.Timedelta(hours=9, minutes=30)
                 _v_base_src = _v_nz[(_v_nz.index >= _post_open_cut) & (_v_nz.index < _cut_15m)].dropna()
-                if len(_v_base_src) < 10:
-                    _v_base_src = _v_nz[_v_nz.index < _cut_15m].dropna()
                 _v_cur = _w15_v.replace(0.0, np.nan).dropna()
-                if len(_v_base_src) >= 10 and len(_v_cur) >= 3:
+                if len(_v_base_src) >= 5 and len(_v_cur) >= 3:
                     _b_med = float(_v_base_src.median())
                     _c_med = float(_v_cur.median())
                     if _b_med > 0.0 and _c_med > 0.0:
                         rv_map[clean_sym] = round(_c_med / _b_med, 2)
-                elif len(_v_base_src) >= 5 and len(_v_cur) >= 3:
-                    _all_med = float(_v_base_src.median())
-                    _c_med = float(_v_cur.median())
-                    if _all_med > 0.0 and _c_med > 0.0:
-                        rv_map[clean_sym] = round(_c_med / _all_med, 2)
             except Exception as _sym_e:
                 logger.debug(f"[INTRADAY 15M SKIP] {clean_sym}: {_sym_e}")
                 continue
@@ -1205,52 +1201,56 @@ def fetch_bulk_nse_snapshot(force_refresh: bool = False) -> Dict[str, Dict[str, 
                 if isinstance(prev_q, dict) and prev_q.get('quote_source') == 'nse_live' and float(prev_q.get('live_spot', 0.0) or 0.0) > 0.0:
                     result_map[idx_sym].update(prev_q)
 
-        # 2. Fetch live NSE Indices snapshot (rate-limited to <= 1 call/60s, zero flooding)
+        # 2. Fetch live NSE Indices snapshot WITHOUT holding _BULK_LOCK during network/rate-limit sleep!
+        _need_idx_fetch = False
         if (now - _LAST_IDX_NSE_TIME >= 60.0) and (time.monotonic() >= _AKAMAI_BACKOFF_UNTIL):
-            idx_data = _safe_nse_fetch(NSE_INDICES_URL, origin_url=NSE_HOME_URL)
             _LAST_IDX_NSE_TIME = time.time()
-            if idx_data and 'data' in idx_data:
-                _idx_payload_date = ''
-                _raw_idx_ts = str(idx_data.get('timestamp') or '').strip()
-                for _itf in ('%d-%b-%Y %H:%M:%S', '%d-%b-%Y %H:%M', '%d-%b-%Y'):
-                    try:
-                        _idx_payload_date = datetime.datetime.strptime(_raw_idx_ts, _itf).strftime('%Y-%m-%d')
-                        break
-                    except Exception:
-                        continue
-                _ist_today_b = get_ist_time().strftime('%Y-%m-%d')
-                _idx_is_today = bool(_idx_payload_date and _idx_payload_date == _ist_today_b)
-                idx_alias_map = {
-                    'NIFTY 50': 'NIFTY',
-                    'NIFTY BANK': 'BANKNIFTY',
-                    'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
-                    'NIFTY MIDCAP SELECT': 'MIDCPNIFTY'
-                }
-                for row in idx_data['data']:
-                    idx_name = str(row.get('index', '')).strip().upper()
-                    target_key = idx_alias_map.get(idx_name)
-                    if target_key and target_key in result_map:
-                        last_p = clean_num(row.get('last', 0.0))
-                        open_p = clean_num(row.get('open', last_p), default=last_p)
-                        high_p = clean_num(row.get('high', last_p), default=last_p)
-                        low_p = clean_num(row.get('low', last_p), default=last_p)
-                        prev_c = clean_num(row.get('previousClose', last_p), default=last_p)
-                        pct_chg = clean_num(row.get('percentChange', 0.0))
-                        if last_p > 0.0:
-                            result_map[target_key].update({
-                                'live_spot': last_p,
-                                'close': last_p,
-                                'open': open_p,
-                                'high': high_p,
-                                'low': low_p,
-                                'previous_close': prev_c,
-                                'pct_change': pct_chg,
-                                'is_index': True,
-                                'quote_source': 'nse_live' if _idx_is_today else 'nse_stale',
-                                'quote_ts': time.time(),
-                                'quote_date': _idx_payload_date,
-                                'is_stale_quote': (not _idx_is_today)
-                            })
+            _need_idx_fetch = True
+
+    idx_data = _safe_nse_fetch(NSE_INDICES_URL, origin_url=NSE_HOME_URL) if _need_idx_fetch else None
+    with _BULK_LOCK:
+        if idx_data and 'data' in idx_data:
+            _idx_payload_date = ''
+            _raw_idx_ts = str(idx_data.get('timestamp') or '').strip()
+            for _itf in ('%d-%b-%Y %H:%M:%S', '%d-%b-%Y %H:%M', '%d-%b-%Y'):
+                try:
+                    _idx_payload_date = datetime.datetime.strptime(_raw_idx_ts, _itf).strftime('%Y-%m-%d')
+                    break
+                except Exception:
+                    continue
+            _ist_today_b = get_ist_time().strftime('%Y-%m-%d')
+            _idx_is_today = bool(_idx_payload_date and _idx_payload_date == _ist_today_b)
+            idx_alias_map = {
+                'NIFTY 50': 'NIFTY',
+                'NIFTY BANK': 'BANKNIFTY',
+                'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
+                'NIFTY MIDCAP SELECT': 'MIDCPNIFTY'
+            }
+            for row in idx_data['data']:
+                idx_name = str(row.get('index', '')).strip().upper()
+                target_key = idx_alias_map.get(idx_name)
+                if target_key and target_key in result_map:
+                    last_p = clean_num(row.get('last', 0.0))
+                    open_p = clean_num(row.get('open', last_p), default=last_p)
+                    high_p = clean_num(row.get('high', last_p), default=last_p)
+                    low_p = clean_num(row.get('low', last_p), default=last_p)
+                    prev_c = clean_num(row.get('previousClose', last_p), default=last_p)
+                    pct_chg = clean_num(row.get('percentChange', 0.0))
+                    if last_p > 0.0:
+                        result_map[target_key].update({
+                            'live_spot': last_p,
+                            'close': last_p,
+                            'open': open_p,
+                            'high': high_p,
+                            'low': low_p,
+                            'previous_close': prev_c,
+                            'pct_change': pct_chg,
+                            'is_index': True,
+                            'quote_source': 'nse_live' if _idx_is_today else 'nse_stale',
+                            'quote_ts': time.time(),
+                            'quote_date': _idx_payload_date,
+                            'is_stale_quote': (not _idx_is_today)
+                        })
 
         # 3. Populate live spot, prior_close, pct_change & turnover for equities (and any unpopulated index)
         _populate_bulk_quotes_from_yf(result_map)
@@ -1282,8 +1282,240 @@ class LiveMarketDataFeed:
         self._live_atr_cache: Dict[str, float] = {}
         self._live_atr_date: str = ""
         self._const_cache: Dict[str, Tuple[pd.DataFrame, float]] = {}
+        self._oc_last_vol_file: str = os.path.join(CONFIG_DIR, "oc_vol_cache.json")
         self._oc_last_vol: Dict[Tuple[str, str, float, str], Tuple[float, float]] = {}
+        self._oc_last_src_ts: Dict[Tuple[str, str], str] = {}
         self._oc_last_vol_date: str = ""
+        self._load_oc_vol_cache()
+        self._oi_spurts_cache: Optional[Dict[str, Any]] = None
+        self._oi_spurts_ts: float = 0.0
+        self._oi_spurts_prev_file: str = os.path.join(CONFIG_DIR, "oi_spurts_cache.json")
+        self._oi_spurts_prev: Dict[str, Tuple[float, float, float]] = {}
+        self._oi_spurts_prev_src_ts: str = ""
+        self._oi_spurts_prev_date: str = ""
+        self._load_oi_spurts_prev()
+
+    def _load_oi_spurts_prev(self) -> None:
+        today_s = get_ist_time().strftime('%Y-%m-%d')
+        self._oi_spurts_prev_date = today_s
+        if not os.path.exists(self._oi_spurts_prev_file):
+            return
+        try:
+            with open(self._oi_spurts_prev_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            if raw.get('date') != today_s or not isinstance(raw.get('items'), dict):
+                return
+            self._oi_spurts_prev_src_ts = str(raw.get('src_ts') or '')
+            now_ep = time.time()
+            loaded = {}
+            for sym_k, vals in raw['items'].items():
+                if isinstance(vals, list) and len(vals) == 3 and (now_ep - float(vals[0])) <= 1800.0:
+                    loaded[str(sym_k).upper()] = (float(vals[0]), float(vals[1]), float(vals[2]))
+            self._oi_spurts_prev = loaded
+        except Exception:
+            self._oi_spurts_prev = {}
+
+    def _save_oi_spurts_prev(self) -> None:
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            now_ep = time.time()
+            items = {
+                k: [round(float(v[0]), 2), float(v[1]), float(v[2])]
+                for k, v in self._oi_spurts_prev.items()
+                if (now_ep - float(v[0])) <= 1800.0
+            }
+            tmp_p = f"{self._oi_spurts_prev_file}.tmp"
+            with open(tmp_p, 'w', encoding='utf-8') as f:
+                json.dump({'date': self._oi_spurts_prev_date, 'src_ts': self._oi_spurts_prev_src_ts, 'items': items}, f)
+            os.replace(tmp_p, self._oi_spurts_prev_file)
+        except Exception:
+            pass
+
+    def fetch_oi_spurts_snapshot(self, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+        """
+        True full-universe Derivatives-First discovery in just 2 rate-limited NSE calls (60s cached):
+          1. live-analysis-oi-spurts-underlyings: ALL ~230 F&O symbols (latestOI, prevOI, changeInOI, avgInOI %, volume, futValue, optValue, premValue, underlyingValue).
+          2. live-analysis-oi-spurts-contracts: 4 live buildup/unwinding buckets x 25 contracts (Rise-in-OI-Rise, Rise-in-OI-Slide, Slide-in-OI-Rise, Slide-in-OI-Slide).
+        Computes intraday delta_oi & delta_vol velocity vs persisted prior snapshot.
+        """
+        now = time.time()
+        if (not force_refresh) and self._oi_spurts_cache is not None and (now - self._oi_spurts_ts < 60.0):
+            return self._oi_spurts_cache
+        today_s = get_ist_time().strftime('%Y-%m-%d')
+        if self._oi_spurts_prev_date != today_s:
+            self._oi_spurts_prev = {}
+            self._oi_spurts_prev_date = today_s
+
+        u_resp = _safe_nse_fetch(NSE_OI_SPURTS_UNDERLYINGS_URL, origin_url=NSE_OI_SPURTS_PAGE_URL)
+        if not isinstance(u_resp, dict) or not isinstance(u_resp.get('data'), list) or not u_resp['data']:
+            return None
+        c_resp = _safe_nse_fetch(NSE_OI_SPURTS_CONTRACTS_URL, origin_url=NSE_OI_SPURTS_PAGE_URL)
+
+        underlyings: Dict[str, Dict[str, Any]] = {}
+        now_ep = time.time()
+        _u_src_ts = str(u_resp.get('timestamp') or '')
+        _src_ts_advanced = bool(_u_src_ts and _u_src_ts != self._oi_spurts_prev_src_ts)
+        _dirty_prev = False
+        for row in u_resp['data']:
+            sym = str(row.get('symbol') or '').strip().upper()
+            if not sym:
+                continue
+            lat_oi = clean_num(row.get('latestOI', 0.0))
+            prv_oi = clean_num(row.get('prevOI', 0.0))
+            chg_oi = clean_num(row.get('changeInOI', 0.0))
+            avg_in_oi = clean_num(row.get('avgInOI', 0.0))
+            vol = clean_num(row.get('volume', 0.0))
+            fut_val = clean_num(row.get('futValue', 0.0))
+            opt_val = clean_num(row.get('optValue', 0.0))
+            prem_val = clean_num(row.get('premValue', 0.0))
+            uval = clean_num(row.get('underlyingValue', 0.0))
+
+            prev_snap = self._oi_spurts_prev.get(sym)
+            dt_s = (now_ep - prev_snap[0]) if prev_snap is not None else 0.0
+            if prev_snap is not None and 20.0 <= dt_s <= 1800.0 and prev_snap[1] > 0.0 and vol >= prev_snap[2]:
+                _dt_min = max(0.33, dt_s / 60.0)
+                d_oi = lat_oi - prev_snap[1]
+                d_oi_pct_rate = ((d_oi / prev_snap[1]) * 100.0) / _dt_min
+                d_vol_rate = (vol - prev_snap[2]) / _dt_min
+            else:
+                d_oi = 0.0
+                d_oi_pct_rate = 0.0
+                d_vol_rate = 0.0
+            # Advance baseline only when NSE timestamp/OI/vol actually moved (prevents stale poll wiping velocity!)
+            _val_moved = (prev_snap is not None) and ((vol > prev_snap[2]) or (lat_oi != prev_snap[1]))
+            if prev_snap is None or (dt_s >= 20.0 and vol >= prev_snap[2] and (_src_ts_advanced or _val_moved)):
+                self._oi_spurts_prev[sym] = (now_ep, lat_oi, vol)
+                _dirty_prev = True
+
+            underlyings[sym] = {
+                'symbol': sym,
+                'latest_oi': lat_oi,
+                'prev_oi': prv_oi,
+                'change_in_oi': chg_oi,
+                'avg_in_oi_pct': avg_in_oi,
+                'volume': vol,
+                'fut_value': fut_val,
+                'opt_value': opt_val,
+                'prem_value': prem_val,
+                'underlying_value': uval,
+                'intraday_d_oi': round(d_oi, 2),
+                'intraday_d_oi_pct_per_min': round(d_oi_pct_rate, 4),
+                'intraday_d_vol_per_min': round(d_vol_rate, 2),
+                'contract_buckets': [],
+                'bull_contract_hits': 0,
+                'bear_contract_hits': 0,
+                'bull_contract_vol': 0.0,
+                'bear_contract_vol': 0.0,
+            }
+        if _dirty_prev or _src_ts_advanced:
+            if _u_src_ts:
+                self._oi_spurts_prev_src_ts = _u_src_ts
+            self._save_oi_spurts_prev()
+
+        # Map all 4 contract buildup/unwinding buckets onto their underlying symbols
+        # RR: Rise-in-OI-Rise (Long Buildup), RS: Rise-in-OI-Slide (Short Buildup / Writing),
+        # SR: Slide-in-OI-Rise (Short Covering), SS: Slide-in-OI-Slide (Long Unwinding)
+        if isinstance(c_resp, dict) and isinstance(c_resp.get('data'), list):
+            for entry in c_resp['data']:
+                if not isinstance(entry, dict):
+                    continue
+                for bkt_name, rows in entry.items():
+                    if not isinstance(rows, list):
+                        continue
+                    b_low = str(bkt_name).lower()
+                    for cr in rows:
+                        csym = str(cr.get('symbol') or '').strip().upper()
+                        if csym not in underlyings:
+                            continue
+                        opt_tp = str(cr.get('optionType') or '').strip().upper()
+                        inst_tp = str(cr.get('instrumentType') or '').strip().upper()
+                        c_vol = clean_num(cr.get('volume', 0.0))
+                        # Classify directional meaning of contract spurt for the underlying!
+                        if 'FUT' in inst_tp or inst_tp in ('STF', 'IDF'):
+                            if 'rise-in-oi-rise' in b_low:
+                                bias = 'BULL'
+                            elif 'rise-in-oi-slide' in b_low:
+                                bias = 'BEAR'
+                            elif 'slide-in-oi-rise' in b_low:
+                                bias = 'BULL_WEAK'
+                            else:
+                                bias = 'BEAR_WEAK'
+                        elif opt_tp == 'CALL' or opt_tp == 'CE':
+                            if 'rise-in-oi-rise' in b_low or 'slide-in-oi-rise' in b_low:
+                                bias = 'BULL'
+                            else:
+                                bias = 'BEAR'
+                        elif opt_tp == 'PUT' or opt_tp == 'PE':
+                            if 'rise-in-oi-slide' in b_low or 'slide-in-oi-slide' in b_low:
+                                bias = 'BULL'
+                            else:
+                                bias = 'BEAR'
+                        else:
+                            bias = 'NEUTRAL'
+                        _opt_lbl = opt_tp if opt_tp not in ('', '-') else 'FUT'
+                        u_rec = underlyings[csym]
+                        u_rec['contract_buckets'].append(f"{bkt_name}:{_opt_lbl}")
+                        if bias == 'BULL':
+                            u_rec['bull_contract_hits'] += 2
+                            u_rec['bull_contract_vol'] += c_vol
+                        elif bias == 'BULL_WEAK':
+                            u_rec['bull_contract_hits'] += 1
+                            u_rec['bull_contract_vol'] += c_vol * 0.5
+                        elif bias == 'BEAR':
+                            u_rec['bear_contract_hits'] += 2
+                            u_rec['bear_contract_vol'] += c_vol
+                        elif bias == 'BEAR_WEAK':
+                            u_rec['bear_contract_hits'] += 1
+                            u_rec['bear_contract_vol'] += c_vol * 0.5
+
+        pkg = {
+            'timestamp': str(u_resp.get('timestamp') or ''),
+            'curr_trading_date': str(u_resp.get('currTradingDate') or ''),
+            'prev_trading_date': str(u_resp.get('prevTradingDate') or ''),
+            'underlyings': underlyings,
+            'fetched_epoch': now_ep,
+        }
+        self._oi_spurts_cache = pkg
+        self._oi_spurts_ts = now_ep
+        return pkg
+
+    def _load_oc_vol_cache(self) -> None:
+        today_s = get_ist_time().strftime('%Y-%m-%d')
+        self._oc_last_vol_date = today_s
+        if not os.path.exists(self._oc_last_vol_file):
+            return
+        try:
+            with open(self._oc_last_vol_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            if raw.get('date') != today_s or not isinstance(raw.get('items'), dict):
+                return
+            now_ep = time.time()
+            loaded = {}
+            for k_str, val in raw['items'].items():
+                parts = k_str.split('|')
+                if len(parts) == 4 and isinstance(val, list) and len(val) == 2:
+                    ts_v, vol_v = float(val[0]), float(val[1])
+                    if (now_ep - ts_v) <= 600.0 and vol_v >= 0.0:
+                        loaded[(parts[0], parts[1], float(parts[2]), parts[3])] = (ts_v, vol_v)
+            self._oc_last_vol = loaded
+        except Exception:
+            self._oc_last_vol = {}
+
+    def _save_oc_vol_cache(self) -> None:
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            now_ep = time.time()
+            items = {
+                f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": [round(float(v[0]), 2), float(v[1])]
+                for k, v in self._oc_last_vol.items()
+                if (now_ep - float(v[0])) <= 600.0
+            }
+            tmp_p = f"{self._oc_last_vol_file}.tmp"
+            with open(tmp_p, 'w', encoding='utf-8') as f:
+                json.dump({'date': self._oc_last_vol_date, 'items': items}, f)
+            os.replace(tmp_p, self._oc_last_vol_file)
+        except Exception:
+            pass
 
     def _load_wilder_atr_cache(self) -> Dict[str, float]:
         """Loads cached 14-day Wilder daily ATR values from JSON (offline backup only)."""
@@ -1568,13 +1800,18 @@ class LiveMarketDataFeed:
                     df_today['const_cvd'] = df_today['const_delta'].cumsum().round(2)
                     # Rupee-consistent index delta/CVD (never raw unweighted share count!)
                     df_today['bvc_est_delta'] = df_today['const_delta'].astype(float).round(2)
+                    df_today.attrs['flow_source'] = 'const_rupee_1m_proxy'
                 else:
                     df_today['bvc_est_delta'] = (rng_3m * clv_3m).round(2)
+                    df_today.attrs['flow_source'] = 'ohlcv_range_clv_fallback'
+                    logger.warning(f"[CONSTITUENT FLOW FALLBACK] {sym_clean}: constituent coverage <75% or empty; using OHLCV range*CLV proxy.")
             else:
                 if ('delta' in df_today.columns) and float(df_today['volume'].astype(float).sum()) > 0.0:
                     df_today['bvc_est_delta'] = df_today['delta'].astype(float).round(2)
+                    df_today.attrs['flow_source'] = 'ohlcv_1m_clv_proxy'
                 else:
                     df_today['bvc_est_delta'] = (df_today['volume'] * clv_3m).round(2)
+                    df_today.attrs['flow_source'] = 'ohlcv_3m_clv_proxy'
             df_today['cvd'] = df_today['bvc_est_delta'].cumsum().round(2)
 
             tp = (df_today['high'] + df_today['low'] + df_today['close']) / 3.0
@@ -1919,8 +2156,8 @@ class LiveMarketDataFeed:
             self._fut_cache[sym_clean] = None
             return None
 
-        futs = [r for r in resp['data'] if 'FUT' in str(r.get('instrumentType', '')).upper()]
-        opts = [r for r in resp['data'] if 'OPT' in str(r.get('instrumentType', '')).upper()]
+        futs = [r for r in resp['data'] if ('FUT' in str(r.get('instrumentType', '')).upper() or str(r.get('instrumentType', '')).upper() in ('STF', 'IDF'))]
+        opts = [r for r in resp['data'] if ('OPT' in str(r.get('instrumentType', '')).upper() or str(r.get('instrumentType', '')).upper() in ('STO', 'IDO'))]
         if not futs:
             self._last_fut_fetch[sym_clean] = now
             self._fut_cache[sym_clean] = None
@@ -1942,17 +2179,28 @@ class LiveMarketDataFeed:
             return None
         futs_active.sort(key=_fut_exp_dt)
         front = futs_active[0]
-        _front_exp_k = _expiry_key(front.get('expiryDate', ''))
+        # Avoid expiry-roll fake short-covering/unwinding when front expiry is <= 1 day away and next expiry exists
+        if len(futs_active) >= 2 and _trading_days_between(_today_ist_f, _fut_exp_dt(front)) <= 1:
+            _next_fut = futs_active[1]
+            if clean_num(_next_fut.get('openInterest', 0.0)) > clean_num(front.get('openInterest', 0.0)) * 0.50:
+                front = _next_fut
         _f_p = 0.0
         for _fk in ('pchange', 'pChange', 'percentChange'):
             _fv = front.get(_fk)
             if _fv is not None and str(_fv).strip() not in ('', '-', 'None'):
                 _f_p = _fv
                 break
-        opts_front = [o for o in opts if _expiry_key(o.get('expiryDate', '')) == _front_exp_k] if _front_exp_k else opts
-        ce_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts_front if str(o.get('optionType', '')).upper() == 'CE')
-        pe_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts_front if str(o.get('optionType', '')).upper() == 'PE')
+        # Use nearest active option expiry (captures weekly NIFTY/BANKNIFTY volume instead of monthly-only!)
+        _opts_act = [o for o in opts if _fut_exp_dt(o) >= _today_ist_f]
+        if _opts_act:
+            _min_opt_exp = min(_fut_exp_dt(o) for o in _opts_act)
+            opts_front = [o for o in _opts_act if _fut_exp_dt(o) == _min_opt_exp]
+        else:
+            opts_front = opts
+        ce_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts_front if str(o.get('optionType', '')).upper() in ('CE', 'CALL'))
+        pe_vol = sum(clean_num(o.get('totalTradedVolume', 0.0)) for o in opts_front if str(o.get('optionType', '')).upper() in ('PE', 'PUT'))
         _post_ts = time.time()
+        _resp_ts_str = str(resp.get('timestamp') or front.get('timestamp') or '')
         pkg = {
             'symbol': sym_clean,
             'expiry': front.get('expiryDate', ''),
@@ -1964,6 +2212,7 @@ class LiveMarketDataFeed:
             'fut_turnover_cr': round(clean_num(front.get('totalTurnover', 0.0)) / 1e7, 2),
             'opt_ce_vol': ce_vol,
             'opt_pe_vol': pe_vol,
+            'src_timestamp': _resp_ts_str,
             'timestamp': _post_ts,
         }
         self._fut_cache[sym_clean] = pkg
@@ -2106,29 +2355,121 @@ class LiveMarketDataFeed:
 
         return None
 
-    def _eval_orderbook_pressure(self, atm_info: Dict[str, Any], direction: str) -> Dict[str, Any]:
-        """Evaluates real NSE L1/Total Order-Book depth (totalBuyQuantity vs totalSellQuantity, buyQuantity1 vs sellQuantity1).
-        Informational bonus only — spoofable L1 touch sell-wall hard veto removed."""
+    def _eval_orderbook_pressure(self, atm_info: Dict[str, Any], direction: str, strike_band: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Evaluates real NSE L1/Total Order-Book depth (totalBuyQuantity vs totalSellQuantity) across ATM & near strikes."""
         p = 'ce_' if direction.upper() == 'CALL' else 'pe_'
         bid_qty = float(atm_info.get(f'{p}bid_qty', 0.0) or 0.0)
         ask_qty = float(atm_info.get(f'{p}ask_qty', 0.0) or 0.0)
         tot_buy = float(atm_info.get(f'{p}tot_buy', 0.0) or 0.0)
         tot_sell = float(atm_info.get(f'{p}tot_sell', 0.0) or 0.0)
-        ob_ratio = round(tot_buy / max(1.0, tot_sell), 2) if (tot_buy > 0.0 or tot_sell > 0.0) else 0.0
-        touch_ratio = round(bid_qty / max(1.0, ask_qty), 2) if (bid_qty > 0.0 or ask_qty > 0.0) else 1.0
-        ob_bonus = 2.0 if (tot_buy > 0.0 and tot_sell > 0.0 and ob_ratio >= 1.15) else 0.0
+        # Never divide by 1.0 when sell side is zero (kills frozen-book max +4.0 bonus bug!)
+        ob_ratio = round(tot_buy / tot_sell, 2) if (tot_buy > 0.0 and tot_sell > 0.0) else 0.0
+        band_buy = sum(float(x.get(f'{p}tot_buy', 0.0) or 0.0) for x in (strike_band or [atm_info]))
+        band_sell = sum(float(x.get(f'{p}tot_sell', 0.0) or 0.0) for x in (strike_band or [atm_info]))
+        band_ob_ratio = round(band_buy / band_sell, 2) if (band_buy > 0.0 and band_sell > 0.0) else 0.0
+        use_r = band_ob_ratio if band_ob_ratio > 0.0 else ob_ratio
+        if use_r >= 1.75:
+            ob_bonus = 4.0
+        elif use_r >= 1.40:
+            ob_bonus = 3.0
+        elif use_r >= 1.15:
+            ob_bonus = 2.0
+        else:
+            ob_bonus = 0.0
         return {
             'bid_qty': bid_qty, 'ask_qty': ask_qty,
             'tot_buy': tot_buy, 'tot_sell': tot_sell,
-            'ob_buy_ratio': ob_ratio, 'touch_ob_ratio': touch_ratio,
-            'sell_wall_blocked': False, 'ob_bonus': ob_bonus
+            'ob_buy_ratio': ob_ratio, 'band_ob_ratio': band_ob_ratio,
+            'ob_bonus': ob_bonus
+        }
+
+    def evaluate_futures_oi_confluence(self, symbol: str, direction: str = 'CALL', intraday_move_pct: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Real NSE front-expiry Futures OI buildup / unwinding check (works for BOTH Indices and Stocks!).
+        Calibrated to 133-day Bhavcopy study:
+          - Fresh LONG_BUILDUP / SHORT_BUILDUP (with >=0.15% move & >=0.2% OI chg) drives strong score (6..13).
+          - SHORT_COVERING / LONG_UNWINDING alone only scores modest (2..4) since unconfirmed covering often exhausts.
+          - Option volume tilt bonus (+2) ONLY awarded when paired with confirmed fresh Futures OI buildup.
+          - Opposing buildup >= +1.5% blocks entry (fut_hostile_block=True).
+        """
+        sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
+        dir_u = direction.upper().strip()
+        pkg = self.fetch_index_futures_flow(sym_clean)
+        if not pkg:
+            return {'available': False, 'fut_score': 0.0, 'fut_state': 'UNAVAILABLE', 'fut_hostile_block': False}
+        _src_ts = str(pkg.get('src_timestamp') or '').strip()
+        if not _src_ts:
+            return {'available': False, 'fut_score': 0.0, 'fut_state': 'MISSING_TIMESTAMP', 'fut_hostile_block': False}
+        _age_f = _get_oc_timestamp_age_secs({'timestamp': _src_ts})
+        if _age_f is None or not _is_oc_timestamp_fresh({'timestamp': _src_ts}, max_age_secs=180.0):
+            return {'available': False, 'fut_score': 0.0, 'fut_state': 'STALE_TIMESTAMP', 'fut_hostile_block': False}
+        fut_oi = float(pkg.get('fut_oi', 0.0) or 0.0)
+        fut_chg = float(pkg.get('fut_chg_oi', 0.0) or 0.0)
+        raw_fut_pchg = float(pkg.get('fut_pchange', 0.0) or 0.0)
+        # Prefer intraday move vs day_open when supplied (fixes gap-up-and-dump false LONG_BUILDUP!)
+        fut_pchg = float(intraday_move_pct) if (intraday_move_pct is not None and np.isfinite(float(intraday_move_pct))) else raw_fut_pchg
+        fut_vol = float(pkg.get('fut_vol', 0.0) or 0.0)
+        fut_turn_cr = float(pkg.get('fut_turnover_cr', 0.0) or 0.0)
+        opt_ce_v = float(pkg.get('opt_ce_vol', 0.0) or 0.0)
+        opt_pe_v = float(pkg.get('opt_pe_vol', 0.0) or 0.0)
+        fut_prev = fut_oi - fut_chg
+        oi_chg_ratio = (fut_chg / fut_prev) if (fut_oi > 0.0 and fut_prev > 0.0) else 0.0
+
+        # Require meaningful move (>=0.15%) & OI shift (>=0.20%) so +0.01% / +1 contract never scores free points!
+        if fut_pchg >= 0.15 and oi_chg_ratio >= 0.002:
+            fut_state = 'LONG_BUILDUP'
+        elif fut_pchg >= 0.15 and oi_chg_ratio <= -0.002:
+            fut_state = 'SHORT_COVERING'
+        elif fut_pchg <= -0.15 and oi_chg_ratio >= 0.002:
+            fut_state = 'SHORT_BUILDUP'
+        elif fut_pchg <= -0.15 and oi_chg_ratio <= -0.002:
+            fut_state = 'LONG_UNWINDING'
+        else:
+            fut_state = 'NEUTRAL'
+
+        fut_score = 0.0
+        hostile = False
+        mag_pts = min(7.0, abs(oi_chg_ratio) / 0.025 * 7.0)
+        if dir_u == 'CALL':
+            if fut_state == 'LONG_BUILDUP':
+                fut_score = 6.0 + mag_pts
+                if opt_ce_v > 0.0 and opt_pe_v > 0.0 and (opt_ce_v / opt_pe_v) >= 1.15:
+                    fut_score += 2.0
+            elif fut_state == 'SHORT_COVERING':
+                fut_score = 2.0 + min(2.0, mag_pts * 0.3)
+            elif fut_state == 'SHORT_BUILDUP' and oi_chg_ratio >= 0.015:
+                hostile = True
+        else:
+            if fut_state == 'SHORT_BUILDUP':
+                fut_score = 6.0 + mag_pts
+                if opt_pe_v > 0.0 and opt_ce_v > 0.0 and (opt_pe_v / opt_ce_v) >= 1.15:
+                    fut_score += 2.0
+            elif fut_state == 'LONG_UNWINDING':
+                fut_score = 2.0 + min(2.0, mag_pts * 0.3)
+            elif fut_state == 'LONG_BUILDUP' and oi_chg_ratio >= 0.015:
+                hostile = True
+
+        return {
+            'available': True,
+            'fut_state': fut_state,
+            'fut_score': round(min(15.0, max(0.0, fut_score)), 2),
+            'fut_hostile_block': hostile,
+            'fut_oi': fut_oi,
+            'fut_chg_oi': fut_chg,
+            'fut_oi_chg_ratio': round(oi_chg_ratio, 4),
+            'fut_pchange': round(fut_pchg, 2),
+            'fut_vol': fut_vol,
+            'fut_turnover_cr': fut_turn_cr,
+            'opt_ce_vol': opt_ce_v,
+            'opt_pe_vol': opt_pe_v,
         }
 
     def get_live_dual_oi_confluence(self, symbol: str, cur_spot_or_strike: float, direction: str = 'CALL', target_price: Optional[float] = None, is_index: bool = False, eval_mins: Optional[int] = None, is_extended_move: bool = False) -> Dict[str, Any]:
         """
         Pillar 4: Expiry-Filtered Symmetric -4 to +4 OI Engine.
-        1. Filters strictly by active_expiry = records['expiryDates'][0].
-        2. Requires at least 4 strikes below ATM (len(lower_4) == 4) and 4 strikes above ATM (len(upper_4) == 4).
+        1. Filters strictly by _select_non_zero_dte_expiry(expiry_dates) (DTE >= 2).
+        2. Requires at least 4 strikes below ATM (len(lower_4) == 4) and 4 strikes above ATM (len(upper_4) == 4),
+           and includes near-ATM 1-strike ITM unwinding/writing flow (prevents ATM-boundary blindspot).
         3. Enforces symmetric Hard Vetoes on Call Resistance Walls, Put Support Walls, and stale OC (>180s).
         4. When is_extended_move=True, lagging same-side writer buildup (Put writing on rally tops /
            Call writing on drop bottoms) CANNOT pass alone — genuine opposing-side unwinding is mandatory!
@@ -2165,6 +2506,7 @@ class LiveMarketDataFeed:
             _today_oc_str = _ist_now_oc.strftime('%Y-%m-%d')
             if self._oc_last_vol_date != _today_oc_str:
                 self._oc_last_vol = {}
+                self._oc_last_src_ts = {}
                 self._oc_last_vol_date = _today_oc_str
             _now_oc_ep = time.time()
             if expiry_dates and chain_items:
@@ -2172,6 +2514,9 @@ class LiveMarketDataFeed:
                 if not active_expiry:
                     return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_NON_ZERO_DTE_EXPIRY_FAIL_CLOSED'}
                 act_exp_norm = str(active_expiry).strip().upper()
+                _oc_src_ts_str = str(records.get('timestamp') or '').strip()
+                _oc_ts_key = (sym_clean, act_exp_norm)
+                _oc_ts_changed = bool(_oc_src_ts_str and _oc_src_ts_str != self._oc_last_src_ts.get(_oc_ts_key, ''))
                 if rec_uval > 0.0:
                     nse_spot_val = rec_uval
                     ref_spot = rec_uval
@@ -2197,11 +2542,18 @@ class LiveMarketDataFeed:
                     _ck_pe = (sym_clean, act_exp_norm, float(stk), 'PE')
                     _prev_ce_v = self._oc_last_vol.get(_ck_ce)
                     _prev_pe_v = self._oc_last_vol.get(_ck_pe)
-                    _ce_vdiff = (_ce_vol_cur - _prev_ce_v[1]) if (_prev_ce_v is not None and _ce_vol_cur >= _prev_ce_v[1]) else 0.0
-                    _pe_vdiff = (_pe_vol_cur - _prev_pe_v[1]) if (_prev_pe_v is not None and _pe_vol_cur >= _prev_pe_v[1]) else 0.0
-                    if _prev_ce_v is None or (_now_oc_ep - _prev_ce_v[0]) >= 15.0:
+                    _ce_dt = (_now_oc_ep - _prev_ce_v[0]) if _prev_ce_v is not None else 0.0
+                    _pe_dt = (_now_oc_ep - _prev_pe_v[0]) if _prev_pe_v is not None else 0.0
+                    _ce_ok_prev = (_prev_ce_v is not None and 15.0 <= _ce_dt <= 600.0 and _ce_vol_cur >= _prev_ce_v[1])
+                    _pe_ok_prev = (_prev_pe_v is not None and 15.0 <= _pe_dt <= 600.0 and _pe_vol_cur >= _prev_pe_v[1])
+                    _ce_vdiff = (_ce_vol_cur - _prev_ce_v[1]) if _ce_ok_prev else 0.0
+                    _pe_vdiff = (_pe_vol_cur - _prev_pe_v[1]) if _pe_ok_prev else 0.0
+                    _ce_vrate = (_ce_vdiff / max(0.25, _ce_dt / 60.0)) if _ce_ok_prev else 0.0
+                    _pe_vrate = (_pe_vdiff / max(0.25, _pe_dt / 60.0)) if _pe_ok_prev else 0.0
+                    # Only advance baseline timestamp when NSE timestamp advanced or volume grew (never wipe velocity on cached re-poll!)
+                    if _prev_ce_v is None or (_ce_dt >= 15.0 and _ce_vol_cur >= _prev_ce_v[1] and (_oc_ts_changed or _ce_vol_cur > _prev_ce_v[1])):
                         self._oc_last_vol[_ck_ce] = (_now_oc_ep, _ce_vol_cur)
-                    if _prev_pe_v is None or (_now_oc_ep - _prev_pe_v[0]) >= 15.0:
+                    if _prev_pe_v is None or (_pe_dt >= 15.0 and _pe_vol_cur >= _prev_pe_v[1] and (_oc_ts_changed or _pe_vol_cur > _prev_pe_v[1])):
                         self._oc_last_vol[_ck_pe] = (_now_oc_ep, _pe_vol_cur)
 
                     strike_data[stk] = {
@@ -2212,6 +2564,7 @@ class LiveMarketDataFeed:
                         'ce_chg_oi': clean_num(ce.get('changeinOpenInterest', 0.0)),
                         'ce_vol': _ce_vol_cur,
                         'ce_recent_vol_diff': round(_ce_vdiff, 2),
+                        'ce_recent_vol_rate': round(_ce_vrate, 2),
                         'ce_ltp': clean_num(ce.get('lastPrice', 0.0)),
                         'ce_bid': clean_num(ce.get('buyPrice1') or ce.get('bidprice') or ce.get('bidPrice') or 0.0),
                         'ce_ask': clean_num(ce.get('sellPrice1') or ce.get('askPrice') or 0.0),
@@ -2224,6 +2577,7 @@ class LiveMarketDataFeed:
                         'pe_chg_oi': clean_num(pe.get('changeinOpenInterest', 0.0)),
                         'pe_vol': _pe_vol_cur,
                         'pe_recent_vol_diff': round(_pe_vdiff, 2),
+                        'pe_recent_vol_rate': round(_pe_vrate, 2),
                         'pe_ltp': clean_num(pe.get('lastPrice', 0.0)),
                         'pe_bid': clean_num(pe.get('buyPrice1') or pe.get('bidprice') or pe.get('bidPrice') or 0.0),
                         'pe_ask': clean_num(pe.get('sellPrice1') or pe.get('askPrice') or 0.0),
@@ -2233,10 +2587,13 @@ class LiveMarketDataFeed:
                         'pe_tot_sell': clean_num(pe.get('totalSellQuantity', 0.0)),
                         'pe_iv': clean_num(pe.get('impliedVolatility', 0.0)),
                     }
+                if _oc_src_ts_str and strike_data:
+                    self._oc_last_src_ts[_oc_ts_key] = _oc_src_ts_str
 
         # 2. Strict Fail-Closed Rule: Never generate live trading signals on offline stale Bhavcopy cache!
         if not strike_data:
             return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LIVE_NSE_OPTION_CHAIN_UNAVAILABLE_FAIL_CLOSED'}
+        self._save_oc_vol_cache()
 
         # 2B. Eval-Close vs Live NSE Spot Drift Guard (strictly aligned with Telegram ±0.25% idx / ±0.50% stk)
         if eval_spot_in > 0.0 and nse_spot_val > 0.0:
@@ -2272,24 +2629,14 @@ class LiveMarketDataFeed:
         atm_info = strike_data[atm_strike]
         tot_upper_ce_oi = sum(strike_data[s]['ce_oi'] for s in upper_4)
         tot_upper_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in upper_4)
-        tot_upper_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in upper_4)
-        max_otm_ce_oi = max((strike_data[s]['ce_oi'] for s in upper_4), default=0.0)
 
         tot_lower_pe_oi = sum(strike_data[s]['pe_oi'] for s in lower_4)
         tot_lower_pe_chg = sum(strike_data[s]['pe_chg_oi'] for s in lower_4)
-        tot_lower_ce_chg = sum(strike_data[s]['ce_chg_oi'] for s in lower_4)
-        max_otm_pe_oi = max((strike_data[s]['pe_oi'] for s in lower_4), default=0.0)
 
         avg_pe_oi = np.mean([strike_data[s]['pe_oi'] for s in lower_4 + [atm_strike]])
         avg_ce_oi = np.mean([strike_data[s]['ce_oi'] for s in upper_4 + [atm_strike]])
 
-        # Lot-size aware institutional thresholding (real index lots: NIFTY=65, BANKNIFTY=30, FINNIFTY=60, MIDCPNIFTY=120)
-        _idx_lots = {'NIFTY': 65.0, 'BANKNIFTY': 30.0, 'FINNIFTY': 60.0, 'MIDCPNIFTY': 120.0}
-        meta_lot = _idx_lots.get(sym_clean, 30.0 if 'BANK' in sym_clean else (60.0 if 'FIN' in sym_clean else (120.0 if 'MIDCP' in sym_clean else 65.0))) if is_index else 250.0
-        if _BULK_CACHE and sym_clean in _BULK_CACHE:
-            meta_lot = float(_BULK_CACHE[sym_clean].get('lot_size', meta_lot) or meta_lot)
-
-        # Pure Ratio-Based Dual-Scale OI Thresholds (zero hardcoded 40k/50k/1k/2k/500/150/200 contract clamps!)
+        # Pure Ratio-Based Dual-Scale OI Thresholds (zero hardcoded contract clamps!)
         adj_steps = [
             sorted_strikes[i + 1] - sorted_strikes[i]
             for i in range(max(0, atm_idx - 2), min(len(sorted_strikes) - 1, atm_idx + 2))
@@ -2313,8 +2660,11 @@ class LiveMarketDataFeed:
         _time_frac = max(0.25, min(1.0, float(_mins_from_open) / 180.0))
         _min_unwind_ratio = 0.05 * _time_frac
         _min_write_ratio = 0.06 * _time_frac
-        _squeeze_vol_mult = max(0.75, round(1.80 * _time_frac, 2))
+        # Separate stock vs index Gamma/Panic Squeeze thresholds (monthly stock options turn over less than weekly indices!)
+        _squeeze_vol_mult = max(0.75, round(1.80 * _time_frac, 2)) if is_index else max(0.25, round(0.70 * _time_frac, 2))
+        _squeeze_oi_chg_min = (0.08 * _time_frac) if is_index else (0.04 * _time_frac)
         _build_wall_chg_ratio = 0.03 * _time_frac
+        _opp_build_noise_floor = 0.005 * _time_frac
 
         # Relative two-sided ATM OI liquidity check (pure ratio, works for low-OI midcaps & high-OI indices alike!)
         _band_max_avg = max(float(avg_ce_oi or 0.0), float(avg_pe_oi or 0.0))
@@ -2343,7 +2693,9 @@ class LiveMarketDataFeed:
                 s_pe_chg = float(strike_data[s]['pe_chg_oi'] or 0.0)
                 _oth_ce = [float(strike_data[x]['ce_oi'] or 0.0) for x in upper_4 + [atm_strike] if x != s]
                 _avg_ce_ex = float(np.mean(_oth_ce)) if _oth_ce else float(avg_ce_oi or 1.0)
-                _prev_s_ce = max(1.0, s_ce - s_ce_chg)
+                _prev_s_ce = s_ce - s_ce_chg
+                if _prev_s_ce <= 0.0:
+                    continue
                 is_active_building_wall = (
                     (s_ce_chg / _prev_s_ce) >= _build_wall_chg_ratio
                     and s_ce >= 1.50 * _avg_ce_ex
@@ -2353,7 +2705,7 @@ class LiveMarketDataFeed:
                 is_massive_static_wall = (
                     s_ce >= 1.90 * _avg_ce_ex
                     and (s_ce / max(1.0, s_pe)) >= 2.00
-                    and s_ce_chg >= 0.0
+                    and (s_ce_chg > 0.0 or (s_ce_chg == 0.0 and s_pe_chg <= 0.0))
                 )
                 if is_active_building_wall or is_massive_static_wall:
                     call_wall_detected = True
@@ -2362,56 +2714,87 @@ class LiveMarketDataFeed:
             if call_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'CALL_RESISTANCE_WALL_AT_{int(wall_strike_hit)}'}
 
-            # Check 2 (Strict Ratio OI Gate — kills 5-way OR bypass & bearish PCR_chg=0.57 CALL bug!)
-            opp_oi = float(atm_info.get('ce_oi', 0.0) or 0.0) + sum(float(strike_data[s]['ce_oi'] or 0.0) for s in upper_4)
-            opp_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0) + tot_upper_ce_chg
-            sup_oi = float(atm_info.get('pe_oi', 0.0) or 0.0) + tot_lower_pe_oi
-            sup_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_lower_pe_chg
-            opp_prev = max(1.0, opp_oi - opp_chg)
-            sup_prev = max(1.0, sup_oi - sup_chg)
-            opp_vol = float(atm_info.get('ce_vol', 0.0) or 0.0) + sum(float(strike_data[s].get('ce_vol', 0.0) or 0.0) for s in upper_4[:2])
-            if opp_vol <= 0.0:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_CALL_BUYER_VOLUME_DOMINANCE'}
+            # Include near-ATM 1-strike ITM so ITM Call unwinding & aggressive Put writing are NOT blindspots!
+            _near_itm_c = lower_4[-1:]
+            opp_oi = sum(float(strike_data[s]['ce_oi'] or 0.0) for s in _near_itm_c + [atm_strike] + upper_4)
+            opp_chg = sum(float(strike_data[s]['ce_chg_oi'] or 0.0) for s in _near_itm_c + [atm_strike] + upper_4)
+            sup_oi = sum(float(strike_data[s]['pe_oi'] or 0.0) for s in lower_4 + [atm_strike] + upper_4[:1])
+            sup_chg = sum(float(strike_data[s]['pe_chg_oi'] or 0.0) for s in lower_4 + [atm_strike] + upper_4[:1])
+            opp_prev = opp_oi - opp_chg
+            sup_prev = sup_oi - sup_chg
+            if opp_prev <= 0.0 or sup_prev <= 0.0:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INVALID_PRIOR_OI_FAIL_CLOSED'}
+            _call_band_stks = [atm_strike] + upper_4[:2]
+            opp_vol = sum(float(strike_data[s].get('ce_vol', 0.0) or 0.0) for s in _call_band_stks)
+            _sym_pe_band_vol = sum(float(strike_data[s].get('pe_vol', 0.0) or 0.0) for s in _call_band_stks)
+            _min_band_vol = 50.0 if is_index else 5.0
+            if opp_vol < _min_band_vol:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'LOW_CALL_OPTION_VOLUME ({int(opp_vol)} < {int(_min_band_vol)})'}
 
             unwind_ratio = (-opp_chg / opp_prev) if opp_chg < 0.0 else 0.0
             sup_write_ratio = (sup_chg / sup_prev) if sup_chg > 0.0 else 0.0
-            pcr_chg_ratio = (sup_chg / max(1e-6, opp_chg)) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
-            vol_oi_ratio = opp_vol / opp_prev
+            pcr_chg_ratio = (sup_chg / opp_chg) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+            vol_oi_ratio = round(opp_vol / opp_prev, 3)
 
-            # Hard veto whenever Call writing competes with or beats Put writing
-            if opp_chg > 0.0 and pcr_chg_ratio < 1.40:
+            # Noise-guarded hostile Call writing veto (prevents +1 contract noise from killing valid rallies!)
+            if (opp_chg / opp_prev) >= _opp_build_noise_floor and pcr_chg_ratio < 1.40:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'UPPER_CALL_WRITING_RESISTANCE_BLOCKING_RUNWAY (PCR_chg={pcr_chg_ratio:.2f})'}
 
             is_gamma_squeeze = False
-            for s in [atm_strike] + upper_4[:2]:
+            for s in _call_band_stks:
                 s_ce = float(strike_data[s]['ce_oi'] or 0.0)
                 s_ce_vol = float(strike_data[s].get('ce_vol', 0.0) or 0.0)
                 s_ce_chg = float(strike_data[s]['ce_chg_oi'] or 0.0)
                 s_prev_ce = s_ce - s_ce_chg
-                if s_prev_ce >= 0.25 * max(1.0, avg_ce_oi) and s_ce_chg < 0.0:
-                    if (s_ce_vol / s_prev_ce) >= _squeeze_vol_mult and (abs(s_ce_chg) / s_prev_ce) >= (0.08 * _time_frac):
+                if s_prev_ce > 0.0 and s_prev_ce >= 0.25 * max(1.0, avg_ce_oi) and s_ce_chg < 0.0:
+                    if (s_ce_vol / s_prev_ce) >= _squeeze_vol_mult and (abs(s_ce_chg) / s_prev_ce) >= _squeeze_oi_chg_min:
                         is_gamma_squeeze = True
                         break
 
             has_unwind = (unwind_ratio >= _min_unwind_ratio) or is_gamma_squeeze
-            has_dominant_support = (sup_write_ratio >= _min_write_ratio) and (opp_chg <= 0.0 or pcr_chg_ratio >= 1.50)
+            has_dominant_support = (sup_write_ratio >= _min_write_ratio) and ((opp_chg / opp_prev) < _opp_build_noise_floor or pcr_chg_ratio >= 1.50)
             if is_extended_move and (not has_unwind):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LAGGING_PUT_WRITING_ONLY_ON_EXTENDED_MOVE_BLOCKED', 'oi_source_age_secs': round(oi_source_age_secs, 1) if oi_source_age_secs is not None else None, 'oi_extended_mode': True}
             if not (has_unwind or has_dominant_support):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_CALL_UNWINDING_FAIL'}
 
-            ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL')
-            score = 6.0
+            _call_band_rows = [strike_data[s] for s in _call_band_stks]
+            ob_metrics = self._eval_orderbook_pressure(atm_info, 'CALL', strike_band=_call_band_rows)
+            # Symmetric 3-strike fresh option volume rate per min (normalizes mismatched poll intervals!)
+            _dir_vdiff = sum(float(strike_data[s].get('ce_recent_vol_diff', 0.0) or 0.0) for s in _call_band_stks)
+            _opp_vdiff = sum(float(strike_data[s].get('pe_recent_vol_diff', 0.0) or 0.0) for s in _call_band_stks)
+            _dir_vrate = sum(float(strike_data[s].get('ce_recent_vol_rate', 0.0) or 0.0) for s in _call_band_stks)
+            _opp_vrate = sum(float(strike_data[s].get('pe_recent_vol_rate', 0.0) or 0.0) for s in _call_band_stks)
+            _tot_vrate = _dir_vrate + _opp_vrate
+            _tot_vdiff = _dir_vdiff + _opp_vdiff
+            _recent_vol_ratio = round(_dir_vrate / max(1.0, _opp_vrate), 2) if _tot_vrate > 0.0 else 0.0
+            _recent_vol_bonus = 0.0
+            if _tot_vrate > 0.0:
+                _band_tot_vol = max(1.0, opp_vol + _sym_pe_band_vol)
+                if (_tot_vdiff / _band_tot_vol) >= 0.002 and (_dir_vrate / _tot_vrate) < 0.25:
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'RECENT_OPTION_FLOW_OPPOSING_CALL (CE_r={_dir_vrate:.1f}/m vs PE_r={_opp_vrate:.1f}/m)'}
+                if _recent_vol_ratio >= 1.50:
+                    _recent_vol_bonus = 4.0
+                elif _recent_vol_ratio >= 1.15:
+                    _recent_vol_bonus = 2.0
+
+            # Wire vol_oi_ratio into scoring (0..3 pts; stock vs index scaled!)
+            _voi_ref = 1.0 if is_index else 0.35
+            _vol_oi_bonus = round(min(3.0, (vol_oi_ratio / _voi_ref) * 1.5), 2) if vol_oi_ratio >= (0.5 * _voi_ref) else 0.0
+
+            score = 4.0
             if is_gamma_squeeze:
-                score += 6.0
+                score += 9.0
             elif has_unwind:
-                score += min(5.0, 2.0 + (unwind_ratio / max(0.01, _min_unwind_ratio)) * 1.5)
+                score += min(7.0, 3.0 + (unwind_ratio / max(0.01, _min_unwind_ratio)) * 2.0)
             if has_dominant_support:
-                score += min(4.0, 1.5 + min(2.5, max(0.0, pcr_chg_ratio - 1.0) * 1.25))
+                score += min(5.0, 1.5 + min(3.5, max(0.0, pcr_chg_ratio - 1.0) * 1.4))
             if float(atm_info.get('pe_chg_oi', 0.0) or 0.0) > 0.0:
                 score += 2.0
+            score += _vol_oi_bonus
             score += ob_metrics['ob_bonus']
-            score = round(min(20.0, max(6.0, score)), 2)
+            score += _recent_vol_bonus
+            score = round(min(30.0, max(4.0, score)), 2)
 
             return {
                 'confluent': True,
@@ -2419,6 +2802,13 @@ class LiveMarketDataFeed:
                 'score': score,
                 'reason': 'GAMMA_SQUEEZE_SHORT_COVERING_CONFIRMED' if is_gamma_squeeze else 'CLEAR_CALL_RUNWAY_AND_SUPPORT_WALL',
                 'is_gamma_squeeze': is_gamma_squeeze,
+                'vol_oi_ratio': vol_oi_ratio,
+                'unwind_ratio': round(unwind_ratio, 4),
+                'sup_write_ratio': round(sup_write_ratio, 4),
+                'pcr_chg_ratio': round(pcr_chg_ratio, 2),
+                'recent_vol_diff': round(_dir_vdiff, 2),
+                'recent_opp_vol_diff': round(_opp_vdiff, 2),
+                'recent_vol_ratio': _recent_vol_ratio,
                 'oi_source_age_secs': round(oi_source_age_secs, 1) if oi_source_age_secs is not None else None,
                 'oi_extended_mode': bool(is_extended_move),
                 'atm_strike': atm_strike,
@@ -2442,7 +2832,9 @@ class LiveMarketDataFeed:
                 s_ce_chg = float(strike_data[s]['ce_chg_oi'] or 0.0)
                 _oth_pe = [float(strike_data[x]['pe_oi'] or 0.0) for x in lower_4 + [atm_strike] if x != s]
                 _avg_pe_ex = float(np.mean(_oth_pe)) if _oth_pe else float(avg_pe_oi or 1.0)
-                _prev_s_pe = max(1.0, s_pe - s_pe_chg)
+                _prev_s_pe = s_pe - s_pe_chg
+                if _prev_s_pe <= 0.0:
+                    continue
                 is_active_building_wall = (
                     (s_pe_chg / _prev_s_pe) >= _build_wall_chg_ratio
                     and s_pe >= 1.50 * _avg_pe_ex
@@ -2452,7 +2844,7 @@ class LiveMarketDataFeed:
                 is_massive_static_wall = (
                     s_pe >= 1.90 * _avg_pe_ex
                     and (s_pe / max(1.0, s_ce)) >= 2.00
-                    and s_pe_chg >= 0.0
+                    and (s_pe_chg > 0.0 or (s_pe_chg == 0.0 and s_ce_chg <= 0.0))
                 )
                 if is_active_building_wall or is_massive_static_wall:
                     put_wall_detected = True
@@ -2461,54 +2853,84 @@ class LiveMarketDataFeed:
             if put_wall_detected:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'PUT_SUPPORT_WALL_AT_{int(wall_strike_hit)}'}
 
-            opp_oi = float(atm_info.get('pe_oi', 0.0) or 0.0) + tot_lower_pe_oi
-            opp_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_lower_pe_chg
-            sup_oi = float(atm_info.get('ce_oi', 0.0) or 0.0) + tot_upper_ce_oi
-            sup_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0) + tot_upper_ce_chg
-            opp_prev = max(1.0, opp_oi - opp_chg)
-            sup_prev = max(1.0, sup_oi - sup_chg)
-            opp_vol = float(atm_info.get('pe_vol', 0.0) or 0.0) + sum(float(strike_data[s].get('pe_vol', 0.0) or 0.0) for s in lower_4[-2:])
-            if opp_vol <= 0.0:
-                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_PUT_BUYER_VOLUME_DOMINANCE'}
+            # Include near-ATM 1-strike ITM so ITM Put unwinding & aggressive Call writing are NOT blindspots!
+            _near_itm_p = upper_4[:1]
+            opp_oi = sum(float(strike_data[s]['pe_oi'] or 0.0) for s in lower_4 + [atm_strike] + _near_itm_p)
+            opp_chg = sum(float(strike_data[s]['pe_chg_oi'] or 0.0) for s in lower_4 + [atm_strike] + _near_itm_p)
+            sup_oi = sum(float(strike_data[s]['ce_oi'] or 0.0) for s in lower_4[-1:] + [atm_strike] + upper_4)
+            sup_chg = sum(float(strike_data[s]['ce_chg_oi'] or 0.0) for s in lower_4[-1:] + [atm_strike] + upper_4)
+            opp_prev = opp_oi - opp_chg
+            sup_prev = sup_oi - sup_chg
+            if opp_prev <= 0.0 or sup_prev <= 0.0:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'INVALID_PRIOR_OI_FAIL_CLOSED'}
+            _put_band_stks = [atm_strike] + lower_4[-2:]
+            opp_vol = sum(float(strike_data[s].get('pe_vol', 0.0) or 0.0) for s in _put_band_stks)
+            _sym_ce_band_vol = sum(float(strike_data[s].get('ce_vol', 0.0) or 0.0) for s in _put_band_stks)
+            _min_band_vol = 50.0 if is_index else 5.0
+            if opp_vol < _min_band_vol:
+                return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'LOW_PUT_OPTION_VOLUME ({int(opp_vol)} < {int(_min_band_vol)})'}
 
             unwind_ratio = (-opp_chg / opp_prev) if opp_chg < 0.0 else 0.0
             sup_write_ratio = (sup_chg / sup_prev) if sup_chg > 0.0 else 0.0
-            cpr_chg_ratio = (sup_chg / max(1e-6, opp_chg)) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
-            vol_oi_ratio = opp_vol / opp_prev
+            cpr_chg_ratio = (sup_chg / opp_chg) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+            vol_oi_ratio = round(opp_vol / opp_prev, 3)
 
-            if opp_chg > 0.0 and cpr_chg_ratio < 1.40:
+            if (opp_chg / opp_prev) >= _opp_build_noise_floor and cpr_chg_ratio < 1.40:
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'LOWER_PUT_WRITING_SUPPORT_BLOCKING_RUNWAY (CPR_chg={cpr_chg_ratio:.2f})'}
 
             is_panic_squeeze = False
-            for s in [atm_strike] + lower_4[-2:]:
+            for s in _put_band_stks:
                 s_pe = float(strike_data[s]['pe_oi'] or 0.0)
                 s_pe_vol = float(strike_data[s].get('pe_vol', 0.0) or 0.0)
                 s_pe_chg = float(strike_data[s]['pe_chg_oi'] or 0.0)
                 s_prev_pe = s_pe - s_pe_chg
-                if s_prev_pe >= 0.25 * max(1.0, avg_pe_oi) and s_pe_chg < 0.0:
-                    if (s_pe_vol / s_prev_pe) >= _squeeze_vol_mult and (abs(s_pe_chg) / s_prev_pe) >= (0.08 * _time_frac):
+                if s_prev_pe > 0.0 and s_prev_pe >= 0.25 * max(1.0, avg_pe_oi) and s_pe_chg < 0.0:
+                    if (s_pe_vol / s_prev_pe) >= _squeeze_vol_mult and (abs(s_pe_chg) / s_prev_pe) >= _squeeze_oi_chg_min:
                         is_panic_squeeze = True
                         break
 
             has_unwind = (unwind_ratio >= _min_unwind_ratio) or is_panic_squeeze
-            has_dominant_resistance = (sup_write_ratio >= _min_write_ratio) and (opp_chg <= 0.0 or cpr_chg_ratio >= 1.50)
+            has_dominant_resistance = (sup_write_ratio >= _min_write_ratio) and ((opp_chg / opp_prev) < _opp_build_noise_floor or cpr_chg_ratio >= 1.50)
             if is_extended_move and (not has_unwind):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'LAGGING_CALL_WRITING_ONLY_ON_EXTENDED_MOVE_BLOCKED', 'oi_source_age_secs': round(oi_source_age_secs, 1) if oi_source_age_secs is not None else None, 'oi_extended_mode': True}
             if not (has_unwind or has_dominant_resistance):
                 return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': 'NO_INSTITUTIONAL_PUT_UNWINDING_FAIL'}
 
-            ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT')
-            score = 6.0
+            _put_band_rows = [strike_data[s] for s in _put_band_stks]
+            ob_metrics = self._eval_orderbook_pressure(atm_info, 'PUT', strike_band=_put_band_rows)
+            _dir_vdiff = sum(float(strike_data[s].get('pe_recent_vol_diff', 0.0) or 0.0) for s in _put_band_stks)
+            _opp_vdiff = sum(float(strike_data[s].get('ce_recent_vol_diff', 0.0) or 0.0) for s in _put_band_stks)
+            _dir_vrate = sum(float(strike_data[s].get('pe_recent_vol_rate', 0.0) or 0.0) for s in _put_band_stks)
+            _opp_vrate = sum(float(strike_data[s].get('ce_recent_vol_rate', 0.0) or 0.0) for s in _put_band_stks)
+            _tot_vrate = _dir_vrate + _opp_vrate
+            _tot_vdiff = _dir_vdiff + _opp_vdiff
+            _recent_vol_ratio = round(_dir_vrate / max(1.0, _opp_vrate), 2) if _tot_vrate > 0.0 else 0.0
+            _recent_vol_bonus = 0.0
+            if _tot_vrate > 0.0:
+                _band_tot_vol = max(1.0, opp_vol + _sym_ce_band_vol)
+                if (_tot_vdiff / _band_tot_vol) >= 0.002 and (_dir_vrate / _tot_vrate) < 0.25:
+                    return {'confluent': False, 'confluence': False, 'score': 0.0, 'reason': f'RECENT_OPTION_FLOW_OPPOSING_PUT (PE_r={_dir_vrate:.1f}/m vs CE_r={_opp_vrate:.1f}/m)'}
+                if _recent_vol_ratio >= 1.50:
+                    _recent_vol_bonus = 4.0
+                elif _recent_vol_ratio >= 1.15:
+                    _recent_vol_bonus = 2.0
+
+            _voi_ref = 1.0 if is_index else 0.35
+            _vol_oi_bonus = round(min(3.0, (vol_oi_ratio / _voi_ref) * 1.5), 2) if vol_oi_ratio >= (0.5 * _voi_ref) else 0.0
+
+            score = 4.0
             if is_panic_squeeze:
-                score += 6.0
+                score += 9.0
             elif has_unwind:
-                score += min(5.0, 2.0 + (unwind_ratio / max(0.01, _min_unwind_ratio)) * 1.5)
+                score += min(7.0, 3.0 + (unwind_ratio / max(0.01, _min_unwind_ratio)) * 2.0)
             if has_dominant_resistance:
-                score += min(4.0, 1.5 + min(2.5, max(0.0, cpr_chg_ratio - 1.0) * 1.25))
+                score += min(5.0, 1.5 + min(3.5, max(0.0, cpr_chg_ratio - 1.0) * 1.4))
             if float(atm_info.get('ce_chg_oi', 0.0) or 0.0) > 0.0:
                 score += 2.0
+            score += _vol_oi_bonus
             score += ob_metrics['ob_bonus']
-            score = round(min(20.0, max(6.0, score)), 2)
+            score += _recent_vol_bonus
+            score = round(min(30.0, max(4.0, score)), 2)
 
             return {
                 'confluent': True,
@@ -2516,6 +2938,13 @@ class LiveMarketDataFeed:
                 'score': score,
                 'reason': 'PANIC_SQUEEZE_LONG_UNWINDING_CONFIRMED' if is_panic_squeeze else 'CLEAR_PUT_RUNWAY_AND_RESISTANCE_WALL',
                 'is_panic_squeeze': is_panic_squeeze,
+                'vol_oi_ratio': vol_oi_ratio,
+                'unwind_ratio': round(unwind_ratio, 4),
+                'sup_write_ratio': round(sup_write_ratio, 4),
+                'cpr_chg_ratio': round(cpr_chg_ratio, 2),
+                'recent_vol_diff': round(_dir_vdiff, 2),
+                'recent_opp_vol_diff': round(_opp_vdiff, 2),
+                'recent_vol_ratio': _recent_vol_ratio,
                 'oi_source_age_secs': round(oi_source_age_secs, 1) if oi_source_age_secs is not None else None,
                 'oi_extended_mode': bool(is_extended_move),
                 'atm_strike': atm_strike,
@@ -2529,7 +2958,7 @@ class LiveMarketDataFeed:
                 'live_chain_verified': True
             }
 
-    def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, risk_pct: Optional[float] = None, eval_mins: Optional[int] = None, is_extended_move: bool = False) -> Dict[str, Any]:
+    def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, risk_pct: Optional[float] = None, eval_mins: Optional[int] = None, is_extended_move: bool = False, intraday_move_pct: Optional[float] = None) -> Dict[str, Any]:
         """
         Fail-Closed Real Option Pricing Engine (ITM Delta 0.65-0.70, DTE >= 2):
         - Completely zero synthetic fallbacks.
@@ -2544,6 +2973,14 @@ class LiveMarketDataFeed:
                 'is_live_chain_verified': False,
                 'is_liquid': False,
                 'rejected_reason': f"OI_CONFLUENCE_FAILED: {oi_res.get('reason')}"
+            }
+        # Wire real live NSE front-expiry Futures OI buildup/unwinding confirmation (indices + stocks!)
+        fut_res = self.evaluate_futures_oi_confluence(sym_clean, direction=direction, intraday_move_pct=intraday_move_pct)
+        if fut_res.get('fut_hostile_block', False):
+            return {
+                'is_live_chain_verified': False,
+                'is_liquid': False,
+                'rejected_reason': f"HOSTILE_FUTURES_{fut_res.get('fut_state', 'OPPOSING')} ({fut_res.get('fut_oi_chg_ratio', 0.0)*100:+.2f}%)"
             }
 
         exp_str = str(oi_res.get('expiry_date', ''))
@@ -2575,6 +3012,7 @@ class LiveMarketDataFeed:
         pfx = 'ce_' if opt_type == 'CE' else 'pe_'
         max_spread_pct = 0.025 if is_index else 0.045
         min_prem_spot = 0.0020 if is_index else 0.0080
+        min_sel_vol = 20.0 if is_index else 3.0
 
         # ITM Strike Selection targeting forward-adjusted Black-76 Delta ~0.65-0.70 (pure ratio checks!)
         target_delta = 0.675
@@ -2593,7 +3031,7 @@ class LiveMarketDataFeed:
                 bq_c = float(info_c.get(f'{pfx}bid_qty', 0.0) or 0.0)
                 aq_c = float(info_c.get(f'{pfx}ask_qty', 0.0) or 0.0)
                 vol_c = float(info_c.get(f'{pfx}vol', 0.0) or 0.0)
-                if bid_c <= 0.0 or ask_c < bid_c or bq_c <= 0.0 or aq_c <= 0.0 or vol_c <= 0.0 or iv_c <= 0.0:
+                if bid_c <= 0.0 or ask_c < bid_c or bq_c <= 0.0 or aq_c <= 0.0 or vol_c < min_sel_vol or iv_c <= 0.0:
                     continue
                 if (ask_c / max(1.0, ref_spot)) < min_prem_spot:
                     continue
@@ -2624,7 +3062,7 @@ class LiveMarketDataFeed:
                     fb_bq = float(fb_inf.get(f'{pfx}bid_qty', 0.0) or 0.0)
                     fb_aq = float(fb_inf.get(f'{pfx}ask_qty', 0.0) or 0.0)
                     fb_vol = float(fb_inf.get(f'{pfx}vol', 0.0) or 0.0)
-                    if fb_inf and fb_bid > 0.0 and fb_ask >= fb_bid and fb_bq > 0.0 and fb_aq > 0.0 and fb_vol > 0.0 and fb_iv > 0.0:
+                    if fb_inf and fb_bid > 0.0 and fb_ask >= fb_bid and fb_bq > 0.0 and fb_aq > 0.0 and fb_vol >= min_sel_vol and fb_iv > 0.0:
                         fb_g = compute_bs_greeks(ref_spot, fb_stk, dte_bs, fb_iv, direction)
                         fb_d = fb_g['delta']
                         if 0.55 <= fb_d <= 0.85:
@@ -2646,10 +3084,16 @@ class LiveMarketDataFeed:
         ask = float(atm_info.get(f'{pfx}ask', 0.0))
         vol = float(atm_info.get(f'{pfx}vol', 0.0))
         iv = float(atm_info.get(f'{pfx}iv', 0.0))
-        ob_m = self._eval_orderbook_pressure(atm_info, direction)
+        # Keep band OB metrics from OI scoring; read selected-strike touch qty directly (no discarded ob_bonus call!)
+        ob_m = oi_res.get('ob_metrics') or {}
+        _sel_bq = float(atm_info.get(f'{pfx}bid_qty', 0.0) or 0.0)
+        _sel_aq = float(atm_info.get(f'{pfx}ask_qty', 0.0) or 0.0)
+        _sel_tb = float(atm_info.get(f'{pfx}tot_buy', 0.0) or 0.0)
+        _sel_ts = float(atm_info.get(f'{pfx}tot_sell', 0.0) or 0.0)
+        _sel_ob_r = round(_sel_tb / _sel_ts, 2) if (_sel_tb > 0.0 and _sel_ts > 0.0) else 0.0
 
         # Strict fail-closed two-sided book validation (never bypass when bid_qty/ask_qty missing!)
-        if ltp <= 0.0 or bid <= 0.0 or ask <= 0.0 or ask < bid or vol <= 0.0 or ob_m['bid_qty'] <= 0.0 or ob_m['ask_qty'] <= 0.0:
+        if ltp <= 0.0 or bid <= 0.0 or ask <= 0.0 or ask < bid or vol < min_sel_vol or _sel_bq <= 0.0 or _sel_aq <= 0.0:
             return {
                 'is_live_chain_verified': False,
                 'is_liquid': False,
@@ -2781,14 +3225,31 @@ class LiveMarketDataFeed:
             'target_1': opt_t1,
             'target_2': opt_t2,
             'oi_score': float(oi_res.get('score', 12.0)),
+            'oi_reason': str(oi_res.get('reason', '')),
+            'is_gamma_squeeze': bool(oi_res.get('is_gamma_squeeze', False)),
+            'is_panic_squeeze': bool(oi_res.get('is_panic_squeeze', False)),
+            'vol_oi_ratio': float(oi_res.get('vol_oi_ratio', 0.0) or 0.0),
+            'unwind_ratio': float(oi_res.get('unwind_ratio', 0.0) or 0.0),
+            'sup_write_ratio': float(oi_res.get('sup_write_ratio', 0.0) or 0.0),
+            'fut_score': float(fut_res.get('fut_score', 0.0)),
+            'fut_state': str(fut_res.get('fut_state', 'UNAVAILABLE')),
+            'fut_oi': float(fut_res.get('fut_oi', 0.0) or 0.0),
+            'fut_chg_oi': float(fut_res.get('fut_chg_oi', 0.0) or 0.0),
+            'fut_oi_chg_ratio': float(fut_res.get('fut_oi_chg_ratio', 0.0) or 0.0),
+            'fut_pchange': float(fut_res.get('fut_pchange', 0.0) or 0.0),
+            'fut_turnover_cr': float(fut_res.get('fut_turnover_cr', 0.0) or 0.0),
+            'recent_vol_diff': float(oi_res.get('recent_vol_diff', 0.0) or 0.0),
+            'recent_opp_vol_diff': float(oi_res.get('recent_opp_vol_diff', 0.0) or 0.0),
+            'recent_vol_ratio': float(oi_res.get('recent_vol_ratio', 0.0) or 0.0),
+            'band_ob_ratio': float(ob_m.get('band_ob_ratio', 0.0)),
             'oi_source_age_secs': oi_res.get('oi_source_age_secs'),
             'oi_extended_mode': bool(oi_res.get('oi_extended_mode', is_extended_move)),
             'ob_metrics': ob_m,
-            'ob_buy_ratio': ob_m['ob_buy_ratio'],
-            'tot_buy_qty': ob_m['tot_buy'],
-            'tot_sell_qty': ob_m['tot_sell'],
-            'bid_qty': ob_m['bid_qty'],
-            'ask_qty': ob_m['ask_qty'],
+            'ob_buy_ratio': _sel_ob_r,
+            'tot_buy_qty': _sel_tb,
+            'tot_sell_qty': _sel_ts,
+            'bid_qty': _sel_bq,
+            'ask_qty': _sel_aq,
             'atm_info': oi_res.get('atm_info', atm_info),
             'selected_info': atm_info,
             'is_liquid': True,

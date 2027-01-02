@@ -60,8 +60,6 @@ CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 
 INDEX_NAMES = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY']
 MIN_STOCK_PRICE = 400.0
-INDEX_SCORE_THRESHOLD = 60.0
-STOCK_SCORE_THRESHOLD = 80.0
 
 MAX_SLAB_TRADES = 4
 MAX_INDEX_PER_SLAB = 4
@@ -100,8 +98,8 @@ def get_symbol_lot_size(sym_clean: str) -> float:
     _idx_def_lots = {'NIFTY': 65.0, 'BANKNIFTY': 30.0, 'FINNIFTY': 60.0, 'MIDCPNIFTY': 120.0}
     if sym_u in INDEX_NAMES:
         return _idx_def_lots.get(sym_u, 65.0)
-    print(f"[LOT SIZE WARNING]: Missing official lot for {sym_u}; using fallback 250.0.")
-    return 250.0
+    print(f"[LOT SIZE WARNING]: Missing official lot for {sym_u}; failing closed (0.0).")
+    return 0.0
 
 
 def is_in_active_trading_slab(ist_dt: datetime.datetime) -> bool:
@@ -127,21 +125,22 @@ def is_in_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
 
 def is_in_index_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    I02 PDH/PDL Index Window (enforces >=40m runway before BOTH 11:15 & 14:15 force-close!):
-    Morning: 09:30 AM to 10:35 AM IST (570 to 635 mins)
-    Afternoon: 01:15 PM to 01:35 PM IST (795 to 815 mins)
+    Index Fresh Entry Window (enforces >=30m runway before BOTH 11:15 & 14:15 force-close!):
+    Morning: 09:30 AM to 10:45 AM IST (570 to 645 mins)
+    Afternoon: 01:15 PM to 01:45 PM IST (795 to 825 mins)
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (570 <= tot_m <= 635) or (795 <= tot_m <= 815)
+    return (570 <= tot_m <= 645) or (795 <= tot_m <= 825)
 
 
 def is_in_stock_fresh_signal_window(ist_dt: datetime.datetime) -> bool:
     """
-    Morning-Only Silent Stock Pre-Breakout Window:
-    Morning Prime: 09:30 AM to 10:42 AM IST (570 to 642 mins — captures final 10:39 closed 3m bar matching engine.py <= 640!)
+    Stock Derivatives-First Fresh Entry Window (enforces >=20m runway before BOTH 11:15 & 14:15 force-close!):
+    Morning Prime: 09:30 AM to 10:55 AM IST (570 to 655 mins)
+    Afternoon Prime: 01:15 PM to 01:55 PM IST (795 to 835 mins)
     """
     tot_m = ist_dt.hour * 60 + ist_dt.minute
-    return (570 <= tot_m <= 642)
+    return (570 <= tot_m <= 655) or (795 <= tot_m <= 835)
 
 
 def get_current_trading_slab_name(ist_dt: datetime.datetime) -> Optional[str]:
@@ -202,7 +201,8 @@ def verify_authoritative_bhavcopy_oi(
     target_price: Optional[float] = None,
     is_index: bool = False,
     spot_prior_close: float = 0.0,
-    min_dte: int = 2
+    min_dte: int = 2,
+    is_extended_move: bool = False,
 ) -> Dict[str, Any]:
     bhav_files = glob.glob(os.path.join(CURRENT_DIR, 'bhavcopy_cache', '*.parquet'))
     if not bhav_files:
@@ -234,6 +234,54 @@ def verify_authoritative_bhavcopy_oi(
         return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_NO_SYMBOL_ROW'}
 
     sub = sub.copy()
+    # Extract front active-expiry Futures (STF/IDF) OI buildup/unwinding from the same Bhavcopy for live parity!
+    fut_score = 0.0
+    fut_state = 'UNAVAILABLE'
+    fut_oi_chg_ratio = 0.0
+    fut_hostile_block = False
+    if 'FinInstrmTp' in sub.columns:
+        _fut_rows = sub[sub['FinInstrmTp'].astype(str).str.upper().str.strip().isin(['STF', 'IDF'])].copy()
+        if not _fut_rows.empty:
+            _fut_rows['_fexp'] = pd.to_datetime(_fut_rows['XpryDt'], errors='coerce')
+            _fut_act = _fut_rows[_fut_rows['_fexp'].dt.normalize() >= pd.Timestamp(d)]
+            if not _fut_act.empty:
+                _fr = _fut_act.sort_values('_fexp', na_position='last').iloc[0]
+                _f_oi = clean_num(_fr.get('OpnIntrst', 0.0))
+                _f_chg = clean_num(_fr.get('ChngInOpnIntrst', 0.0))
+                _f_cls = clean_num(_fr.get('ClsPric', 0.0))
+                _f_prv = clean_num(_fr.get('PrvsClsgPric', 0.0))
+                _f_pchg = ((_f_cls - _f_prv) / _f_prv * 100.0) if (_f_cls > 0.0 and _f_prv > 0.0) else 0.0
+                _f_prev_oi = _f_oi - _f_chg
+                fut_oi_chg_ratio = (_f_chg / _f_prev_oi) if (_f_oi > 0.0 and _f_prev_oi > 0.0) else 0.0
+                if _f_pchg >= 0.15 and fut_oi_chg_ratio >= 0.002:
+                    fut_state = 'LONG_BUILDUP'
+                elif _f_pchg >= 0.15 and fut_oi_chg_ratio <= -0.002:
+                    fut_state = 'SHORT_COVERING'
+                elif _f_pchg <= -0.15 and fut_oi_chg_ratio >= 0.002:
+                    fut_state = 'SHORT_BUILDUP'
+                elif _f_pchg <= -0.15 and fut_oi_chg_ratio <= -0.002:
+                    fut_state = 'LONG_UNWINDING'
+                else:
+                    fut_state = 'NEUTRAL'
+                _mag = min(7.0, abs(fut_oi_chg_ratio) / 0.025 * 7.0)
+                if direction == 'CALL':
+                    if fut_state == 'LONG_BUILDUP':
+                        fut_score = 6.0 + _mag
+                    elif fut_state == 'SHORT_COVERING':
+                        fut_score = 2.0 + min(2.0, _mag * 0.3)
+                    elif fut_state == 'SHORT_BUILDUP' and fut_oi_chg_ratio >= 0.015:
+                        fut_hostile_block = True
+                else:
+                    if fut_state == 'SHORT_BUILDUP':
+                        fut_score = 6.0 + _mag
+                    elif fut_state == 'LONG_UNWINDING':
+                        fut_score = 2.0 + min(2.0, _mag * 0.3)
+                    elif fut_state == 'LONG_BUILDUP' and fut_oi_chg_ratio >= 0.015:
+                        fut_hostile_block = True
+                fut_score = round(min(15.0, max(0.0, fut_score)), 2)
+    if fut_hostile_block:
+        return {'confluent': False, 'score': 0.0, 'reason': f'HOSTILE_BHAVCOPY_FUTURES_{fut_state}'}
+
     sub['OptnTp'] = sub['OptnTp'].astype(str).str.upper().str.strip()
     sub = sub[sub['OptnTp'].isin(['CE', 'PE'])]
     if sub.empty:
@@ -300,8 +348,8 @@ def verify_authoritative_bhavcopy_oi(
     atm_idx = sorted_strikes.index(atm_strike)
     lower_4 = sorted_strikes[max(0, atm_idx - 4):atm_idx]
     upper_4 = sorted_strikes[atm_idx + 1:min(len(sorted_strikes), atm_idx + 5)]
-    if len(lower_4) < 2 or len(upper_4) < 2:
-        return {'confluent': False, 'score': 0.0, 'atm_strike': atm_strike, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_ATM_AT_CHAIN_BOUNDARY'}
+    if len(lower_4) < 4 or len(upper_4) < 4:
+        return {'confluent': False, 'score': 0.0, 'atm_strike': atm_strike, 'atm_info': {}, 'expiry_date': cur_exp, 'reason': 'FAIL_CLOSED_ATM_AT_CHAIN_BOUNDARY_NEEDS_4'}
 
     atm_info = strike_data[atm_strike]
     adj_steps = [
@@ -349,60 +397,73 @@ def verify_authoritative_bhavcopy_oi(
             is_static_wall = (
                 s_ce >= 1.90 * _avg_ce_ex
                 and (s_ce / max(1.0, s_pe)) >= 2.00
-                and s_ce_chg >= 0.0
+                and (s_ce_chg > 0.0 or (s_ce_chg == 0.0 and s_pe_chg <= 0.0))
             )
             if is_active_wall or is_static_wall:
                 return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_CALL_RESISTANCE_WALL_AT_{int(s)}'}
 
         tot_call_vol = atm_ce_vol_chk + sum(strike_data[s].get('ce_vol', 0.0) for s in upper_4[:2])
-        if tot_call_vol <= 0.0:
-            return {'confluent': False, 'score': 0.0, 'reason': 'ZERO_OPTION_VOLUME_LIQUIDITY'}
+        _min_band_vol_b = 50.0 if is_index else 5.0
+        if tot_call_vol < _min_band_vol_b:
+            return {'confluent': False, 'score': 0.0, 'reason': f'LOW_CALL_OPTION_VOLUME ({int(tot_call_vol)} < {int(_min_band_vol_b)})'}
 
-        opp_oi = float(atm_info.get('ce_oi', 0.0) or 0.0) + tot_upper_ce_oi
-        opp_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0) + tot_upper_ce_chg
-        sup_oi = float(atm_info.get('pe_oi', 0.0) or 0.0) + tot_lower_pe_oi
-        sup_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_lower_pe_chg
-        opp_prev = max(1.0, opp_oi - opp_chg)
-        sup_prev = max(1.0, sup_oi - sup_chg)
+        _near_itm_cb = lower_4[-1:]
+        opp_oi = sum(float(strike_data[s]['ce_oi'] or 0.0) for s in _near_itm_cb + [atm_strike] + upper_4)
+        opp_chg = sum(float(strike_data[s]['ce_chg_oi'] or 0.0) for s in _near_itm_cb + [atm_strike] + upper_4)
+        sup_oi = sum(float(strike_data[s]['pe_oi'] or 0.0) for s in lower_4 + [atm_strike] + upper_4[:1])
+        sup_chg = sum(float(strike_data[s]['pe_chg_oi'] or 0.0) for s in lower_4 + [atm_strike] + upper_4[:1])
+        opp_prev = opp_oi - opp_chg
+        sup_prev = sup_oi - sup_chg
+        if opp_prev <= 0.0 or sup_prev <= 0.0:
+            return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_INVALID_PRIOR_OI'}
         unwind_ratio = (-opp_chg / opp_prev) if opp_chg < 0.0 else 0.0
         sup_write_ratio = (sup_chg / sup_prev) if sup_chg > 0.0 else 0.0
-        pcr_chg_ratio = (sup_chg / max(1e-6, opp_chg)) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+        pcr_chg_ratio = (sup_chg / opp_chg) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+        vol_oi_ratio = round(tot_call_vol / opp_prev, 3)
 
-        if opp_chg > 0.0 and pcr_chg_ratio < 1.40:
+        if (opp_chg / opp_prev) >= 0.005 and pcr_chg_ratio < 1.40:
             return {'confluent': False, 'score': 0.0, 'reason': f'HOSTILE_CALL_WRITING_WALL_BUILD (PCR_chg={pcr_chg_ratio:.2f})'}
 
+        _sq_v_mult = 1.8 if is_index else 0.70
+        _sq_chg_min = 0.08 if is_index else 0.04
         is_gamma_squeeze = False
         for s in [atm_strike] + upper_4[:2]:
             s_ce = float(strike_data[s]['ce_oi'] or 0.0)
             s_ce_vol = float(strike_data[s].get('ce_vol', 0.0) or 0.0)
             s_ce_chg = float(strike_data[s]['ce_chg_oi'] or 0.0)
             s_prev_ce = s_ce - s_ce_chg
-            if s_prev_ce >= 0.25 * avg_ce_oi and s_ce_chg < 0.0:
-                if (s_ce_vol / s_prev_ce) >= 2.0 and (abs(s_ce_chg) / s_prev_ce) >= 0.08:
+            if s_prev_ce > 0.0 and s_prev_ce >= 0.25 * avg_ce_oi and s_ce_chg < 0.0:
+                if (s_ce_vol / s_prev_ce) >= _sq_v_mult and (abs(s_ce_chg) / s_prev_ce) >= _sq_chg_min:
                     is_gamma_squeeze = True
                     break
 
         has_unwind = (unwind_ratio >= 0.05) or is_gamma_squeeze
-        has_dominant_support = (sup_write_ratio >= 0.06) and (opp_chg <= 0.0 or pcr_chg_ratio >= 1.50)
+        has_dominant_support = (sup_write_ratio >= 0.06) and ((opp_chg / opp_prev) < 0.005 or pcr_chg_ratio >= 1.50)
+        if is_extended_move and (not has_unwind):
+            return {'confluent': False, 'score': 0.0, 'reason': 'LAGGING_PUT_WRITING_ONLY_ON_EXTENDED_MOVE_BLOCKED'}
         if not (has_unwind or has_dominant_support):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_BULLISH_BHAVCOPY_OI_RATIO'}
 
-        score = 6.0
+        _voi_ref = 1.0 if is_index else 0.35
+        _voi_pts = round(min(3.0, (vol_oi_ratio / _voi_ref) * 1.5), 2) if vol_oi_ratio >= (0.5 * _voi_ref) else 0.0
+        score = 4.0
         if is_gamma_squeeze:
-            score += 6.0
+            score += 9.0
         elif has_unwind:
-            score += min(5.0, 2.0 + (unwind_ratio / 0.05) * 1.5)
+            score += min(7.0, 3.0 + (unwind_ratio / 0.05) * 2.0)
         if has_dominant_support:
-            score += min(4.0, 1.5 + min(2.5, max(0.0, pcr_chg_ratio - 1.0) * 1.25))
+            score += min(5.0, 1.5 + min(3.5, max(0.0, pcr_chg_ratio - 1.0) * 1.4))
         if atm_info.get('pe_chg_oi', 0.0) > 0.0:
             score += 2.0
-        # ITM 1-strike selection (require real ClsPric > 0.50, vol > 0, oi > 0 on the SELECTED strike!)
+        score += _voi_pts
+        _min_sel_vol_b = 20.0 if is_index else 3.0
+        # ITM 1-strike selection (require real ClsPric > 0.50, liquid vol, oi > 0 on the SELECTED strike!)
         itm_cands = [
             s for s in reversed(lower_4)
             if s < spot
             and float(strike_data[s].get('ce_ltp', 0.0) or 0.0) > 0.50
             and bool(strike_data[s].get('ce_real_cls', False))
-            and float(strike_data[s].get('ce_vol', 0.0) or 0.0) > 0.0
+            and float(strike_data[s].get('ce_vol', 0.0) or 0.0) >= _min_sel_vol_b
             and float(strike_data[s].get('ce_oi', 0.0) or 0.0) > 0.0
         ]
         if not itm_cands:
@@ -415,9 +476,16 @@ def verify_authoritative_bhavcopy_oi(
         est_delta = round(max(0.55, min(0.82, 0.52 + (abs(spot - sel_strike) / max(1.0, spot)) * 8.0)), 3)
         return {
             'confluent': True,
-            'score': round(min(20.0, max(6.0, score)), 2),
+            'score': round(min(30.0, max(6.0, score)), 2),
+            'fut_score': fut_score,
+            'fut_state': fut_state,
+            'fut_oi_chg_ratio': round(fut_oi_chg_ratio, 4),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_gamma_squeeze': is_gamma_squeeze,
+            'vol_oi_ratio': vol_oi_ratio,
+            'unwind_ratio': round(unwind_ratio, 4),
+            'sup_write_ratio': round(sup_write_ratio, 4),
+            'pcr_chg_ratio': round(pcr_chg_ratio, 2),
             'atm_strike': atm_strike,
             'selected_strike': sel_strike,
             'selected_ltp': sel_ltp,
@@ -455,59 +523,72 @@ def verify_authoritative_bhavcopy_oi(
             is_static_wall = (
                 s_pe >= 1.90 * _avg_pe_ex
                 and (s_pe / max(1.0, s_ce)) >= 2.00
-                and s_pe_chg >= 0.0
+                and (s_pe_chg > 0.0 or (s_pe_chg == 0.0 and s_ce_chg <= 0.0))
             )
             if is_active_wall or is_static_wall:
                 return {'confluent': False, 'score': 0.0, 'reason': f'IMMEDIATE_PUT_SUPPORT_WALL_AT_{int(s)}'}
 
         tot_put_vol = atm_pe_vol_chk + sum(strike_data[s].get('pe_vol', 0.0) for s in lower_4[-2:])
-        if tot_put_vol <= 0.0:
-            return {'confluent': False, 'score': 0.0, 'reason': 'ZERO_OPTION_VOLUME_LIQUIDITY'}
+        _min_band_vol_b = 50.0 if is_index else 5.0
+        if tot_put_vol < _min_band_vol_b:
+            return {'confluent': False, 'score': 0.0, 'reason': f'LOW_PUT_OPTION_VOLUME ({int(tot_put_vol)} < {int(_min_band_vol_b)})'}
 
-        opp_oi = float(atm_info.get('pe_oi', 0.0) or 0.0) + tot_lower_pe_oi
-        opp_chg = float(atm_info.get('pe_chg_oi', 0.0) or 0.0) + tot_lower_pe_chg
-        sup_oi = float(atm_info.get('ce_oi', 0.0) or 0.0) + tot_upper_ce_oi
-        sup_chg = float(atm_info.get('ce_chg_oi', 0.0) or 0.0) + tot_upper_ce_chg
-        opp_prev = max(1.0, opp_oi - opp_chg)
-        sup_prev = max(1.0, sup_oi - sup_chg)
+        _near_itm_pb = upper_4[:1]
+        opp_oi = sum(float(strike_data[s]['pe_oi'] or 0.0) for s in lower_4 + [atm_strike] + _near_itm_pb)
+        opp_chg = sum(float(strike_data[s]['pe_chg_oi'] or 0.0) for s in lower_4 + [atm_strike] + _near_itm_pb)
+        sup_oi = sum(float(strike_data[s]['ce_oi'] or 0.0) for s in lower_4[-1:] + [atm_strike] + upper_4)
+        sup_chg = sum(float(strike_data[s]['ce_chg_oi'] or 0.0) for s in lower_4[-1:] + [atm_strike] + upper_4)
+        opp_prev = opp_oi - opp_chg
+        sup_prev = sup_oi - sup_chg
+        if opp_prev <= 0.0 or sup_prev <= 0.0:
+            return {'confluent': False, 'score': 0.0, 'reason': 'FAIL_CLOSED_INVALID_PRIOR_OI'}
         unwind_ratio = (-opp_chg / opp_prev) if opp_chg < 0.0 else 0.0
         sup_write_ratio = (sup_chg / sup_prev) if sup_chg > 0.0 else 0.0
-        cpr_chg_ratio = (sup_chg / max(1e-6, opp_chg)) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+        cpr_chg_ratio = (sup_chg / opp_chg) if opp_chg > 0.0 else (9.99 if sup_chg > 0.0 else 1.0)
+        vol_oi_ratio = round(tot_put_vol / opp_prev, 3)
 
-        if opp_chg > 0.0 and cpr_chg_ratio < 1.40:
+        if (opp_chg / opp_prev) >= 0.005 and cpr_chg_ratio < 1.40:
             return {'confluent': False, 'score': 0.0, 'reason': f'HOSTILE_PUT_WRITING_WALL_BUILD (CPR_chg={cpr_chg_ratio:.2f})'}
 
+        _sq_v_mult = 1.8 if is_index else 0.70
+        _sq_chg_min = 0.08 if is_index else 0.04
         is_panic_squeeze = False
         for s in [atm_strike] + lower_4[-2:]:
             s_pe = float(strike_data[s]['pe_oi'] or 0.0)
             s_pe_vol = float(strike_data[s].get('pe_vol', 0.0) or 0.0)
             s_pe_chg = float(strike_data[s]['pe_chg_oi'] or 0.0)
             s_prev_pe = s_pe - s_pe_chg
-            if s_prev_pe >= 0.25 * avg_pe_oi and s_pe_chg < 0.0:
-                if (s_pe_vol / s_prev_pe) >= 2.0 and (abs(s_pe_chg) / s_prev_pe) >= 0.08:
+            if s_prev_pe > 0.0 and s_prev_pe >= 0.25 * avg_pe_oi and s_pe_chg < 0.0:
+                if (s_pe_vol / s_prev_pe) >= _sq_v_mult and (abs(s_pe_chg) / s_prev_pe) >= _sq_chg_min:
                     is_panic_squeeze = True
                     break
 
         has_unwind = (unwind_ratio >= 0.05) or is_panic_squeeze
-        has_dominant_resistance = (sup_write_ratio >= 0.06) and (opp_chg <= 0.0 or cpr_chg_ratio >= 1.50)
+        has_dominant_resistance = (sup_write_ratio >= 0.06) and ((opp_chg / opp_prev) < 0.005 or cpr_chg_ratio >= 1.50)
+        if is_extended_move and (not has_unwind):
+            return {'confluent': False, 'score': 0.0, 'reason': 'LAGGING_CALL_WRITING_ONLY_ON_EXTENDED_MOVE_BLOCKED'}
         if not (has_unwind or has_dominant_resistance):
             return {'confluent': False, 'score': 0.0, 'reason': 'NO_BEARISH_BHAVCOPY_OI_RATIO'}
 
-        score = 6.0
+        _voi_ref = 1.0 if is_index else 0.35
+        _voi_pts = round(min(3.0, (vol_oi_ratio / _voi_ref) * 1.5), 2) if vol_oi_ratio >= (0.5 * _voi_ref) else 0.0
+        score = 4.0
         if is_panic_squeeze:
-            score += 6.0
+            score += 9.0
         elif has_unwind:
-            score += min(5.0, 2.0 + (unwind_ratio / 0.05) * 1.5)
+            score += min(7.0, 3.0 + (unwind_ratio / 0.05) * 2.0)
         if has_dominant_resistance:
-            score += min(4.0, 1.5 + min(2.5, max(0.0, cpr_chg_ratio - 1.0) * 1.25))
+            score += min(5.0, 1.5 + min(3.5, max(0.0, cpr_chg_ratio - 1.0) * 1.4))
         if atm_info.get('ce_chg_oi', 0.0) > 0.0:
             score += 2.0
+        score += _voi_pts
+        _min_sel_vol_b = 20.0 if is_index else 3.0
         itm_cands = [
             s for s in upper_4
             if s > spot
             and float(strike_data[s].get('pe_ltp', 0.0) or 0.0) > 0.50
             and bool(strike_data[s].get('pe_real_cls', False))
-            and float(strike_data[s].get('pe_vol', 0.0) or 0.0) > 0.0
+            and float(strike_data[s].get('pe_vol', 0.0) or 0.0) >= _min_sel_vol_b
             and float(strike_data[s].get('pe_oi', 0.0) or 0.0) > 0.0
         ]
         if not itm_cands:
@@ -520,9 +601,16 @@ def verify_authoritative_bhavcopy_oi(
         est_delta = round(max(0.55, min(0.82, 0.52 + (abs(sel_strike - spot) / max(1.0, spot)) * 8.0)), 3)
         return {
             'confluent': True,
-            'score': round(min(20.0, max(6.0, score)), 2),
+            'score': round(min(30.0, max(6.0, score)), 2),
+            'fut_score': fut_score,
+            'fut_state': fut_state,
+            'fut_oi_chg_ratio': round(fut_oi_chg_ratio, 4),
             'reason': 'CONFIRMED_OI_CONFLUENCE',
             'is_panic_squeeze': is_panic_squeeze,
+            'vol_oi_ratio': vol_oi_ratio,
+            'unwind_ratio': round(unwind_ratio, 4),
+            'sup_write_ratio': round(sup_write_ratio, 4),
+            'cpr_chg_ratio': round(cpr_chg_ratio, 2),
             'atm_strike': atm_strike,
             'selected_strike': sel_strike,
             'selected_ltp': sel_ltp,
@@ -1285,16 +1373,27 @@ class AlphaInstitutionalSwappedScreener:
             stk_sl_pct = max(0.0050, min(0.0100, _raw_crp if math.isfinite(_raw_crp) else 0.0070)) * 100.0
             fixed_spot_sl_str = f"-{opt_sl_pts:.1f} Opt Pts (1R) / -{stk_sl_pct:.2f}% Spot"
 
-        exit_rule_txt = "11:15 Slab Close (Entries stop 10:35 idx / 10:42 stk)" if ist_now.hour < 12 else "14:15 Slab Close (Entries stop 13:35)"
+        _chk_meta = get_instrument_meta(sym)
+        _chk_lot = int(opt.get('quantity') or (_chk_meta.get('lot') if _chk_meta and _chk_meta.get('lot') else get_symbol_lot_size(sym)))
+        if _chk_lot <= 0:
+            print(f"[DISPATCH SANITY GUARD]: Missing official lot size for {sym} {contract}; aborting dispatch.")
+            return
+        exit_rule_txt = "11:15 Slab Close (Entries stop 10:45 idx / 10:55 stk)" if ist_now.hour < 12 else "14:15 Slab Close (Entries stop 13:45 idx / 13:55 stk)"
         chase_txt = "±0.25%" if is_idx else "±0.50%"
         t1_pts_disp = round(opt_tgt1 - opt_entry, 1)
         t2_pts_disp = round(opt_tgt2 - opt_entry, 1)
+        _sqz_lbl = "GAMMA_SQZ" if opt.get('is_gamma_squeeze') else ("PANIC_SQZ" if opt.get('is_panic_squeeze') else "UNWIND/SUP")
+        _fut_lbl = html.escape(f"{opt.get('fut_state', 'NA')} ({float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)*100:+.1f}%)")
+        _voi_lbl = f"{float(opt.get('vol_oi_ratio', 0.0) or 0.0):.2f}x"
+        _vdr_lbl = f"{float(opt.get('recent_vol_ratio', 0.0) or 0.0):.2f}x"
+        _sc_lbl = f"{float(cand.get('score', 0.0) or 0.0):.1f}"
         pure_signal_msg = (
-            f"🚀 <b>ALPHA 5-PILLAR CONFIRMED BREAKOUT ({setup_lbl})</b>\n"
+            f"🚀 <b>ALPHA DATA-FIRST CONFIRMED ({setup_lbl} | Score {_sc_lbl})</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>INSTRUMENT:</b> <b>{sym_esc} ({html.escape(str(direction))})</b>\n"
             f"⚡ <b>ACTION:</b> <b>{html.escape(str(opt_action))}</b>\n"
             f"📌 <b>CONTRACT:</b> <code>{contract_esc}</code>\n"
+            f"📊 <b>LIVE DATA:</b> <code>{_sqz_lbl} | Fut: {_fut_lbl} | Vol/OI: {_voi_lbl} | FlowΔ: {_vdr_lbl}</code>\n"
             f"💵 <b>BUYING PRICE (ASK):</b> <b>Rs. {opt_entry:,.2f}</b>\n"
             f"🛡️ <b>STOP LOSS (1R):</b> <b>Rs. {opt_sl:,.2f} ({fixed_spot_sl_str})</b>\n"
             f"🎯 <b>TARGET 1 (2R | Lock +1.15R):</b> <b>Rs. {opt_tgt1:,.2f} (+{t1_pts_disp:.1f} pts)</b>\n"
@@ -1330,6 +1429,12 @@ class AlphaInstitutionalSwappedScreener:
         sym = cand['symbol']
         meta = get_instrument_meta(sym)
         qty = int(opt.get('quantity') or (meta.get('lot') if meta and meta.get('lot') else get_symbol_lot_size(sym)))
+        if qty <= 0:
+            print(f"[EXCEL RECORD ABORT]: Missing official lot size for {sym} {contract}.")
+            return
+        _ps_map = cand.get('pillar_scores') or {}
+        _sp_map = cand.get('spurt_info') or {}
+        _sqz_flag = "GAMMA_SQZ" if opt.get('is_gamma_squeeze') else ("PANIC_SQZ" if opt.get('is_panic_squeeze') else "NONE")
         trade_uid = f"SIG-{ist_now.strftime('%Y%m%d-%H%M%S')}-{sym}"
         csv_path = os.path.join(CURRENT_DIR, 'Live_Paper_Trading_Journal.csv')
         daily_xl = os.path.join(CURRENT_DIR, 'Alpha_5Pillar_Live_Paper_Trading_Journal.xlsx')
@@ -1369,7 +1474,25 @@ class AlphaInstitutionalSwappedScreener:
             'Peak_Option_INR': opt_entry,
             'Delta': round(float(opt.get('delta', 0.675) or 0.675), 3),
             'Theta_Per_Day': round(float(opt.get('theta_per_day', 0.0) or 0.0), 3),
-            'DTE_At_Entry': int(opt.get('dte', 10) or 10)
+            'DTE_At_Entry': int(opt.get('dte', 10) or 10),
+            'Setup_Mode': str(cand.get('setup_mode', '')),
+            'Total_Score': round(float(cand.get('score', 0.0) or 0.0), 2),
+            'P1_Cash_Vol': round(float(_ps_map.get('p1_volume', 0.0) or 0.0), 2),
+            'P2_Spurt_Or_Delta': round(float(_ps_map.get('p2_delta', 0.0) or 0.0), 2),
+            'P3_Profile': round(float(_ps_map.get('p3_profile', 0.0) or 0.0), 2),
+            'P4_Derivatives': round(float(_ps_map.get('p4_oi', 0.0) or 0.0), 2),
+            'OI_Score': round(float(opt.get('oi_score', 0.0) or 0.0), 2),
+            'OI_Reason': str(opt.get('oi_reason', '')),
+            'Unwind_Ratio': round(float(opt.get('unwind_ratio', 0.0) or 0.0), 4),
+            'Sup_Write_Ratio': round(float(opt.get('sup_write_ratio', 0.0) or 0.0), 4),
+            'Vol_OI_Ratio': round(float(opt.get('vol_oi_ratio', 0.0) or 0.0), 3),
+            'Recent_Vol_Ratio': round(float(opt.get('recent_vol_ratio', 0.0) or 0.0), 2),
+            'Gamma_Panic_Squeeze': _sqz_flag,
+            'Fut_State': str(opt.get('fut_state', 'UNAVAILABLE')),
+            'Fut_OI_Chg_Pct': round(float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0) * 100.0, 2),
+            'Fut_Score': round(float(opt.get('fut_score', 0.0) or 0.0), 2),
+            'Spurt_OI_Pct': round(float(_sp_map.get('avg_in_oi_pct', 0.0) or 0.0), 2),
+            'Cash_RVOL': round(float(cand.get('open_15m_rvol', cand.get('rvol', 0.0)) or 0.0), 2),
         }
 
         _ok_cnt = 0

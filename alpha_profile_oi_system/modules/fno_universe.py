@@ -42,6 +42,13 @@ def fetch_dynamic_fno_from_nse():
         for days_back in range(0, 10):
             test_dt = (now - datetime.timedelta(days=days_back)).strftime('%d-%m-%Y')
             try:
+                try:
+                    from modules.live_data_feed import _acquire_nse_request_slot
+                    if not _acquire_nse_request_slot(timeout=20.0):
+                        print(f"[FNO UNIVERSE WARNING]: NSE rate/backoff shield skipped bhavcopy {test_dt}.")
+                        break
+                except Exception:
+                    pass
                 df = derivatives.derivative_data.fno_bhav_copy(test_dt)
                 if df is not None and not df.empty and 'TckrSymb' in df.columns:
                     # STRICTLY FILTER FUTURES (STF / IDF) and sort by front expiry for real spot prices & lots
@@ -134,7 +141,7 @@ def get_fno_universe(force_refresh=False):
         try:
             with open(CACHE_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            if isinstance(data, list) and len(data) >= 100 and float(data[0].get('base_p', 0) or 0) > 5000:
+            if isinstance(data, list) and len(data) >= 100 and any(isinstance(x, dict) and str(x.get('symbol', '')).upper() == 'NIFTY' and float(x.get('base_p', 0) or 0) > 5000 for x in data[:10]):
                 # Filter legacy poisoned NIFTYFPI entries even when serving cached JSON
                 cached_data = [x for x in data if not str(x.get('symbol', '')).upper().endswith('FPI')]
                 mtime_dt = datetime.datetime.fromtimestamp(os.path.getmtime(CACHE_FILE), tz=datetime.timezone.utc).astimezone(
@@ -166,5 +173,5 @@ def get_instrument_meta(symbol):
     idx_lots = {'NIFTY': 65, 'BANKNIFTY': 30, 'FINNIFTY': 60, 'MIDCPNIFTY': 120, 'NIFTYNXT50': 25}
     if sym_u in idx_lots:
         return {'symbol': sym_u, 'lot': idx_lots[sym_u], 'step': determine_step_size(0.0, is_index=True, symbol=sym_u), 'sector': 'INDEX', 'base_p': 0.0, 'type': 'INDEX'}
-    print(f"[FNO UNIVERSE WARNING]: Unknown symbol {sym_u}; returning fallback metadata (lot=250).")
-    return {'symbol': sym_u, 'lot': 250, 'step': 10.0, 'sector': 'STOCK', 'base_p': 0.0, 'type': 'STOCK'}
+    print(f"[FNO UNIVERSE WARNING]: Unknown symbol {sym_u}; returning fail-closed metadata (lot=0).")
+    return {'symbol': sym_u, 'lot': 0, 'step': 10.0, 'sector': 'STOCK', 'base_p': 0.0, 'type': 'STOCK', 'is_unknown': True}

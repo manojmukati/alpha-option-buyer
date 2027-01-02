@@ -45,14 +45,15 @@ PILLAR 5: Execution Guard (Timing / Sanity Check - NEVER a Candle Shape Filter)
   - 100% of the signal is driven by Institutional Data (Turnover, Delta, Profile, Option OI).
   - Pillar 5 only prevents entry if price is in a catastrophic adverse collapse (dump on CALL or vertical spike on PUT).
 ----------------------------------------------------------------------------------------
-SCORING MATRIX (100 PTS INSTITUTIONAL DATA SCORING):
-  Pillar 1: 0 - 25 pts (Volume & Cash Turnover / Index RVOL Range)
-  Pillar 2: 0 - 25 pts (Strict Directional CVD/BVC Delta, ZERO abs())
-  Pillar 3: 0 - 25 pts (Volume Profile VAH/VAL/VWAP Acceptance or Reversal)
-  Pillar 4: 0 - 25 pts (Live Option Chain Confluence & Strike Runway)
-  Pillar 5: 0 - 5 pts (Execution Timing Guard)
-  Hard Pass Threshold: >= 75.0 pts (Stocks), >= 70.0 pts (Indices).
-  No fake base score floor. Zero points awarded if any hard gate fails.
+SCORING MATRIX (100 PTS — REAL NSE DERIVATIVES LEAD; MAX OHLCV = 55 PTS!):
+  Pillar 1: 0 - 20 pts (Cash Turnover & Volume RVOL proxy)
+  Pillar 2: 0 - 15 pts (OHLCV Close-Location Proxy CLV — ZERO abs())
+  Pillar 3: 0 - 20 pts (Profile VWAP/VAH/VAL/POC & VA clearance — ZERO candle body ratio!)
+  Pillar 4: 0 - 45 pts (REAL NSE Option Chain -4..+4 OI/chg_OI/squeeze/recent_vol_diff/OrderBook [0-30]
+                        + Live NSE Futures OI buildup/unwinding [0-15]!)
+  Pillar 5: 0 - 5 pts (Execution Sanity Gate only — not added to total score)
+  Hard Pass Threshold: >= 70.0 pts (Stocks), >= 68.0 pts (Indices).
+  MATHEMATICAL GUARANTEE: OHLCV alone (max 55.0) can NEVER pass without strong real NSE derivatives data!
 ========================================================================================
 """
 
@@ -120,25 +121,51 @@ from alpha_profile_oi_system.alpha_institutional_swapped_screener import (
 CONFIG_PATH = os.path.join(CURRENT_DIR, 'config', 'telegram_config.json')
 
 # Authoritative Institutional Thresholds (Zero-Lookahead Pessimistic Audited)
-INSTITUTIONAL_STOCK_THRESHOLD = 75.0
-INSTITUTIONAL_INDEX_THRESHOLD = 72.0
+INSTITUTIONAL_STOCK_THRESHOLD = 70.0
+INSTITUTIONAL_INDEX_THRESHOLD = 68.0
 INSTITUTIONAL_INDEX_MAX_SCORE = 100.0
 # Data-backed 60-day IS+OOS Verified Final Config:
 # - RUNAWAY ON (+101 trades, +19.1R, IS PF 1.92, OOS PF 1.38)
 # - Losing PDH/PDL Indices OFF (60d PF 0.47, -6.3R)
 ENABLE_RUNAWAY_LANE = True
-ALLOWED_MORNING_INDEX_SYMBOLS = set()
-ALLOWED_AFTERNOON_INDEX_SYMBOLS = set()
+# Live Derivatives-First Indices enabled (NIFTY & BANKNIFTY): requires real NSE OC unwind/squeeze + Futures buildup!
+ALLOWED_MORNING_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
+ALLOWED_AFTERNOON_INDEX_SYMBOLS = {'NIFTY', 'BANKNIFTY'}
 
 STOCKS_IN_PLAY_TOP_N = 5
 
-# Why each symbol was blocked in the current scan cycle (thread-safe for Phase-1 executor)
+# Why each symbol was blocked & real live data telemetry in the current scan cycle (thread-safe)
 _REJECTIONS_LOCK = threading.Lock()
 REJECTIONS: Dict[str, str] = {}
+DATA_TELEMETRY: Dict[str, Dict[str, Any]] = {}
 _ROUTINE_BLOCKS = {
-    'INDEX_SYMBOL', 'PRICE_BELOW_400', 'OUTSIDE_STOCK_WINDOW_0930_1040', 'LOW_15M_TURNOVER',
+    'INDEX_SYMBOL', 'PRICE_BELOW_400', 'OUTSIDE_STOCK_WINDOW', 'LOW_15M_TURNOVER',
     'OPEN_RVOL_BELOW_2', 'NO_ORB_SETUP', 'NO_FRESH_PDH_PDL_BREAK',
 }
+
+
+def _record_telemetry(symbol: str, row: Dict[str, Any]) -> None:
+    with _REJECTIONS_LOCK:
+        DATA_TELEMETRY[symbol] = row
+
+
+def format_data_telemetry() -> str:
+    """Prints real live derivatives/volume metrics for every evaluated Stage-2/Index candidate."""
+    with _REJECTIONS_LOCK:
+        snap = dict(DATA_TELEMETRY)
+    if not snap:
+        return "[DATA TELEMETRY]: none"
+    lines = ["[DATA TELEMETRY] Sym | Dir | Spurt% | RVOL | OI_Sc | Unw% | Sup% | Sqz | Vol/OI | FlowΔ | FutState(OI%) | Total | Status"]
+    for sym, r in sorted(snap.items(), key=lambda kv: (-float(kv[1].get('total', 0.0) or 0.0), kv[0])):
+        lines.append(
+            f"  {sym:11s} | {str(r.get('dir','-')):4s} | {float(r.get('spurt_pct',0.0)):+6.1f}% | "
+            f"{float(r.get('rvol',0.0)):4.2f}x | {float(r.get('oi_score',0.0)):4.1f} | "
+            f"{float(r.get('unwind_pct',0.0)):4.1f}% | {float(r.get('sup_pct',0.0)):4.1f}% | "
+            f"{str(r.get('sqz','-')):5s} | {float(r.get('vol_oi',0.0)):5.2f}x | "
+            f"{float(r.get('flow_ratio',0.0)):5.2f}x | {str(r.get('fut_state','NA')):14s}({float(r.get('fut_oi_pct',0.0)):+4.1f}%) | "
+            f"{float(r.get('total',0.0)):5.1f} | {r.get('status','')}"
+        )
+    return "\n".join(lines)
 
 
 def _reject(symbol: str, reason: str) -> None:
@@ -206,8 +233,10 @@ def day_rvol_entry(sym_clean: str, df: pd.DataFrame, live_q: Optional[Dict[str, 
     or_turn_rs = float((or_df['close'].astype(float) * or_df['volume'].astype(float)).sum())
     w15 = closed[closed.index >= (closed.index[-1] - pd.Timedelta(minutes=14))]
     t15_rs = float((w15['close'].astype(float) * w15['volume'].astype(float)).sum()) if not w15.empty else 0.0
-    # Pure execution-capacity ratio relative to 1-lot notional (replaces hardcoded Rs 5-8 Cr bias!)
-    _lot_sz = max(1.0, float(get_symbol_lot_size(sym_clean) or 1.0))
+    # Pure execution-capacity ratio relative to 1-lot notional (fail-closed if official lot missing!)
+    _lot_sz = float(get_symbol_lot_size(sym_clean) or 0.0)
+    if _lot_sz <= 0.0:
+        return None
     _lot_notional = max(1.0, spot * _lot_sz)
     raw = df.attrs.get('open_15m_rvol', None)
     try:
@@ -373,20 +402,6 @@ def compute_real_session_cvd(df_slice: pd.DataFrame, is_index: bool = False) -> 
     }
 
 
-def compute_bar_delta_proxy(df_slice: pd.DataFrame, is_index: bool = False) -> Tuple[float, float, float, float, float]:
-    """
-    Backward-compatible 5-tuple wrapper delegating strictly to compute_real_session_cvd (ZERO close-open).
-    """
-    res = compute_real_session_cvd(df_slice, is_index=is_index)
-    return (
-        res['eval_bvc'],
-        res['prev_bvc'],
-        res['delta_inflection'],
-        res['bvc_cum_ratio'],
-        res['bvc_3bar_sum'],
-    )
-
-
 # =========================================================================
 # PILLAR 3: WYCKOFF MARKET PROFILE & VWAP ENGINE
 # =========================================================================
@@ -476,7 +491,7 @@ def compute_volume_profile(df_slice: pd.DataFrame, daily_atr: float = 0.0, is_in
     }
 
 
-def is_straddle_pinning_chop(atm_info: Dict[str, Any], min_tot_chg: float = 0.0, eval_mins: Optional[int] = None) -> bool:
+def is_straddle_pinning_chop(atm_info: Dict[str, Any], eval_mins: Optional[int] = None) -> bool:
     """
     Pure ratio straddle pinning check scaled by elapsed session fraction.
     Blocks balanced ATM writing chop at >= 8% * time_frac (no raw 500/2000 contract floor!).
@@ -646,54 +661,16 @@ def build_nifty_macro_regime(
 # =========================================================================
 # MODULE 1: DEDICATED 5-PILLAR INSTITUTIONAL STOCK ENGINE (216 F&O STOCKS)
 # =========================================================================
-def _compute_graduated_p3_score(
-    is_breakout: bool,
-    level_clear: bool,
-    vwap_dist_pct: float,
-    rel_strength_pct: float,
-    poc_aligned: bool,
-    is_prebreakout: bool = False,
-    coil_span_pct: float = 0.0
-) -> float:
-    """Graduated Market Profile Pillar-3 score (12.0-25.0) rewarding tight pre-breakout structure & sweet-spot extension."""
-    score = 15.0 if is_prebreakout else (14.0 if is_breakout else 13.0)
-    score += 3.5 if level_clear else 1.5
-    av = abs(float(vwap_dist_pct))
-    if is_prebreakout:
-        if 0.08 <= av <= 1.00:
-            score += 3.5
-        elif av <= 1.35:
-            score += 2.0
-        else:
-            score += 0.5
-        if 0.0 < coil_span_pct <= 0.45:
-            score += 1.5
-        elif coil_span_pct > 0.0:
-            score += 0.5
-    else:
-        if 0.25 <= av <= 1.25:
-            score += 4.0
-        elif av <= 1.65:
-            score += 2.5
-        elif av <= 2.00:
-            score += 1.0
-    if poc_aligned and abs(float(rel_strength_pct)) >= 1.20:
-        score += 2.0
-    elif poc_aligned:
-        score += 1.0
-    return round(min(25.0, max(12.0, score)), 2)
-
-
 def _compute_graduated_p4_score(oi_score: float, fut_bonus: float = 0.0) -> float:
-    """Graduated Option Chain Pillar-4 score (5.0-25.0) scaled linearly from verified Gate-4 OI score (6-20)."""
+    """Real NSE Derivatives Pillar-4 score (0.0-45.0): Option Chain (0-30) + Futures OI buildup/unwinding (0-15). Zero fake base!"""
     try:
         oi_f = float(oi_score)
         fb_f = float(fut_bonus)
     except Exception:
-        return 5.0
+        return 0.0
     if (not np.isfinite(oi_f)) or (not np.isfinite(fb_f)):
-        return 5.0
-    return round(min(25.0, max(5.0, 8.0 + max(0.0, oi_f - 5.0) * 1.15 + fb_f)), 2)
+        return 0.0
+    return round(min(45.0, max(0.0, max(0.0, oi_f) + max(0.0, fb_f))), 2)
 
 
 def _passes_gate5_candle(
@@ -734,19 +711,6 @@ def _passes_gate5_candle(
             return (eval_close >= (eval_high - 0.35 * bar_rng)) and (eval_close > eval_open) and (body_ratio >= 0.45)
         return (eval_close <= (eval_low + 0.35 * bar_rng)) and (eval_close < eval_open) and (body_ratio >= 0.45)
     return True
-
-
-def _is_rs_leader(direction: str, rvol: float, rel_alpha: float, pct_day_open: float, nifty_pct: float) -> bool:
-    """Institutional Relative-Strength leader decoupling check (immune to mild Nifty chop)."""
-    if direction == 'CALL':
-        return (
-            (rvol >= 3.50 and rel_alpha >= 2.00 and pct_day_open >= 0.50 and nifty_pct >= -0.85) or
-            (rvol >= 5.00 and rel_alpha >= 2.80 and pct_day_open >= 1.00 and nifty_pct >= -1.25)
-        )
-    return (
-        (rvol >= 3.50 and rel_alpha <= -2.00 and pct_day_open <= -0.50 and nifty_pct <= 0.85) or
-        (rvol >= 5.00 and rel_alpha <= -2.80 and pct_day_open <= -1.00 and nifty_pct <= 1.25)
-    )
 
 
 def compute_pre_signal_exhaustion(
@@ -946,8 +910,10 @@ def evaluate_5pillar_stock_engine(
     if nifty_regime.get('is_nifty_frozen', False) is True:
         return _reject(sym_clean, 'NIFTY_FROZEN_CHOP')
 
-    # Pure execution-capacity ratio relative to 1-lot notional (replaces hardcoded Rs 5-8 Cr mega-cap bias!)
-    _stk_lot_sz = max(1.0, float(get_symbol_lot_size(sym_clean) or 1.0))
+    # Pure execution-capacity ratio relative to 1-lot notional (fail-closed if official lot missing!)
+    _stk_lot_sz = float(get_symbol_lot_size(sym_clean) or 0.0)
+    if _stk_lot_sz <= 0.0:
+        return _reject(sym_clean, 'MISSING_OFFICIAL_LOT_SIZE')
     _stk_lot_notional = max(1.0, eval_close * _stk_lot_sz)
     _t15_rs = turnover_15m * 1e7
     if (_t15_rs / _stk_lot_notional) < 25.0:
@@ -981,8 +947,8 @@ def evaluate_5pillar_stock_engine(
     if coil_span_pct < (0.15 * _adr_pct) or coil_span_pct > (0.85 * _adr_pct):
         return _reject(sym_clean, 'OR_WIDTH_ADR_RATIO_OUT_OF_BAND')
 
-    # Historical 15m turnover ratio for same time-of-day window (fallback 1.50 when prior rows unavailable)
-    _t15_ratio = 1.50
+    # Historical 15m turnover ratio for same time-of-day window (zero free points when prior rows unavailable!)
+    _t15_ratio = 0.0
     _prior_all_t15 = df_slice[df_slice.index.date < today_date] if hasattr(df_slice.index, 'date') else pd.DataFrame()
     if not _prior_all_t15.empty:
         _pm_t = _prior_all_t15.index.hour * 60 + _prior_all_t15.index.minute
@@ -1164,8 +1130,8 @@ def evaluate_5pillar_stock_engine(
     # Structural OR-Mid SL clamped [0.50%, 1.00%]
     raw_or_dist = abs(eval_close - or_mid) / max(1.0, eval_close)
     risk_pct = round(max(0.0050, min(0.0100, raw_or_dist)), 4)
-    # Zero-free-base Pillar 1 ratio score (0 - 25 pts; calibrated to passing ORV>=2 / t15>=1.5 operating range)
-    p1_score = round(min(25.0, min(15.0, (open_15m_rvol / 4.0) * 15.0) + min(10.0, (_t15_ratio / 2.5) * 10.0)), 2)
+    # Zero-free-base Pillar 1 ratio score (0 - 20 pts; real NSE derivatives Pillar 4 carries 45 pts!)
+    p1_score = round(min(20.0, min(12.0, (open_15m_rvol / 4.0) * 12.0) + min(8.0, (_t15_ratio / 2.5) * 8.0)), 2)
     nifty_pct = float(nifty_regime['nifty_pct']) if nifty_regime.get('nifty_pct') is not None else 0.0
     rel_alpha_pct = pct_change - nifty_pct
 
@@ -1259,10 +1225,13 @@ def evaluate_5pillar_stock_engine(
                 _reject(sym_clean, 'LIVE_SPOT_BACK_INSIDE_PUT')
                 continue
 
-        # Zero-free-base Pillar 2 & Pillar 3 ratio scoring (0 - 25 pts each; calibrated to real intraday flow range!)
-        p2_score = round(min(25.0, max(0.0, _dir_bvc * 15.0 + max(0.0, _dir_5b) * 15.0 + max(0.0, _dir_slope) * 15.0)), 2)
+        # Pillar 2 (0 - 15 pts: OHLCV CLV proxy capped low!) & Pillar 3 (0 - 20 pts: ZERO candle body ratio!)
+        p2_score = round(min(15.0, max(0.0, _dir_bvc * 9.0 + max(0.0, _dir_5b) * 9.0 + max(0.0, _dir_slope) * 9.0)), 2)
         _dir_rel_alpha = max(0.0, _sgn * rel_alpha_pct)
-        p3_score = round(min(25.0, max(0.0, (1.0 - min(1.0, max(0.0, _vw_ext_adr - 0.25))) * 14.0 + (_ev_body_r * 8.0) + min(3.0, _dir_rel_alpha * 1.5))), 2)
+        _va_w_stk = max(1e-6, vah - val)
+        _va_clr_stk = ((eval_close - vah) / _va_w_stk) if direction == 'CALL' else ((val - eval_close) / _va_w_stk)
+        _va_clr_pts = max(0.0, min(5.0, 2.5 + _va_clr_stk * 4.0))
+        p3_score = round(min(20.0, max(0.0, (1.0 - min(1.0, max(0.0, _vw_ext_adr - 0.25))) * 11.0 + _va_clr_pts + min(4.0, _dir_rel_alpha * 2.0))), 2)
 
         # GATE 5 (pre-G4 fast fail): ADR-relative exhaustion + active _passes_gate5_candle call!
         eval_open_g5 = float(eval_bar['open'])
@@ -1294,9 +1263,9 @@ def evaluate_5pillar_stock_engine(
             continue
         p5_score = round(min(5.0, max(0.0, (_ev_body_r * 3.0) + (2.0 if coil_span_pct <= 0.55 * _adr_pct else 1.0))), 2)
 
-        # Phase-1 fast-fail: save Akamai budget if even max P4 (25.0) cannot reach INSTITUTIONAL_STOCK_THRESHOLD!
-        if skip_gate4 and (p1_score + p2_score + p3_score + 25.0) < INSTITUTIONAL_STOCK_THRESHOLD:
-            _reject(sym_clean, f'MAX_POSSIBLE_SCORE_BELOW_75 ({p1_score + p2_score + p3_score + 25.0:.1f})')
+        # Phase-1 fast-fail: save Akamai budget if even max P4 (45.0) cannot reach INSTITUTIONAL_STOCK_THRESHOLD!
+        if skip_gate4 and (p1_score + p2_score + p3_score + 45.0) < INSTITUTIONAL_STOCK_THRESHOLD:
+            _reject(sym_clean, f'MAX_POSSIBLE_SCORE_BELOW_{int(INSTITUTIONAL_STOCK_THRESHOLD)} ({p1_score + p2_score + p3_score + 45.0:.1f})')
             continue
 
         # ---------------------------------------------------------------------
@@ -1332,7 +1301,8 @@ def evaluate_5pillar_stock_engine(
                     daily_atr=0.0,
                     risk_pct=_dir_risk_pct,
                     eval_mins=eval_mins,
-                    is_extended_move=exh['is_extended_move']
+                    is_extended_move=exh['is_extended_move'],
+                    intraday_move_pct=pct_day_open
                 )
 
         if not opt or not opt.get('is_liquid', False):
@@ -1356,12 +1326,7 @@ def evaluate_5pillar_stock_engine(
             if direction == 'PUT' and (_opt_spot_s >= or_lo or _opt_spot_s >= vwap):
                 _reject(sym_clean, 'NSE_SPOT_BACK_INSIDE_PUT')
                 continue
-        _atm_i_s = opt.get('atm_info', {}) or {}
-        if is_straddle_pinning_chop(_atm_i_s, eval_mins=eval_mins):
-            _reject(sym_clean, 'STRADDLE_PINNING')
-            continue
-
-        # Re-check OI 2R runway if post-clamp effective spot SL widened/shifted from structural _dir_risk_pct!
+        # Re-check OI 2R runway if post-clamp effective spot SL widened/shifted from structural _dir_risk_pct! (Straddle pinning already enforced inside get_live_dual_oi_confluence)
         _eff_sl_pct = float(opt.get('eff_spot_sl_pct') or _dir_risk_pct)
         if (not skip_gate4) and (opt_override is None) and (not getattr(data_feed, 'is_backtest', False)) and _opt_spot_s > 0.0 and abs(_eff_sl_pct - _dir_risk_pct) > 0.0008 and hasattr(data_feed, 'get_live_dual_oi_confluence'):
             _true_2r_s = _opt_spot_s * (1.0 + _sgn * 2.0 * _eff_sl_pct)
@@ -1371,12 +1336,12 @@ def evaluate_5pillar_stock_engine(
                 continue
             opt['oi_score'] = _oi_rechk.get('score', opt.get('oi_score', 10.0))
 
-        p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt['oi_score']) if opt.get('oi_score') is not None else 10.0)
+        p4_score = 0.0 if skip_gate4 else _compute_graduated_p4_score(float(opt.get('oi_score', 0.0) or 0.0), fut_bonus=float(opt.get('fut_score', 0.0) or 0.0))
 
-        # Pure 0-100 Institutional Total Score (P1+P2+P3+P4; P5 is gate + tie-break bonus only!)
+        # Pure 0-100 Score (P1[20] + P2[15] + P3[20] + REAL NSE Derivatives P4[45]!)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score), 2)
         if (not skip_gate4) and total_score < INSTITUTIONAL_STOCK_THRESHOLD:
-            _reject(sym_clean, f'SCORE_BELOW_75 ({total_score:.1f})')
+            _reject(sym_clean, f'SCORE_BELOW_{int(INSTITUTIONAL_STOCK_THRESHOLD)} ({total_score:.1f})')
             continue
         _clear_rejection(sym_clean)
         setup_lbl = dir_setup_mode.get(direction, 'ORB15_RECLAIM_S11')
@@ -1410,11 +1375,12 @@ def evaluate_5pillar_stock_engine(
             'val': round(val, 2),
             'pct_change': pct_change,
             'flow_source': cvd_data.get('flow_source', 'ohlcv_clv_proxy'),
+            'futures_flow': {'fut_state': opt.get('fut_state', 'UNAVAILABLE'), 'fut_score': float(opt.get('fut_score', 0.0) or 0.0), 'fut_oi_chg_ratio': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)},
             'exhaustion_metrics': exh,
             'verified_opt': opt,
             'passed': True,
             'setup_mode': setup_lbl,
-            'tier_reason': f'ALPHA_S11_STOCK_{direction}_{setup_lbl}_CLV_PROXY_OI_CONFIRMED'
+            'tier_reason': f'ALPHA_S11_STOCK_{direction}_{setup_lbl}_NSE_OI_FUT_CONFIRMED'
         }
 
     return None
@@ -1565,16 +1531,13 @@ def evaluate_5pillar_index_engine(
     # Replaces Near DH/DL & NR-coil compression lockouts.
     # CRITICAL: Only the FIRST closed bar crossing PDH/PDL fires (d=1/d=2 decays edge!).
     # =========================================================================
-    if not _pos_finite(pdh) or not _pos_finite(pdl):
-        return _reject(sym_clean, 'NO_PDH_PDL')
-    pdh_f, pdl_f = float(pdh), float(pdl)
     if not hasattr(df_slice.index, 'date') or eval_mins < 570:
         return _reject(sym_clean, 'BEFORE_0930')
-    # Morning cutoff (10:35) & Afternoon runway guard (13:35)
-    if (not is_aft) and eval_mins > 635:
-        return _reject(sym_clean, 'AFTER_1035')
-    if is_aft and eval_mins > 815:
-        return _reject(sym_clean, 'AFTER_1335')
+    # Morning cutoff (10:45) & Afternoon runway guard (13:45) — 30m runway before slab close!
+    if (not is_aft) and eval_mins > 645:
+        return _reject(sym_clean, 'AFTER_1045')
+    if is_aft and eval_mins > 825:
+        return _reject(sym_clean, 'AFTER_1345')
     if len(closed_today) < 2:
         return _reject(sym_clean, 'TOO_FEW_TODAY_BARS')
     prior_closed_idx = closed_today.iloc[:-1]
@@ -1589,7 +1552,7 @@ def evaluate_5pillar_index_engine(
     else:
         eval_idx_vol = float(eval_bar.get('volume', 0.0) or 0.0)
         hist_idx_vol = float(eval_bar.get('hist_slot_vol', 0.0) or 0.0)
-        idx_rvol = round(eval_idx_vol / hist_idx_vol, 2) if (eval_idx_vol > 0.0 and hist_idx_vol > 0.0) else 1.0
+        idx_rvol = round(eval_idx_vol / hist_idx_vol, 2) if (eval_idx_vol > 0.0 and hist_idx_vol > 0.0) else 0.0
 
     prof = compute_volume_profile(df_slice, is_index=True)
     vwap = prof['vwap']
@@ -1607,31 +1570,39 @@ def evaluate_5pillar_index_engine(
     if eval_ts is not None and _n_ev_ts_i is not None and abs((eval_ts - _n_ev_ts_i).total_seconds()) > 240.0:
         return _reject(sym_clean, 'NIFTY_INDEX_TS_MISMATCH')
 
-    # STRICT FRESH BREAK BAR ONLY (0 bps; live-only constituent breadth & duplicate NIFTY self-VWAP checks removed for parity!)
-    pdh_clr = pdh_f
-    pdl_clr = pdl_f
+    # Dual Index Modes:
+    #  1) PDH_PDL_FRESH_I02: fresh cross of PDH/PDL aligned with VWAP
+    #  2) DATA_FIRST_INDEX_OI_FUT: live intraday VWAP + mandatory NSE Option Chain unwind/squeeze + fresh Futures OI buildup!
+    pdh_f = float(pdh) if _pos_finite(pdh) else 0.0
+    pdl_f = float(pdl) if _pos_finite(pdl) else 0.0
     prior_max_c = float(prior_closed_idx['close'].astype(float).max())
     prior_min_c = float(prior_closed_idx['close'].astype(float).min())
-    i02_call_ok = (eval_close > pdh_clr) and (eval_close > chk_vwap) and (prior_max_c <= pdh_clr)
-    i02_put_ok = (eval_close < pdl_clr) and (eval_close < chk_vwap) and (prior_min_c >= pdl_clr)
+    i02_call_ok = (pdh_f > 0.0) and (eval_close > pdh_f) and (eval_close > chk_vwap) and (prior_max_c <= pdh_f)
+    i02_put_ok = (pdl_f > 0.0) and (eval_close < pdl_f) and (eval_close < chk_vwap) and (prior_min_c >= pdl_f)
+    _is_live_idx = (not getattr(data_feed, 'is_backtest', False)) and (opt_override is None)
+    df_idx_call_ok = _is_live_idx and (eval_close > chk_vwap) and (pct_change >= 0.05)
+    df_idx_put_ok = _is_live_idx and (eval_close < chk_vwap) and (pct_change <= -0.05)
+    idx_dir_mode: Dict[str, str] = {}
+    if i02_call_ok:
+        idx_dir_mode['CALL'] = 'PDH_PDL_FRESH_I02'
+    elif df_idx_call_ok:
+        idx_dir_mode['CALL'] = 'DATA_FIRST_INDEX_OI_FUT'
+    if i02_put_ok:
+        idx_dir_mode['PUT'] = 'PDH_PDL_FRESH_I02'
+    elif df_idx_put_ok:
+        idx_dir_mode['PUT'] = 'DATA_FIRST_INDEX_OI_FUT'
 
     if target_direction:
         _td_u = str(target_direction).upper().strip()
         if _td_u not in ('CALL', 'PUT'):
             return _reject(sym_clean, 'INVALID_DIRECTION')
-        if _td_u == 'CALL' and not i02_call_ok:
-            return _reject(sym_clean, 'NO_FRESH_BREAK_CALL')
-        if _td_u == 'PUT' and not i02_put_ok:
-            return _reject(sym_clean, 'NO_FRESH_BREAK_PUT')
+        if _td_u not in idx_dir_mode:
+            return _reject(sym_clean, f'NO_SETUP_{_td_u}')
         directions_to_test = [_td_u]
     else:
-        directions_to_test = []
-        if i02_call_ok:
-            directions_to_test.append('CALL')
-        if i02_put_ok:
-            directions_to_test.append('PUT')
+        directions_to_test = list(idx_dir_mode.keys())
     if not directions_to_test:
-        return _reject(sym_clean, 'NO_FRESH_PDH_PDL_BREAK')
+        return _reject(sym_clean, 'NO_FRESH_PDH_PDL_OR_VWAP_SETUP')
 
     # PILLAR 2 CVD/BVC DATA (Strict directional gate incl. session_cvd enforced inside loop!)
     cvd_data = compute_real_session_cvd(df_slice, is_index=True)
@@ -1643,10 +1614,10 @@ def evaluate_5pillar_index_engine(
 
     idx_1r_pct = 0.0030 if sym_clean == 'BANKNIFTY' else 0.0025
     _max_idx_chase = 0.35 * idx_1r_pct
-    # Zero-free-base Pillar 1 ratio score (calibrated to real index RVOL operating range)
-    p1_score = round(min(25.0, min(18.0, (idx_rvol / 2.2) * 18.0) + (7.0 if nr_ratio <= 0.45 else 3.5)), 2)
+    # Zero-free-base Pillar 1 ratio score (0 - 20 pts; real NSE derivatives Pillar 4 carries 45 pts!)
+    p1_score = round(min(20.0, min(14.0, (idx_rvol / 2.2) * 14.0) + (6.0 if nr_ratio <= 0.45 else 3.0)), 2)
     _vw_i_r = abs(vwap_dist_pct) / max(0.15, idx_1r_pct * 100.0)
-    _vw_i_pts = 15.0 if (0.20 <= _vw_i_r <= 1.50) else (8.0 if _vw_i_r < 0.20 else max(0.0, 15.0 - (_vw_i_r - 1.50) * 10.0))
+    _vw_i_pts = 14.0 if (0.20 <= _vw_i_r <= 1.50) else (7.5 if _vw_i_r < 0.20 else max(0.0, 14.0 - (_vw_i_r - 1.50) * 9.0))
 
     _idx_prior_attr = df_slice.attrs.get('prior_close', None) if hasattr(df_slice, 'attrs') else None
     _idx_lq_prev = float(live_q.get('previous_close', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
@@ -1679,25 +1650,24 @@ def evaluate_5pillar_index_engine(
             _reject(sym_clean, f"EXHAUSTION_POS_IN_DAY_RANGE ({exh_i['pos_chase']:.2f} > 0.82, pre={exh_i['pre_move_pct']:.2f}%)")
             continue
 
+        _is_df_idx_mode = (idx_dir_mode.get(direction) == 'DATA_FIRST_INDEX_OI_FUT')
         _dir_bvc_i = _sgn_i * eval_bvc
-        _dir_sess_i = _sgn_i * bvc_sess_ratio_i
         _dir_5b_i = _sgn_i * bvc_cum_ratio
         _dir_infl_i = _sgn_i * delta_inflection
         _dir_slope_i = _sgn_i * cvd_slope_ratio_i
-        # PILLAR 2 HARD GATE (recent 5-bar + slope/inflection avoids 09:15 wick distortion!)
-        if not (_dir_bvc_i >= 0.15 and _dir_5b_i >= 0.05 and (_dir_slope_i >= 0.05 or _dir_infl_i >= 0.10)):
-            _reject(sym_clean, f'P2_CVD_DELTA_FAIL_{direction}')
-            continue
-
-        # PILLAR 3 HARD GATE: Value Area Acceptance with VA-width ratio tolerance (kills 50pt NIFTY inside-VA bug!)
-        if direction == 'CALL':
-            if vah <= 0.0 or poc <= 0.0 or eval_close < (vah - _va_tol_idx) or eval_close < poc:
-                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_CALL')
+        # For PDH/PDL breakout lane enforce CLV/VA/breakout checks; for DATA_FIRST_INDEX_OI_FUT let live NSE OC + Futures OI lead!
+        if not _is_df_idx_mode:
+            if not (_dir_bvc_i >= 0.15 and _dir_5b_i >= 0.05 and (_dir_slope_i >= 0.05 or _dir_infl_i >= 0.10)):
+                _reject(sym_clean, f'P2_CVD_DELTA_FAIL_{direction}')
                 continue
-        else:
-            if val <= 0.0 or poc <= 0.0 or eval_close > (val + _va_tol_idx) or eval_close > poc:
-                _reject(sym_clean, 'P3_VALUE_AREA_FAIL_PUT')
-                continue
+            if direction == 'CALL':
+                if vah <= 0.0 or poc <= 0.0 or eval_close < (vah - _va_tol_idx) or eval_close < poc:
+                    _reject(sym_clean, 'P3_VALUE_AREA_FAIL_CALL')
+                    continue
+            else:
+                if val <= 0.0 or poc <= 0.0 or eval_close > (val + _va_tol_idx) or eval_close > poc:
+                    _reject(sym_clean, 'P3_VALUE_AREA_FAIL_PUT')
+                    continue
 
         # Anti-chase live spot check (±0.35R ratio band!)
         if (not np.isfinite(live_spot)) or live_spot <= 0.0:
@@ -1705,49 +1675,27 @@ def evaluate_5pillar_index_engine(
             continue
         if not df_slice.attrs.get('has_synthetic_forming_bar', False):
             if direction == 'CALL':
-                if live_spot <= pdh_f or live_spot < (eval_close * (1.0 - _max_idx_chase)) or live_spot > (eval_close * (1.0 + _max_idx_chase)):
+                if ((not _is_df_idx_mode) and pdh_f > 0.0 and live_spot <= pdh_f) or live_spot < (eval_close * (1.0 - _max_idx_chase)) or live_spot > (eval_close * (1.0 + _max_idx_chase)):
                     _reject(sym_clean, 'LIVE_SPOT_CHASE_CALL')
                     continue
             else:
-                if live_spot >= pdl_f or live_spot > (eval_close * (1.0 + _max_idx_chase)) or live_spot < (eval_close * (1.0 - _max_idx_chase)):
+                if ((not _is_df_idx_mode) and pdl_f > 0.0 and live_spot >= pdl_f) or live_spot > (eval_close * (1.0 + _max_idx_chase)) or live_spot < (eval_close * (1.0 - _max_idx_chase)):
                     _reject(sym_clean, 'LIVE_SPOT_CHASE_PUT')
                     continue
 
-        p2_score = round(min(25.0, max(0.0, _dir_bvc_i * 15.0 + max(0.0, _dir_5b_i) * 15.0 + max(0.0, _dir_slope_i) * 15.0)), 2)
+        p2_score = round(min(15.0, max(0.0, _dir_bvc_i * 9.0 + max(0.0, _dir_5b_i) * 9.0 + max(0.0, _dir_slope_i) * 9.0)), 2)
         eval_open_i = float(eval_bar['open'])
         eval_high = float(eval_bar['high'])
         eval_low = float(eval_bar['low'])
         _i_rng = max(0.5, eval_high - eval_low)
         _i_body_r = abs(eval_close - eval_open_i) / _i_rng
-        p3_score = round(min(25.0, _vw_i_pts + _i_body_r * 10.0), 2)
-
-        # GATE 5 (pre-G4 fast fail): R-normalized exhaustion + active _passes_gate5_candle call!
-        if (_i_rng / max(1.0, eval_close)) > (1.40 * idx_1r_pct):
-            _reject(sym_clean, 'BAR_RANGE_EXHAUSTION')
-            continue
-        if not _passes_gate5_candle(
-            direction=direction,
-            eval_open=eval_open_i,
-            eval_high=eval_high,
-            eval_low=eval_low,
-            eval_close=eval_close,
-            bar_rng=_i_rng,
-            range_expansion=idx_rvol,
-            body_ratio=_i_body_r,
-            is_breakout=True,
-            is_vwap_pullback=False,
-            min_impulse_rng=eval_close * (0.25 * idx_1r_pct),
-            collapse_mult=0.997,
-            spike_mult=1.003,
-            is_prebreakout=False,
-            coil_mid=coil_mid,
-        ):
-            _reject(sym_clean, f'GATE5_CANDLE_FAIL_{direction}')
-            continue
-        p5_score = round(min(5.0, max(0.0, _i_body_r * 3.0 + (2.0 if nr_ratio <= 0.40 else 1.0))), 2)
+        _va_w_idx = max(1e-6, vah - val)
+        _va_clr_idx = ((eval_close - vah) / _va_w_idx) if direction == 'CALL' else ((val - eval_close) / _va_w_idx)
+        _va_clr_idx_pts = max(0.0, min(6.0, 3.0 + _va_clr_idx * 4.5))
+        p3_score = round(min(20.0, _vw_i_pts + _va_clr_idx_pts), 2)
 
         # ---------------------------------------------------------------------
-        # GATE 4 (100% DATA): LIVE OPTION CHAIN OI CONFLUENCE & 2R RUNWAY
+        # GATE 4 (100% REAL NSE DATA FIRST): OPTION CHAIN + FUTURES OI + 2R RUNWAY
         # ---------------------------------------------------------------------
         target_dist = round(eval_close * (2.0 * idx_1r_pct), 2)
         target_price = (eval_close + target_dist) if direction == 'CALL' else (eval_close - target_dist)
@@ -1762,7 +1710,8 @@ def evaluate_5pillar_index_engine(
                 target_price=target_price,
                 is_index=True,
                 daily_atr=0.0,
-                is_extended_move=exh_i['is_extended_move']
+                is_extended_move=exh_i['is_extended_move'],
+                intraday_move_pct=pct_change,
             )
         else:
             opt = data_feed.compute_option_pricing(
@@ -1773,11 +1722,14 @@ def evaluate_5pillar_index_engine(
                 is_index=True,
                 daily_atr=0.0,
                 eval_mins=eval_mins,
-                is_extended_move=exh_i['is_extended_move']
+                is_extended_move=exh_i['is_extended_move'],
+                intraday_move_pct=pct_change,
             )
 
         if not opt or not opt.get('is_liquid', False):
-            _reject(sym_clean, f"G4 {(opt or {}).get('rejected_reason', 'NO_OPTION_DATA')}")
+            _rej_g4_i = f"G4 {(opt or {}).get('rejected_reason', 'NO_OPTION_DATA')}"
+            _reject(sym_clean, _rej_g4_i)
+            _record_telemetry(sym_clean, {'dir': direction, 'spurt_pct': 0.0, 'rvol': idx_rvol, 'oi_score': 0.0, 'unwind_pct': 0.0, 'sup_pct': 0.0, 'sqz': '-', 'vol_oi': 0.0, 'flow_ratio': 0.0, 'fut_state': (opt or {}).get('fut_state', 'NA'), 'fut_oi_pct': 0.0, 'total': 0.0, 'status': _rej_g4_i})
             continue
         _opt_spot = float(opt.get('live_spot') or 0.0)
         if (not getattr(data_feed, 'is_backtest', False)) and (opt_override is None) and _opt_spot <= 0.0:
@@ -1787,27 +1739,71 @@ def evaluate_5pillar_index_engine(
             if _opt_spot < (eval_close * (1.0 - _max_idx_chase)) or _opt_spot > (eval_close * (1.0 + _max_idx_chase)):
                 _reject(sym_clean, 'NSE_SPOT_CHASE_OUT_OF_BAND')
                 continue
-            if direction == 'CALL' and _opt_spot <= pdh_f:
+            if (not _is_df_idx_mode) and direction == 'CALL' and pdh_f > 0.0 and _opt_spot <= pdh_f:
                 _reject(sym_clean, 'NSE_SPOT_BACK_INSIDE_CALL')
                 continue
-            if direction == 'PUT' and _opt_spot >= pdl_f:
+            if (not _is_df_idx_mode) and direction == 'PUT' and pdl_f > 0.0 and _opt_spot >= pdl_f:
                 _reject(sym_clean, 'NSE_SPOT_BACK_INSIDE_PUT')
                 continue
+        if _is_df_idx_mode:
+            # Strict Derivatives-First index gate: require fresh Futures OI buildup (LONG/SHORT_BUILDUP >= 6.0) + real option unwind/squeeze!
+            _idx_fut_sc = float(opt.get('fut_score', 0.0) or 0.0)
+            _idx_has_sqz_or_unw = bool(opt.get('is_gamma_squeeze') or opt.get('is_panic_squeeze') or float(opt.get('unwind_ratio', 0.0) or 0.0) >= 0.02)
+            if _idx_fut_sc < 6.0 or (not _idx_has_sqz_or_unw):
+                _rej_dfi = f"DF_IDX_NEEDS_FUT_BUILDUP_AND_UNWIND (fut={opt.get('fut_state','NA')}:{_idx_fut_sc:.1f}, unw={float(opt.get('unwind_ratio',0.0) or 0.0)*100:.1f}%)"
+                _reject(sym_clean, _rej_dfi)
+                _record_telemetry(sym_clean, {'dir': direction, 'spurt_pct': 0.0, 'rvol': idx_rvol, 'oi_score': float(opt.get('oi_score', 0.0) or 0.0), 'unwind_pct': float(opt.get('unwind_ratio', 0.0) or 0.0)*100.0, 'sup_pct': float(opt.get('sup_write_ratio', 0.0) or 0.0)*100.0, 'sqz': 'GAMMA' if opt.get('is_gamma_squeeze') else ('PANIC' if opt.get('is_panic_squeeze') else '-'), 'vol_oi': float(opt.get('vol_oi_ratio', 0.0) or 0.0), 'flow_ratio': float(opt.get('recent_vol_ratio', 0.0) or 0.0), 'fut_state': str(opt.get('fut_state', 'NA')), 'fut_oi_pct': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)*100.0, 'total': round(p1_score + p2_score + p3_score + _compute_graduated_p4_score(float(opt.get('oi_score', 0.0) or 0.0), fut_bonus=_idx_fut_sc), 1), 'status': _rej_dfi})
+                continue
+
+        # GATE 5 (Execution-Only Candle Guard STRICTLY LAST!)
+        if (_i_rng / max(1.0, eval_close)) > (1.40 * idx_1r_pct):
+            _reject(sym_clean, 'BAR_RANGE_EXHAUSTION')
+            continue
+        if not _passes_gate5_candle(
+            direction=direction,
+            eval_open=eval_open_i,
+            eval_high=eval_high,
+            eval_low=eval_low,
+            eval_close=eval_close,
+            bar_rng=_i_rng,
+            range_expansion=idx_rvol,
+            body_ratio=_i_body_r,
+            is_breakout=(not _is_df_idx_mode),
+            is_vwap_pullback=False,
+            min_impulse_rng=eval_close * (0.25 * idx_1r_pct),
+            collapse_mult=0.997,
+            spike_mult=1.003,
+            is_prebreakout=False,
+            coil_mid=coil_mid,
+        ):
+            _reject(sym_clean, f'GATE5_CANDLE_FAIL_{direction}')
+            continue
+        p5_score = round(min(5.0, max(0.0, _i_body_r * 3.0 + (2.0 if nr_ratio <= 0.40 else 1.0))), 2)
+
         _atm_i_idx = opt.get('atm_info', {}) or {}
-        if is_straddle_pinning_chop(_atm_i_idx, eval_mins=eval_mins):
+        if not opt.get('is_live_chain_verified', False) and is_straddle_pinning_chop(_atm_i_idx, eval_mins=eval_mins):
             _reject(sym_clean, 'STRADDLE_PINNING')
             continue
 
-        p4_score = _compute_graduated_p4_score(float(opt['oi_score']) if opt.get('oi_score') is not None else 10.0)
+        p4_score = _compute_graduated_p4_score(float(opt.get('oi_score', 0.0) or 0.0), fut_bonus=float(opt.get('fut_score', 0.0) or 0.0))
+        if _is_df_idx_mode:
+            # In DATA_FIRST_INDEX_OI_FUT, P2 scores real NSE squeeze/unwind/flow-velocity/fut-OI magnitude (ZERO OHLCV CLV penalty!)
+            _idx_unw_r = float(opt.get('unwind_ratio', 0.0) or 0.0)
+            _idx_vdr = float(opt.get('recent_vol_ratio', 0.0) or 0.0)
+            _idx_foi_abs = abs(float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)) * 100.0
+            _idx_sqz_b = bool(opt.get('is_gamma_squeeze') or opt.get('is_panic_squeeze'))
+            p2_score = round(min(15.0, (6.0 if _idx_sqz_b else min(5.0, (_idx_unw_r / 0.05) * 5.0)) + min(5.0, max(0.0, _idx_vdr - 1.0) * 5.0) + min(5.0, _idx_foi_abs * 2.5)), 2)
 
-        # Pure 0-100 Institutional Total Score (P1+P2+P3+P4)
+        # Pure 0-100 Score (P1[20] + P2[15] + P3[20] + REAL NSE Derivatives P4[45]!)
         total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score), 2)
+        _sqz_ti = 'GAMMA' if opt.get('is_gamma_squeeze') else ('PANIC' if opt.get('is_panic_squeeze') else '-')
+        _record_telemetry(sym_clean, {'dir': direction, 'spurt_pct': 0.0, 'rvol': idx_rvol, 'oi_score': float(opt.get('oi_score', 0.0) or 0.0), 'unwind_pct': float(opt.get('unwind_ratio', 0.0) or 0.0)*100.0, 'sup_pct': float(opt.get('sup_write_ratio', 0.0) or 0.0)*100.0, 'sqz': _sqz_ti, 'vol_oi': float(opt.get('vol_oi_ratio', 0.0) or 0.0), 'flow_ratio': float(opt.get('recent_vol_ratio', 0.0) or 0.0), 'fut_state': str(opt.get('fut_state', 'NA')), 'fut_oi_pct': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)*100.0, 'total': total_score, 'status': 'PASS' if total_score >= INSTITUTIONAL_INDEX_THRESHOLD else f'SCORE<{int(INSTITUTIONAL_INDEX_THRESHOLD)}'})
         if total_score < INSTITUTIONAL_INDEX_THRESHOLD:
             _reject(sym_clean, f'SCORE_BELOW_{int(INSTITUTIONAL_INDEX_THRESHOLD)} ({total_score:.1f})')
             continue
         _final_idx_entry = _opt_spot if ((not _lso_ok) and _opt_spot > 0.0) else live_spot
         _clear_rejection(sym_clean)
-        idx_setup_lbl = 'PDH_PDL_FRESH_I02'
+        idx_setup_lbl = idx_dir_mode.get(direction, 'PDH_PDL_FRESH_I02')
         return {
             'symbol': sym_clean,
             'is_index': True,
@@ -1833,11 +1829,12 @@ def evaluate_5pillar_index_engine(
             'val': round(val, 2),
             'pct_change': pct_change,
             'flow_source': cvd_data.get('flow_source', 'ohlcv_clv_proxy'),
+            'futures_flow': {'fut_state': opt.get('fut_state', 'UNAVAILABLE'), 'fut_score': float(opt.get('fut_score', 0.0) or 0.0), 'fut_oi_chg_ratio': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0)},
             'exhaustion_metrics': exh_i,
             'verified_opt': opt,
             'passed': True,
             'setup_mode': idx_setup_lbl,
-            'tier_reason': f'ALPHA_I02_INDEX_{direction}_{idx_setup_lbl}_CLV_PROXY_OI_CONFIRMED'
+            'tier_reason': f'ALPHA_INDEX_{direction}_{idx_setup_lbl}_NSE_OI_FUT_CONFIRMED'
         }
 
     return None
@@ -1846,6 +1843,342 @@ def evaluate_5pillar_index_engine(
 # =========================================================================
 # MODULE 3: BROAD PANIC GAP-DOWN REVERSAL CE LANE (EMPIRICALLY VERIFIED)
 # =========================================================================
+def discover_derivatives_first_candidates(
+    oi_spurts_pkg: Optional[Dict[str, Any]],
+    allowed_symbols: Optional[set] = None,
+    min_price: float = 400.0,
+    top_n: int = 18,
+) -> List[Dict[str, Any]]:
+    """
+    STAGE 1 — True Full-Universe Derivatives-Data-First Discovery (ZERO OHLC candle kills!).
+    Ranks ALL ~230 F&O stocks purely by live NSE OI Spurts:
+      - |avg_in_oi_pct| (daily OI buildup/unwinding surge)
+      - |intraday_d_oi_pct_per_min| (real-time poll-to-poll OI acceleration)
+      - oi-spurts-contracts hits (Rise-in-OI-Rise, Rise-in-OI-Slide, Slide-in-OI-Rise, Slide-in-OI-Slide)
+      - fut_value + opt_value liquidity
+    """
+    if not isinstance(oi_spurts_pkg, dict):
+        return []
+    underlyings = oi_spurts_pkg.get('underlyings') or {}
+    if not underlyings:
+        return []
+    scored = []
+    for sym, rec in underlyings.items():
+        su = str(sym or '').upper().strip()
+        if not su or su in INDEX_NAMES or su.startswith('NIFTY') or su.endswith('FPI'):
+            continue
+        if allowed_symbols is not None and su not in allowed_symbols:
+            continue
+        uval = float(rec.get('underlying_value', 0.0) or 0.0)
+        if uval > 0.0 and uval < float(min_price):
+            continue
+        fut_val = float(rec.get('fut_value', 0.0) or 0.0)
+        opt_val = float(rec.get('opt_value', 0.0) or 0.0)
+        tot_cr = (fut_val + opt_val) / 1e7
+        if tot_cr < 5.0:
+            continue
+        avg_oi_abs = abs(float(rec.get('avg_in_oi_pct', 0.0) or 0.0))
+        d_oi_rate_abs = abs(float(rec.get('intraday_d_oi_pct_per_min', 0.0) or 0.0))
+        bull_h = int(rec.get('bull_contract_hits', 0) or 0)
+        bear_h = int(rec.get('bear_contract_hits', 0) or 0)
+        spurt_score = (
+            min(35.0, avg_oi_abs * 1.8)
+            + min(20.0, d_oi_rate_abs * 25.0)
+            + min(25.0, (bull_h + bear_h) * 5.0)
+            + min(20.0, math.log1p(tot_cr) * 2.5)
+        )
+        bias_dir = 'CALL' if bull_h > bear_h else ('PUT' if bear_h > bull_h else None)
+        entry = dict(rec)
+        entry['spurt_score'] = round(spurt_score, 2)
+        entry['contract_bias_dir'] = bias_dir
+        entry['total_deriv_cr'] = round(tot_cr, 2)
+        scored.append(entry)
+    scored.sort(key=lambda x: x['spurt_score'], reverse=True)
+    return scored[:max(1, int(top_n))]
+
+
+def evaluate_data_first_stock_engine(
+    symbol: str,
+    spurt_rec: Dict[str, Any],
+    df_slice: pd.DataFrame,
+    live_q: Optional[Dict[str, Any]],
+    nifty_regime: Dict[str, Any],
+    data_feed: LiveMarketDataFeed,
+    live_spot_override: Optional[float] = None,
+    opt_override: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    STAGE 2 + STAGE 3 — TRUE DERIVATIVES-DATA-FIRST STOCK ENGINE:
+      - Zero ORB15 retest pattern, zero green/red body_ratio >= 0.55 discovery blocker!
+      - Real NSE OI Spurts + Contract Buckets + Live Cash Volume + VWAP/VA pick direction.
+      - Live NSE Option Chain (-4..+4 OI, chg_OI, gamma/panic squeeze, vol_oi_ratio, recent_vol_diff, OB)
+        + Conditional Live NSE Futures OI buildup/unwinding drive 45/100 score & hard gates.
+      - Candle check (_passes_gate5_candle, execution-only) runs STRICTLY LAST!
+    """
+    sym_clean = symbol.upper().replace('.NS', '').replace('^', '').strip()
+    _clear_rejection(sym_clean)
+    if sym_clean in INDEX_NAMES:
+        return _reject(sym_clean, 'INDEX_SYMBOL')
+    if df_slice is None or len(df_slice) < 5:
+        return _reject(sym_clean, 'NO_DATA')
+    if hasattr(df_slice, 'attrs') and df_slice.attrs.get('is_stale_lag', False):
+        return _reject(sym_clean, 'STALE_BARS')
+    if not hasattr(df_slice.index, 'date') or not hasattr(df_slice.index, 'hour'):
+        return _reject(sym_clean, 'BAD_INDEX')
+    if bool(df_slice.attrs.get('is_split_glitch', False)) if hasattr(df_slice, 'attrs') else False:
+        return _reject(sym_clean, 'SPLIT_GLITCH')
+
+    eval_bar = df_slice.iloc[-2]
+    live_bar = df_slice.iloc[-1]
+    eval_close = float(eval_bar['close'])
+    live_q_spot = float(live_q.get('live_spot', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+    _lso_ok = (live_spot_override is not None and np.isfinite(float(live_spot_override)) and float(live_spot_override) > 0.0)
+    live_spot = float(live_spot_override) if _lso_ok else (live_q_spot if (np.isfinite(live_q_spot) and live_q_spot > 0.0) else float(live_bar['close']))
+    if (not np.isfinite(live_spot)) or live_spot < max(400.0, float(MIN_STOCK_PRICE)):
+        return _reject(sym_clean, 'PRICE_BELOW_400')
+
+    today_date = df_slice.index[-1].date()
+    today_bars = df_slice[df_slice.index.date == today_date]
+    closed_today = today_bars.iloc[:-1] if len(today_bars) > 1 else today_bars
+    if len(closed_today) < 3:
+        return _reject(sym_clean, 'TOO_FEW_TODAY_BARS')
+    day_open = float(today_bars['open'].iloc[0])
+    day_high = float(closed_today['high'].max())
+    day_low = float(closed_today['low'].min())
+    prior_close_attr = df_slice.attrs.get('prior_close', None) if hasattr(df_slice, 'attrs') else None
+    live_q_prev = float(live_q.get('previous_close', 0.0) or 0.0) if isinstance(live_q, dict) else 0.0
+    ref_close_base = float(prior_close_attr) if (prior_close_attr is not None and float(prior_close_attr) > 0.0) else (live_q_prev if live_q_prev > 0.0 else day_open)
+    if ref_close_base > 0.0 and day_open > 0.0 and (abs(day_open - ref_close_base) / ref_close_base >= 0.18):
+        return _reject(sym_clean, 'GAP_OVER_18PCT')
+
+    eval_ts_t = df_slice.index[-2]
+    eval_mins = int(eval_ts_t.hour) * 60 + int(eval_ts_t.minute)
+    if not ((570 <= eval_mins <= 655) or (795 <= eval_mins <= 835)):
+        return _reject(sym_clean, 'OUTSIDE_STOCK_WINDOW')
+    if nifty_regime.get('is_nifty_frozen', False) is True:
+        return _reject(sym_clean, 'NIFTY_FROZEN_CHOP')
+
+    # Stage 2: Cash volume & liquidity capacity (fail-closed on missing official lot; NO ORB15 candle kills!)
+    closed_all = df_slice.iloc[:-1]
+    w15 = closed_all[closed_all.index >= (eval_ts_t - pd.Timedelta(minutes=14))]
+    turnover_15m_rs = float((w15['close'].astype(float) * w15['volume'].astype(float)).sum()) if not w15.empty else 0.0
+    _stk_lot_sz = float(get_symbol_lot_size(sym_clean) or 0.0)
+    if _stk_lot_sz <= 0.0:
+        return _reject(sym_clean, 'MISSING_OFFICIAL_LOT_SIZE')
+    _stk_lot_notional = max(1.0, eval_close * _stk_lot_sz)
+    if (turnover_15m_rs / _stk_lot_notional) < 20.0:
+        return _reject(sym_clean, 'LOW_15M_TURNOVER_CAPACITY_RATIO')
+    turnover_15m = turnover_15m_rs / 1e7
+
+    _adr_raw = df_slice.attrs.get('adr_pct', None) if hasattr(df_slice, 'attrs') else None
+    try:
+        _adr_pct = float(_adr_raw) if (_adr_raw is not None and np.isfinite(float(_adr_raw)) and float(_adr_raw) > 0.0) else 2.2
+    except Exception:
+        _adr_pct = 2.2
+    _raw_orv = df_slice.attrs.get('open_15m_rvol', None) if hasattr(df_slice, 'attrs') else None
+    open_15m_rvol = round(float(_raw_orv), 2) if (_raw_orv is not None and np.isfinite(float(_raw_orv)) and float(_raw_orv) > 0.0) else 0.0
+
+    # Historical 15m cash turnover ratio (zero free points when unavailable; never hard-kills active OI-spurt leaders!)
+    _t15_ratio = 0.0
+    _prior_all_t15 = df_slice[df_slice.index.date < today_date]
+    if not _prior_all_t15.empty:
+        _pm_t = _prior_all_t15.index.hour * 60 + _prior_all_t15.index.minute
+        _h_t15 = []
+        for _pdt in sorted(set(_prior_all_t15.index.date))[-10:]:
+            _pw = _prior_all_t15[(_prior_all_t15.index.date == _pdt) & (_pm_t >= eval_mins - 14) & (_pm_t <= eval_mins)]
+            if not _pw.empty:
+                _tv = float((_pw['close'].astype(float) * _pw['volume'].astype(float)).sum())
+                if _tv > 0.0:
+                    _h_t15.append(_tv)
+        if len(_h_t15) >= 2 and float(np.median(_h_t15)) > 0.0:
+            _t15_ratio = turnover_15m_rs / float(np.median(_h_t15))
+
+    prof = compute_volume_profile(df_slice, is_index=False)
+    vwap, vah, val, poc = prof['vwap'], prof['vah'], prof['val'], prof['poc']
+    if vwap <= 0.0 or vah <= 0.0 or val <= 0.0 or poc <= 0.0:
+        return _reject(sym_clean, 'INVALID_VOLUME_PROFILE')
+
+    pct_day_open = round(((eval_close - day_open) / max(1.0, day_open)) * 100.0, 2)
+    pct_change = round(((eval_close - ref_close_base) / max(1.0, ref_close_base)) * 100.0, 2)
+    nifty_pct = float(nifty_regime['nifty_pct']) if nifty_regime.get('nifty_pct') is not None else 0.0
+    rel_alpha_pct = pct_change - nifty_pct
+
+    # Determine direction from REAL Derivatives spurt contract bias + VWAP proximity (0.3% pullback tolerance for contract-confirmed leaders!)
+    c_bias = spurt_rec.get('contract_bias_dir')
+    cand_dirs = []
+    if c_bias == 'CALL' and eval_close >= (vwap * 0.997) and pct_day_open >= -0.35:
+        cand_dirs = ['CALL']
+    elif c_bias == 'PUT' and eval_close <= (vwap * 1.003) and pct_day_open <= 0.35:
+        cand_dirs = ['PUT']
+    else:
+        if eval_close > vwap and pct_day_open >= 0.10:
+            cand_dirs.append('CALL')
+        if eval_close < vwap and pct_day_open <= -0.10:
+            cand_dirs.append('PUT')
+    if not cand_dirs:
+        return _reject(sym_clean, 'DF_NO_DIRECTIONAL_VWAP_ALIGNMENT')
+
+    vwap_dist_pct = ((eval_close - vwap) / max(1.0, vwap)) * 100.0
+    _vw_ext_adr = abs(vwap_dist_pct) / max(0.5, _adr_pct)
+    risk_pct = round(max(0.0050, min(0.0100, abs(eval_close - vwap) / max(1.0, eval_close) if abs(eval_close - vwap) > 0 else 0.0070)), 4)
+
+    p1_score = round(min(20.0, min(12.0, (open_15m_rvol / 4.0) * 12.0) + min(8.0, (_t15_ratio / 2.5) * 8.0)), 2)
+    _spurt_oi_pct = float(spurt_rec.get('avg_in_oi_pct', 0.0) or 0.0)
+    _cash_rv_disp = round(max(open_15m_rvol, _t15_ratio), 2)
+
+    for direction in cand_dirs:
+        _sgn = 1.0 if direction == 'CALL' else -1.0
+        exh = compute_pre_signal_exhaustion(
+            eval_close=eval_close, day_open=day_open, day_high=day_high, day_low=day_low,
+            ref_close_base=ref_close_base, direction=direction, adr_pct=_adr_pct, is_index=False,
+        )
+        if direction == 'PUT' and exh['gap_pct'] <= -1.50:
+            _reject(sym_clean, f"PANIC_GAP_DOWN_NO_PUT_CHASE ({exh['gap_pct']:.2f}%)")
+            continue
+        # Empirical blowoff cap = 2.00% (1.20%-2.00% MUST pass real Option Unwinding/Gamma Squeeze inside G4!)
+        if exh['pre_move_pct'] > 2.00:
+            _reject(sym_clean, f"EXHAUSTION_PREMOVE_OVER_CAP ({exh['pre_move_pct']:.2f}% > 2.00%)")
+            continue
+        if exh['pre_move_pct'] >= 1.25 and exh['pos_chase'] > 0.85:
+            _reject(sym_clean, f"EXHAUSTION_POS_IN_DAY_RANGE ({exh['pos_chase']:.2f} > 0.85, pre={exh['pre_move_pct']:.2f}%)")
+            continue
+        if _vw_ext_adr > 1.00:
+            _reject(sym_clean, 'VWAP_EXTENSION_CAP')
+            continue
+        # Only block stock direction against a genuine NIFTY trend (±0.30%), never on flat ±0.07% chop!
+        if direction == 'CALL' and nifty_pct <= -0.30 and (nifty_regime.get('allow_stock_call') is not True):
+            _reject(sym_clean, 'NIFTY_REGIME_BLOCK_CALL')
+            continue
+        if direction == 'PUT' and nifty_pct >= 0.30 and (nifty_regime.get('allow_stock_put') is not True):
+            _reject(sym_clean, 'NIFTY_REGIME_BLOCK_PUT')
+            continue
+
+        # STAGE 3A: REAL NSE DERIVATIVES FIRST (Option Chain -4..+4 + near-ATM ITM OI/chg_OI/squeeze/vol_oi/recent_vol_rate/OB -> Conditional Futures OI!)
+        target_price = round(eval_close * (1.0 + _sgn * 2.0 * risk_pct), 2)
+        if opt_override is not None:
+            opt = opt_override
+        else:
+            opt = data_feed.compute_option_pricing(
+                spot_price=eval_close,
+                direction=direction,
+                symbol=sym_clean,
+                target_price=target_price,
+                is_index=False,
+                daily_atr=0.0,
+                risk_pct=risk_pct,
+                eval_mins=eval_mins,
+                is_extended_move=exh['is_extended_move'],
+                intraday_move_pct=pct_day_open,
+            )
+        if not opt or not opt.get('is_liquid', False):
+            _rej_df4 = f"DF_G4 {(opt or {}).get('rejected_reason', 'NO_OPTION_DATA')}"
+            _reject(sym_clean, _rej_df4)
+            _record_telemetry(sym_clean, {'dir': direction, 'spurt_pct': _spurt_oi_pct, 'rvol': _cash_rv_disp, 'oi_score': 0.0, 'unwind_pct': 0.0, 'sup_pct': 0.0, 'sqz': '-', 'vol_oi': 0.0, 'flow_ratio': 0.0, 'fut_state': (opt or {}).get('fut_state', 'NA'), 'fut_oi_pct': 0.0, 'total': 0.0, 'status': _rej_df4})
+            continue
+
+        _opt_spot_s = float(opt.get('live_spot') or 0.0)
+        _max_chase_frac = 0.35 * risk_pct
+        if opt_override is None and _opt_spot_s <= 0.0:
+            _reject(sym_clean, 'MISSING_NSE_OC_LIVE_SPOT')
+            continue
+        if _opt_spot_s > 0.0:
+            if _opt_spot_s < (eval_close * (1.0 - _max_chase_frac)) or _opt_spot_s > (eval_close * (1.0 + _max_chase_frac)):
+                _reject(sym_clean, 'NSE_SPOT_CHASE_OUT_OF_BAND')
+                continue
+            _vw_ok_sp = (_opt_spot_s >= vwap * 0.997) if (direction == 'CALL' and c_bias == 'CALL') else ((_opt_spot_s > vwap) if direction == 'CALL' else ((_opt_spot_s <= vwap * 1.003) if c_bias == 'PUT' else (_opt_spot_s < vwap)))
+            if not _vw_ok_sp:
+                _reject(sym_clean, f'NSE_SPOT_WRONG_SIDE_VWAP_{direction}')
+                continue
+
+        # STAGE 3B: EXECUTION-ONLY CANDLE GUARD STRICTLY LAST (blocks catastrophic adverse collapse/spike ONLY!)
+        eval_open_g5 = float(eval_bar['open'])
+        eval_high = float(eval_bar['high'])
+        eval_low = float(eval_bar['low'])
+        _bar_rng_g5 = max(0.01, eval_high - eval_low)
+        _ev_body_r = abs(eval_close - eval_open_g5) / _bar_rng_g5
+        if not _passes_gate5_candle(
+            direction=direction, eval_open=eval_open_g5, eval_high=eval_high, eval_low=eval_low,
+            eval_close=eval_close, bar_rng=_bar_rng_g5, range_expansion=1.0, body_ratio=_ev_body_r,
+            is_breakout=False, is_vwap_pullback=False, min_impulse_rng=0.0,
+            collapse_mult=0.992, spike_mult=1.008, is_prebreakout=False, coil_mid=0.0,
+        ):
+            _reject(sym_clean, f'GATE5_ADVERSE_BAR_{direction}')
+            continue
+
+        # Data-First scoring: 60 pts REAL NSE Derivatives (p_spurt[15] + p4_oi_fut[45]) + Cash Vol[20] + Profile[20] = 100!
+        p2_score = round(min(15.0, max(0.0, float(spurt_rec.get('spurt_score', 0.0) or 0.0) * 0.15)), 2)
+        _dir_rel_alpha = max(0.0, _sgn * rel_alpha_pct)
+        _va_w_stk = max(1e-6, vah - val)
+        _va_clr_stk = ((eval_close - vah) / _va_w_stk) if direction == 'CALL' else ((val - eval_close) / _va_w_stk)
+        _va_clr_pts = max(0.0, min(5.0, 2.5 + _va_clr_stk * 4.0))
+        p3_score = round(min(20.0, max(0.0, (1.0 - min(1.0, max(0.0, _vw_ext_adr - 0.25))) * 11.0 + _va_clr_pts + min(4.0, _dir_rel_alpha * 2.0))), 2)
+        p4_score = _compute_graduated_p4_score(float(opt.get('oi_score', 0.0) or 0.0), fut_bonus=float(opt.get('fut_score', 0.0) or 0.0))
+        total_score = round(min(100.0, p1_score + p2_score + p3_score + p4_score), 2)
+        _sqz_ts = 'GAMMA' if opt.get('is_gamma_squeeze') else ('PANIC' if opt.get('is_panic_squeeze') else '-')
+        _record_telemetry(sym_clean, {
+            'dir': direction, 'spurt_pct': _spurt_oi_pct, 'rvol': _cash_rv_disp,
+            'oi_score': float(opt.get('oi_score', 0.0) or 0.0),
+            'unwind_pct': float(opt.get('unwind_ratio', 0.0) or 0.0) * 100.0,
+            'sup_pct': float(opt.get('sup_write_ratio', 0.0) or 0.0) * 100.0,
+            'sqz': _sqz_ts, 'vol_oi': float(opt.get('vol_oi_ratio', 0.0) or 0.0),
+            'flow_ratio': float(opt.get('recent_vol_ratio', 0.0) or 0.0),
+            'fut_state': str(opt.get('fut_state', 'NA')),
+            'fut_oi_pct': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0) * 100.0,
+            'total': total_score,
+            'status': 'PASS' if total_score >= INSTITUTIONAL_STOCK_THRESHOLD else f'SCORE<{int(INSTITUTIONAL_STOCK_THRESHOLD)}(P4={p4_score:.1f})',
+        })
+        if total_score < INSTITUTIONAL_STOCK_THRESHOLD:
+            _reject(sym_clean, f'SCORE_BELOW_{int(INSTITUTIONAL_STOCK_THRESHOLD)} ({total_score:.1f}, P4={p4_score:.1f})')
+            continue
+
+        _eff_sl_pct = float(opt.get('eff_spot_sl_pct') or risk_pct)
+        _final_stk_entry = _opt_spot_s if ((not _lso_ok) and _opt_spot_s > 0.0) else live_spot
+        _clear_rejection(sym_clean)
+        return {
+            'symbol': sym_clean,
+            'is_index': False,
+            'direction': direction,
+            'spot_price': round(eval_close, 2),
+            'entry_price': round(float(_final_stk_entry), 2),
+            'score': total_score,
+            'risk_pct': round(_eff_sl_pct, 5),
+            'open_15m_rvol': open_15m_rvol,
+            't15_ratio': round(_t15_ratio, 2),
+            'pillar_scores': {
+                'p1_volume': p1_score,
+                'p2_delta': p2_score,
+                'p3_profile': p3_score,
+                'p4_oi': p4_score,
+                'p5_candle': round(_ev_body_r * 5.0, 2),
+            },
+            'stock_atr': 0.0,
+            'rvol': open_15m_rvol,
+            'turnover_15m': round(turnover_15m, 2),
+            'vwap': round(vwap, 2),
+            'vah': round(vah, 2),
+            'val': round(val, 2),
+            'pct_change': pct_change,
+            'flow_source': 'nse_oi_spurts_data_first',
+            'spurt_info': {
+                'avg_in_oi_pct': spurt_rec.get('avg_in_oi_pct', 0.0),
+                'intraday_d_oi_pct_per_min': spurt_rec.get('intraday_d_oi_pct_per_min', 0.0),
+                'contract_buckets': spurt_rec.get('contract_buckets', [])[:4],
+                'spurt_score': spurt_rec.get('spurt_score', 0.0),
+            },
+            'futures_flow': {
+                'fut_state': opt.get('fut_state', 'UNAVAILABLE'),
+                'fut_score': float(opt.get('fut_score', 0.0) or 0.0),
+                'fut_oi_chg_ratio': float(opt.get('fut_oi_chg_ratio', 0.0) or 0.0),
+            },
+            'exhaustion_metrics': exh,
+            'verified_opt': opt,
+            'passed': True,
+            'setup_mode': 'DATA_FIRST_OI_SPURT',
+            'tier_reason': f"DATA_FIRST_{direction}_OI_SPURT_{opt.get('fut_state', 'NA')}",
+        }
+    return None
+
+
 def evaluate_panic_gap_reversal_ce(
     symbol: str,
     df_slice: pd.DataFrame,
@@ -1978,8 +2311,8 @@ def evaluate_panic_gap_reversal_ce(
 
     _gap_depth_pts = min(25.0, abs(gap_pct) * (10.0 if is_index else 4.0))
     _reclaim_pts = min(25.0, close_pos * 25.0)
-    _oi_pts = _compute_graduated_p4_score(float(opt.get('oi_score', 10.0) or 10.0))
-    _panic_score = round(min(100.0, 25.0 + _gap_depth_pts + _reclaim_pts + _oi_pts), 2)
+    _oi_pts = _compute_graduated_p4_score(float(opt.get('oi_score', 0.0) or 0.0), fut_bonus=float(opt.get('fut_score', 0.0) or 0.0))
+    _panic_score = round(min(100.0, 20.0 + _gap_depth_pts + _reclaim_pts + _oi_pts), 2)
     _eff_sl = float(opt.get('eff_spot_sl_pct') or risk_pct)
     _final_entry = _opt_spot if ((not _lso_ok) and _opt_spot > 0.0) else live_spot
     _clear_rejection(sym_clean)
@@ -2187,7 +2520,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
         self.update_open_paper_trades()
 
-        # Enforce Slab Runway Buffer (Morning: 10:36 idx / 10:43 stk - 11:15 | Afternoon: 13:36 - 14:15)
+        # Enforce Slab Runway Buffer (Morning: 10:45 idx / 10:55 stk - 11:15 | Afternoon: 13:45 idx / 13:55 stk - 14:15)
         if not ignore_window and not is_in_fresh_signal_window(ist_now):
             print(f"[SLAB RUNWAY BUFFER]: {ist_time_str} is in the slab runway buffer.")
             print(f"[SLAB RUNWAY BUFFER]: Fresh entries LOCKED to protect capital. Existing positions actively managed.")
@@ -2197,8 +2530,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     f"🛡️ <b>ALPHA 5-PILLAR INSTITUTIONAL ENGINE{cycle_str}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"⏰ <b>Execution Time:</b> {ist_time_str}\n"
-                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:35 idx / 10:42 stk - 11:15 | 13:36-14:15)\n"
-                    f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum 15m runway required)\n"
+                    f"⏳ <b>Slab Runway Buffer:</b> Active (10:45 idx / 10:55 stk - 11:15 | 13:45 idx / 13:55 stk - 14:15)\n"
+                    f"🔒 <b>Fresh Signals:</b> LOCKED (Minimum 20m runway required)\n"
                     f"🎯 <b>Position Management:</b> Active (Trailing SL & Targets Monitored)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"🔒 <i>Delivered strictly to Owner Chatbot. Capital 100% Protected.</i>"
@@ -2208,7 +2541,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
         with _REJECTIONS_LOCK:
             REJECTIONS.clear()
-        bulk = fetch_bulk_nse_snapshot(force_refresh=True)
+            DATA_TELEMETRY.clear()
+        bulk = fetch_bulk_nse_snapshot(force_refresh=False)
 
         def _sync_live_q_from_1m(raw_q, df_bars):
             if df_bars is not None and not df_bars.empty:
@@ -2256,17 +2590,35 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             self._daily_rvol_map = {}
             self._split_rejected_today = set()
 
-        _base_top = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=120)
-        _top5_lock = sorted(
-            ((k, v) for k, v in self._daily_rvol_map.items() if k not in self._split_rejected_today),
-            key=lambda kv: kv[1], reverse=True
-        )[:STOCKS_IN_PLAY_TOP_N]
-        _forced_top5 = [k for k, _ in _top5_lock]
-        _merged_scan = list(dict.fromkeys(_forced_top5 + _base_top))
-        symbols_to_scan = [
-            s for s in _merged_scan
-            if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
-        ] if allow_stock_runway else []
+        # =========================================================================
+        # TRUE 3-STAGE DERIVATIVES-DATA-FIRST DISCOVERY (ALL ~230 F&O STOCKS IN 2 NSE CALLS!)
+        # Falls back cleanly to legacy Yahoo ORB15 scan only if NSE OI Spurts is unreachable/backoff.
+        # =========================================================================
+        _oi_spurts_pkg = None
+        _df_shortlist = []
+        if allow_stock_runway and hasattr(self.data_feed, 'fetch_oi_spurts_snapshot'):
+            _oi_spurts_pkg = self.data_feed.fetch_oi_spurts_snapshot()
+            _cand_set = {s.upper().replace('.NS', '').replace('^', '').strip() for s in all_candidate_symbols}
+            _undisp_set = {s for s in _cand_set if (ignore_window or not self.is_already_dispatched(s, ist_now))}
+            _df_shortlist = discover_derivatives_first_candidates(_oi_spurts_pkg, allowed_symbols=_undisp_set, min_price=max(400.0, float(MIN_STOCK_PRICE)), top_n=18)
+        _use_data_first = bool(_df_shortlist)
+
+        if _use_data_first:
+            symbols_to_scan = [x['symbol'] for x in _df_shortlist]
+            _top_disp = ", ".join(f"{x['symbol']}({x['avg_in_oi_pct']:+.1f}%)" for x in _df_shortlist[:8])
+            print(f"[STAGE 1 — LIVE NSE OI SPURTS]: Scanned {len((_oi_spurts_pkg or {}).get('underlyings', {}))} F&O stocks -> Top {len(symbols_to_scan)} Derivatives Leaders: {_top_disp}")
+        else:
+            _base_top = self.get_dynamic_top_liquid_stocks(all_candidate_symbols, top_n=120)
+            _top5_lock = sorted(
+                ((k, v) for k, v in self._daily_rvol_map.items() if k not in self._split_rejected_today),
+                key=lambda kv: kv[1], reverse=True
+            )[:STOCKS_IN_PLAY_TOP_N]
+            _forced_top5 = [k for k, _ in _top5_lock]
+            _merged_scan = list(dict.fromkeys(_forced_top5 + _base_top))
+            symbols_to_scan = [
+                s for s in _merged_scan
+                if ignore_window or not self.is_already_dispatched(s.upper().replace('.NS', '').replace('^', '').strip(), ist_now)
+            ] if allow_stock_runway else []
 
         # Synchronized Chunked Batch Prefetch (always prefetch NIFTY for macro regime VWAP; only scan enabled indices!)
         _enabled_idx_all = ALLOWED_MORNING_INDEX_SYMBOLS | ALLOWED_AFTERNOON_INDEX_SYMBOLS
@@ -2368,7 +2720,38 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         phase1_hits = []
         stk_loaded = 0
         day_top5_set = set()
-        if allow_stock_runway and symbols_to_scan:
+        if allow_stock_runway and symbols_to_scan and _use_data_first:
+            # STAGE 2 + STAGE 3: Derivatives-First — inspect Top 8 OI-spurt leaders directly through Option Chain + Futures OI!
+            _df_t0 = time.time()
+            _df_eval_cap = 8
+            _df_checked = 0
+            for _sp_rec in _df_shortlist:
+                if _df_checked >= _df_eval_cap or (time.time() - _df_t0) > 110.0:
+                    break
+                _dsym = _sp_rec['symbol']
+                _ddf = self.data_feed.get_live_intraday_bars(_dsym)
+                if _ddf is None or len(_ddf) < 5:
+                    continue
+                stk_loaded += 1
+                _dlq = _sync_live_q_from_1m(bulk.get(_dsym), _ddf)
+                _dsig = evaluate_data_first_stock_engine(
+                    symbol=_dsym,
+                    spurt_rec=_sp_rec,
+                    df_slice=_ddf,
+                    live_q=_dlq,
+                    nifty_regime=regime,
+                    data_feed=self.data_feed,
+                )
+                if _dsig is not None:
+                    stock_candidates.append(_dsig)
+                    _df_checked += 1
+                else:
+                    # Only count against NSE OC budget if a live OC call was actually attempted
+                    _r_chk = REJECTIONS.get(_dsym, '')
+                    if _r_chk.startswith('DF_G4') or _r_chk.startswith('SCORE_BELOW') or _r_chk.startswith('GATE5_') or _r_chk.startswith('NSE_SPOT_'):
+                        _df_checked += 1
+            day_top5_set = {x['symbol'] for x in _df_shortlist[:_df_eval_cap]}
+        elif allow_stock_runway and symbols_to_scan:
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
                 _res_pairs = list(executor.map(scan_stock_phase1, symbols_to_scan))
             stk_loaded = sum(1 for _, ok, _ in _res_pairs if ok)
@@ -2491,6 +2874,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             for _sym in sorted(day_top5_set):
                 if _sym not in REJECTIONS and not any(c['symbol'] == _sym for c in stock_candidates):
                     REJECTIONS[_sym] = 'NOT_RESCANNED_OR_NOT_IN_PHASE1'
+        print(format_data_telemetry())
         print(format_rejections())
 
         all_candidates = []
@@ -2539,7 +2923,12 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
 
         if not verified_super_trades:
             ak_stat = get_akamai_status()
-            diag_str = f"Akamai Cooldown ({ak_stat['remaining_secs']}s remaining — NSE OC fail-closed!)" if ak_stat.get('blocked') else f"Phase-1 hits: {len(phase1_hits)} | Zero G4/Pillar confluence"
+            if ak_stat.get('blocked'):
+                diag_str = f"Akamai Cooldown ({ak_stat['remaining_secs']}s remaining — NSE OC fail-closed!)"
+            elif _use_data_first:
+                diag_str = f"Data-First OI Spurts Checked: {len(DATA_TELEMETRY)} | Zero OC+Futures confluence >= 70"
+            else:
+                diag_str = f"Phase-1 hits: {len(phase1_hits)} | Zero G4/Pillar confluence"
             print(f"[5-PILLAR DISCOVERY]: No setups passed all 5 strict institutional data gates ({diag_str}). Capital 100% Protected.")
             if send_heartbeat:
                 cycle_str = f" (Cycle #{cycle_num})" if cycle_num else ""
@@ -2676,7 +3065,7 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
         """
         print("==========================================================================")
         print("   ALPHA 5-PILLAR INSTITUTIONAL ENGINE: 5-DAY AUTHORITATIVE BACKTEST")
-        print("   Strict Data-First (Gates 1-4 Pure Data -> Gate 5 Candle Strictly Last)")
+        print("[BACKTEST NOTE]: Bhavcopy lacks live intraday OI spurts/orderbook/recent-vol-rate; backtest validates prior-day EOD Bhavcopy + Futures OI (STF/IDF) + VWAP/cash-vol.")
         print("==========================================================================")
 
         use_cached = force_cached or ('--backtest-cached' in sys.argv)
@@ -2858,8 +3247,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                 idf['const_delta'] = rupee_delta_sum
                 idf['const_turnover'] = rupee_turn_sum
                 idf['volume'] = wt_sum
-                const_flow_ratio = np.clip(rupee_delta_sum.values / np.maximum(1.0, rupee_turn_sum.values), -1.0, 1.0)
-                idf['bvc_est_delta'] = (wt_sum.values * const_flow_ratio)
+                # Rupee-consistent bvc_est_delta/cvd (matches Live live_data_feed.py!)
+                idf['bvc_est_delta'] = rupee_delta_sum.values
                 idf['cvd'] = idf.groupby(idf.index.date)['bvc_est_delta'].cumsum()
                 # Re-weight Index VWAP/VAH/VAL by genuine constituent rupee turnover (parity with Live!)
                 tp_i = (idf['high'].astype(float) + idf['low'].astype(float) + idf['close'].astype(float)) / 3.0
@@ -2926,8 +3315,8 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
             def __init__(self, trade_date):
                 self.trade_date = trade_date
 
-            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, spot_prior_close: float = 0.0, risk_pct: Optional[float] = None, eval_mins: Optional[int] = None, is_extended_move: bool = False) -> Dict[str, Any]:
-                oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index, spot_prior_close=spot_prior_close, min_dte=2)
+            def compute_option_pricing(self, spot_price: float, direction: str = 'CALL', symbol: str = '', target_price: Optional[float] = None, is_index: bool = False, daily_atr: float = 0.0, spot_prior_close: float = 0.0, risk_pct: Optional[float] = None, eval_mins: Optional[int] = None, is_extended_move: bool = False, intraday_move_pct: Optional[float] = None) -> Dict[str, Any]:
+                oi_res = verify_authoritative_bhavcopy_oi(symbol, self.trade_date, spot_price, direction, target_price=target_price, is_index=is_index, spot_prior_close=spot_prior_close, min_dte=2, is_extended_move=is_extended_move)
                 if not oi_res.get('confluent', False):
                     return {'is_live_chain_verified': False, 'is_liquid': False, 'rejected_reason': oi_res.get('reason', 'OI_FAIL')}
                 sym_c = symbol.upper().strip()
@@ -2963,6 +3352,9 @@ class Alpha5PillarInstitutionalEngine(AlphaInstitutionalSwappedScreener):
                     'is_live_chain_verified': True,
                     'is_liquid': True,
                     'oi_score': float(oi_res.get('score', 12.0)),
+                    'fut_score': float(oi_res.get('fut_score', 0.0) or 0.0),
+                    'fut_state': str(oi_res.get('fut_state', 'UNAVAILABLE')),
+                    'fut_oi_chg_ratio': float(oi_res.get('fut_oi_chg_ratio', 0.0) or 0.0),
                     'entry_price': entry_p,
                     'entry_premium': entry_p,
                     # Do NOT populate live_spot with eval_close so ActiveOptionTrade enters at TRUE Next-Bar Open!
